@@ -44,6 +44,12 @@ class StreamChunk:
     thinking_redacted: str = ""
     tool_call_deltas: List[ToolCallDelta] = field(default_factory=list)
     finish_reason: str = ""
+    # 服务端报告的本次请求 token 用量（压缩判定用，与 UI 的字符计数无关）。
+    # input_tokens 是「本次请求发送的全部输入」，不是新增消息的量，因此可直接
+    # 作为上下文总量的锚点；output_tokens 是本次生成量。
+    # 取不到时保持 0，由调用方退回本地估算。
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 class UnifiedResponse:
@@ -60,6 +66,9 @@ class UnifiedResponse:
         self.thinking_blocks: List[Dict] = []
         self.tool_calls = tool_calls or []
         self.model = model
+        # 服务端报告的 token 用量（压缩判定用）。0 表示未取到，调用方退回估算。
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
 
 
 # 流式重连辅助
@@ -171,6 +180,13 @@ class OpenAIStreamAdapter(_RetryableStreamMixin):
 
         for chunk in self._stream:
             sc = StreamChunk()
+
+            # usage 必须先取：开启 include_usage 后，末尾那个携带真实用量的
+            # chunk 的 choices 恰好是空列表，若先判 choices 就会被整条丢掉。
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                sc.input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                sc.output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
 
             if not hasattr(chunk, "choices") or not chunk.choices:
                 yield sc
@@ -323,6 +339,17 @@ class AnthropicStreamAdapter(_RetryableStreamMixin):
                     if stop:
                         # 未知值原样透传，不猜测为 "stop" 以免误报正常结束
                         sc.finish_reason = _STOP_REASON_MAP.get(stop, stop)
+                # usage 只认 message_delta：message_start 里的 input_tokens 是
+                # 占位/预估值（实测同一请求 start 报 5、delta 报 27，非流式也是
+                # 27），拿它当锚点会严重低估上下文。
+                usage = getattr(event, "usage", None)
+                if usage is None and isinstance(event, dict):
+                    usage = event.get("usage")
+                if usage is not None:
+                    get = (usage.get if isinstance(usage, dict)
+                           else lambda k, d=0: getattr(usage, k, d))
+                    sc.input_tokens = int(get("input_tokens", 0) or 0)
+                    sc.output_tokens = int(get("output_tokens", 0) or 0)
 
             self._mark_emitted(sc)
             yield sc
@@ -695,6 +722,11 @@ class OpenAIClient:
             if tool_schemas is not None and len(tool_schemas) > 0:
                 chat_kwargs["tools"] = tool_schemas
                 chat_kwargs["tool_choice"] = "auto"
+            if extra.get("stream"):
+                # 流式默认每个 chunk 的 usage 都是 null，只有显式开启才会在末尾
+                # 追加一个 choices=[] 的 usage-only chunk（实测第三方兼容端点
+                # 同样遵循此约定）。压缩判定需要它作为上下文总量的精确锚点。
+                chat_kwargs["stream_options"] = {"include_usage": True}
             raw = _retry(
                 lambda timeout: self._client_v1.chat.completions.create(**chat_kwargs, timeout=timeout),
                 max_attempts=_attempts,
@@ -915,7 +947,11 @@ class AnthropicClient:
 # 各模型族的输出 token 上限。Anthropic 对超过上限的 max_tokens 直接 400，
 # 因此这里统一做 min(请求值, 上限) 收敛。
 _MODEL_MAX_OUTPUT = (
-    # 长前缀优先匹配
+    # 长前缀优先匹配。5.x 系列同步上限统一 128K（批处理 300K 需 beta 头，不在此列）
+    ("claude-opus-5", 128000),
+    ("claude-sonnet-5", 128000),
+    ("claude-haiku-5", 128000),
+    ("claude-fable-5", 128000),
     ("claude-opus-4", 32000),
     ("claude-sonnet-4", 64000),
     ("claude-haiku-4", 32000),
@@ -926,25 +962,33 @@ _MODEL_MAX_OUTPUT = (
     ("claude-3-sonnet", 4096),
     ("claude-3-haiku", 4096),
 )
-# 未知模型取宽松默认值：主流第三方 anthropic 兼容中转（deepseek/glm/kimi 等）
-# 输出上限普遍 >= 64K，取 8192 会在长 thinking 时被 finish_reason=length 静默截断
-_DEFAULT_MAX_OUTPUT = 65536
+# 表内未收录的模型：分 default（未显式指定时实际发出的值）与 upperLimit
+# （显式配置更大值时封顶）两档。default 不取上限，是因为 max_tokens 只是
+# 「最多能生成多少」而非一定会用满，按上限预留会白占可用输入预算。
+# 表内条目存的是 upperLimit，其 default 由 min(_DEFAULT_MAX_OUTPUT, 上限) 得出。
+_DEFAULT_MAX_OUTPUT = 32000
+_DEFAULT_MAX_OUTPUT_CEILING = 128000
 
 
 def _model_max_output(model: str) -> int:
-    """按模型名解析最大输出 token 数。"""
+    """按模型名解析输出 token 上限（upperLimit）。"""
     name = (model or "").lower()
     for prefix, limit in _MODEL_MAX_OUTPUT:
         if name.startswith(prefix):
             return limit
-    return _DEFAULT_MAX_OUTPUT
+    return _DEFAULT_MAX_OUTPUT_CEILING
+
+
+def _default_max_output(model: str) -> int:
+    """未显式指定 max_tokens 时实际使用的输出预算。"""
+    return min(_DEFAULT_MAX_OUTPUT, _model_max_output(model))
 
 
 def _normalize_max_tokens(model: str, requested) -> int:
-    """把 max_tokens 收敛到模型上限内。"""
+    """把 max_tokens 收敛到模型上限内；未指定时取 default 档。"""
     limit = _model_max_output(model)
     if not isinstance(requested, int) or requested <= 0:
-        return limit
+        return _default_max_output(model)
     if requested > limit:
         logger.debug(
             "clamp max_tokens %s -> %s for model %s", requested, limit, model
@@ -1247,12 +1291,17 @@ def _openai_raw_to_unified(raw) -> UnifiedResponse:
                         "arguments": tc.function.arguments,
                     },
                 })
-    return UnifiedResponse(
+    resp = UnifiedResponse(
         content=content,
         thinking=thinking,
         tool_calls=tool_calls,
         model=getattr(raw, "model", ""),
     )
+    usage = getattr(raw, "usage", None)
+    if usage is not None:
+        resp.input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        resp.output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    return resp
 
 
 def _anthropic_raw_to_unified(raw) -> UnifiedResponse:
@@ -1294,6 +1343,10 @@ def _anthropic_raw_to_unified(raw) -> UnifiedResponse:
         model=getattr(raw, "model", ""),
     )
     resp.thinking_blocks = thinking_blocks
+    usage = getattr(raw, "usage", None)
+    if usage is not None:
+        resp.input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        resp.output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
     return resp
 
 

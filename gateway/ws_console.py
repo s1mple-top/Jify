@@ -25,7 +25,6 @@ class WebSocketConsole(BaseStreamConsumer):
 
     def __init__(self, ws: WebSocket):
         self.ws = ws
-        self.token_num = 0
         self.last_reasoning_content = ""
         # Anthropic 扩展思考块（按 content block index 分组），需随 assistant 消息原样回传
         self._thinking_blocks: Dict[int, Dict] = {}

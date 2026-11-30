@@ -29,7 +29,6 @@ class EvolutionTask:
     assistant_msg: str = ""
     tools_used: List[str] = field(default_factory=list)  # 本轮用到的工具
     outcome: str = ""  # 本轮实际产出摘要
-    user_feedback: str = ""
     timestamp: float = field(default_factory=time.time)
 
 
@@ -59,7 +58,6 @@ class SelfEvolutionEngine:
         # 轮次计数
         self._turn_count: int = 0
         self._profile_interval: int = profile_interval  # 每 N 轮提取画像
-        self._experience_interval: int = 5  # 每 5 轮尝试提取经验
 
         # 对话累积缓冲（结构化存储，供经验提取和用户画像使用）
         self._conversation_buffer: List[Dict[str, Any]] = []

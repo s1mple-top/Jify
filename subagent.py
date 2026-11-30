@@ -8,7 +8,9 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from tools.registry import registry, _subagent_whitelist
 from tools.call_context import is_cancelled
-from context_shed import persist_large_result, shed_tool_outputs
+from context_shed import (compress_with_shedding, estimate_tokens,
+                          persist_large_result, serialize_for_summary,
+                          SUMMARY_HEADER)
 
 # 线程级 subagent 统计：由 SubagentRunner.run() 写入，工具侧 _print_done 读取
 _subagent_stats: Dict[int, Dict] = {}
@@ -106,6 +108,88 @@ class SubagentRunner:
     def __init__(self, model_client: Any, config: Any):
         self.model_client = model_client
         self.config = config
+
+    def _summarize_messages(self, body: List[Dict], task: str) -> str:
+        """把一段对话压缩成摘要；失败返回空串（由调用方决定是否降级）。
+
+        subagent 没有旁路摘要体系，也拿不到主 agent 的摘要上下文，所以走一次
+        独立的压缩调用。超窗/网络失败都在这里如实返回空串，让
+        compress_with_shedding 继续清工具结果重试。
+        """
+        text = serialize_for_summary(body)
+        prompt = (
+            "以下是一段正在进行的任务的上下文，请压缩成一份摘要，"
+            "保留用户意图、关键结果、主要进展、未完成的工作。\n\n"
+            f"【当前任务】\n{task}\n\n"
+            f"【对话原文】\n{text}"
+        )
+        try:
+            resp = self.model_client.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tool_schemas=[],
+                model=self.config.model,
+                stream=False,
+                max_tokens=4096,
+            )
+            return (getattr(resp, "content", "") or "").strip()
+        except Exception:
+            return ""
+
+    def _compact_context(self, messages: List[Dict], task: str,
+                         keep_recent: int = 4) -> bool:
+        """上下文超阈值时压缩：中间往返压成摘要，任务锚点与近期现场保留。
+
+        subagent 的消息形态与主 agent 不同 —— 所有工具往返都排在那条任务
+        user 之后，没有「本轮之前的历史轮」。因此不能按「最后一条 user」切分，
+        而是保留：
+            system + 第一条 user（任务锚点）+ 摘要 + 最近 keep_recent 条往返
+
+        压缩在副本上进行，超窗时按体积降序清副本里的工具结果后重试；只有拿到
+        摘要才改写主上下文，失败则原样不动（下次请求照发，API 报错由上层处理）。
+
+        Args:
+            messages: 就地修改的消息列表
+            task: 本条任务原文，仅用于给压缩模型交代目标
+            keep_recent: 保留的最近消息条数（工作现场）
+
+        Returns:
+            True 表示已生成摘要并替换上下文。
+        """
+        threshold = getattr(self.config, "context_compress_threshold_tokens", 900000)
+        # 两套度量并行：字节估算 / 字符÷2，任一超阈值即压缩（宁可早压）
+        legacy = sum(len(str(m)) for m in messages) // 2
+        if estimate_tokens(messages) <= threshold and legacy <= threshold:
+            return False
+
+        # 任务锚点：第一条 user。之前只可能是 system。
+        anchor = None
+        for i, m in enumerate(messages):
+            if m.get("role") == "user":
+                anchor = i
+                break
+        if anchor is None:
+            return False
+
+        # 保留窗口起点必须落在 assistant 上：从 tool 或 user 起头会破坏
+        # 「assistant(tool_calls) 紧跟同数量 tool」的配对契约。
+        cut = max(anchor + 1, len(messages) - max(1, keep_recent))
+        while cut < len(messages) and messages[cut].get("role") != "assistant":
+            cut += 1
+        body = messages[anchor + 1:cut]
+        if not body:
+            return False
+
+        summary = compress_with_shedding(
+            body, len(body),
+            lambda msgs, _allow_chunking: self._summarize_messages(msgs, task))
+        if not summary:
+            return False
+
+        messages[:] = (messages[:anchor + 1]
+                       + [{"role": "user",
+                           "content": f"{SUMMARY_HEADER}\n{summary}"}]
+                       + messages[cut:])
+        return True
 
     def run(
         self,
@@ -419,11 +503,12 @@ class SubagentRunner:
                         messages.extend(delta)
                         sent_est += sum(len(m.get("content") or "") for m in delta)
 
-                # 级 1 减重：上下文超阈值时清空早期工具结果（零 LLM、零失败风险）。
-                # subagent 生命周期短，不做旁路摘要；require_converge=False 让它
-                # 不受「清完仍超阈值就别动」限制——没有摘要兜底，能清多少算多少。
+                # 上下文超阈值时压缩历史（与主 agent 同一套语义）：
+                # 压缩请求本身超窗才在副本上清工具结果重试，主上下文只在
+                # 拿到摘要后才改写。subagent 生命周期短、没有旁路摘要，
+                # 因此这里是它唯一的减压通道。
                 try:
-                    shed_tool_outputs(messages, self.config, require_converge=False)
+                    self._compact_context(messages, task)
                 except Exception:
                     pass
 

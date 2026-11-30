@@ -29,7 +29,6 @@ class CLIConsole(BaseStreamConsumer):
     _STREAM_STALL_TIMEOUT = 15 #
 
     def __init__(self, think_stream: bool = False, show_think: bool = True) -> None:
-        self.token_num = 0
         self.last_reasoning_content = ""
         # Anthropic 扩展思考块（按 content block index 分组），需随 assistant 消息原样回传
         self._thinking_blocks: Dict[int, Dict] = {}
@@ -43,7 +42,6 @@ class CLIConsole(BaseStreamConsumer):
         self._stop_listener = threading.Event()
         self._listener_thread: Optional[threading.Thread] = None
         self._stream_error: Optional[Exception] = None
-        self._last_todo_snapshot: Dict[str, str] = {}
         self._think_stream: bool = think_stream
 
         self._output = OutputEngine()
@@ -81,7 +79,6 @@ class CLIConsole(BaseStreamConsumer):
         self.total_tokens_recv = 0
         self._pending_sent_tokens = 0
         self._stream_error = None
-        self._last_todo_snapshot = {}
 
     def stream_end(self) -> None:
         pass

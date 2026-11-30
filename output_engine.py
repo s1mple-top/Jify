@@ -306,9 +306,6 @@ class OutputEngine:
         self._input_active = threading.Event()  # 初始 cleared = 非活跃
         self._pending_output: list = []
 
-        # self._tool_running: bool = False
-        # self._tool_done: bool = False
-
     # ── Properties ──
     @property
     def stream_buffer(self) -> str:
@@ -472,10 +469,8 @@ class OutputEngine:
         # 行数预算：帧高封顶在终端高度内（留 1 行余量，块高恰好 == 终端高时
         # 光标落在末行，边界上仍可能触发一次滚动）
         _max_lines = max(6, self.console.height - 1)
-        # subagent 轨道占右侧一列（分隔线 + 点 + 标签，宽裕时再带任务片段）。
-        # 轨道与左侧并排、不占左侧行预算。宽度按最窄轨道保守扣除，给左侧
-        # 正文和 team 表先留足空间；片段宽度在 compose_rail 里按左侧实际
-        # 渲染宽度二次分配，避免把状态行挤到截断。
+        # subagent 在状态栏下方逐行展示（每实例头部 1 行 + 可选工具行），
+        # 与 todos 共用行预算，不再占右侧独立列。
         _rail_items = []
         if subagents:
             _rail_items = sorted(subagents.items(), key=lambda kv: (kv[1].get("seq", 0), str(kv[0])))
@@ -662,11 +657,17 @@ class OutputEngine:
                 team_table.add_column(overflow="ellipsis", no_wrap=True)
             team_table.add_row(*cells)
 
-        # 行数预算：todos 超出则截掉低优先级尾部（subagent 在右侧轨道，不占左侧行）。
-        # 有 subagent 在跑时给它至少留 1 行：否则 todos 排满时轨道整个消失，
-        # 用户看不到「还有子任务在跑」这一事实。
-        _rail_room = 1 if _rail_items else 0
-        _todo_visible = min(_n_todo, max(0, _remaining - _rail_room))
+        # 行数预算：subagent 行式展示与 todos 共用剩余额度。
+        # 有 subagent 时先保底 1 行（放不下逐实例就 ×N 摘要），todos 不能把它挤没。
+        # 每实例头部 1 行；额度够每实例 2 行时才画最近工具行。
+        _n_sa = len(_rail_items)
+        _sa_budget = max(1, _remaining) if _n_sa else 0
+        _sa_room = min(_n_sa, _sa_budget)
+        _sa_full = _n_sa > 0 and _sa_budget >= _n_sa * 2
+        # full 档只有调过工具的实例才占 2 行（没工具的不画空 ⎿ 占位）
+        _sa_lines = (sum(2 if (v.get("last_tool") or "") else 1
+                         for _, v in _rail_items) if _sa_full else _sa_room) if _n_sa else 0
+        _todo_visible = min(_n_todo, max(0, _remaining - _sa_lines))
 
         if todos:
             status_icon = {
@@ -692,16 +693,39 @@ class OutputEngine:
                 t.append("\n")
                 t.append(f"  {icon}  {content}", style=color)
 
+        # subagent 行式展示：● subagentN 任务片段（+ 可选 ⎿ 最近工具行）。
+        # 行预算不足时降级：先砍工具行，再砍实例数收成 ×N 摘要。
+        if _rail_items:
+            _avail = self.console.width - 6
+            if _sa_room < _n_sa:
+                # 行预算放不下逐实例：收成一行 ×N 摘要
+                t.append("\n")
+                t.append(sa_frame(), style=f"bold {_SA_DOT_STYLE}")
+                t.append(f"×{_n_sa} agents running…", style=JifyTheme.SUBTLE)
+            else:
+                for _, info in _rail_items:
+                    seq = info.get("seq", 0)
+                    task = " ".join((info.get("task") or "").split())
+                    head = f"subagent{seq}"
+                    t.append("\n")
+                    t.append(sa_frame(), style=f"bold {_SA_DOT_STYLE}")
+                    t.append(head, style=JifyTheme.SUBTLE)
+                    if task:
+                        tw = max(0, _avail - cell_len(head) - 2)
+                        t.append(" " + self._sa_fit(task, tw), style=JifyTheme.SUBTLE)
+                    last = info.get("last_tool") or ""
+                    if _sa_full and last:
+                        t.append("\n")
+                        t.append("      ⎿ " + self._sa_fit(last, _avail - 8),
+                                 style=JifyTheme.SUBTLE)
+
         if tip:
             t.append("\n")
             t.append(f"   ⎿  tips: {tip}", style=JifyTheme.SUBTLE)
             t.append(f"\n")
             t.append(f"\n")
 
-        left = Group(t, team_table) if team_table is not None else t
-        if not _rail_items:
-            return left
-        return self.compose_rail(left, _rail_items, self.console.width, _max_lines)
+        return Group(t, team_table) if team_table is not None else t
 
     @staticmethod
     def _sa_fit(text: str, width: int) -> str:
@@ -721,7 +745,11 @@ class OutputEngine:
 
     @classmethod
     def compose_rail(cls, left, items: list, width: int, max_lines: int) -> Any:
-        """把左侧状态块与右侧 subagent 轨道拼成一行两列。
+        """[已停用] 右侧 subagent 轨道拼接（subagent 已改为状态栏下方行式展示）。
+
+        保留代码备查/回退，status_line 不再调用本方法。
+
+        把左侧状态块与右侧 subagent 轨道拼成一行两列。
 
         轨道按可用高度分三档降级（与左侧正文抢同一份行预算，故必须先算行数）：
 
@@ -904,8 +932,6 @@ class OutputEngine:
         self._tip_last_tick = 0.0
         self._think_buffer = ""
         self._think_header_emitted = False
-        # self._tool_running = False
-        # self._tool_done = False
 
     # def stream_end(self) -> None:
     #     pass

@@ -30,10 +30,14 @@ from tools.call_context import register_killer, is_cancelled
 DEFAULT_TIMEOUT = int(os.environ.get("JIFY_EXEC_TIMEOUT", "30"))
 # 硬超时：转后台后最多再跑这么久，到点强杀进程组
 HARD_TIMEOUT = int(os.environ.get("JIFY_EXEC_HARD_TIMEOUT", "600"))
-# 纯 sleep 命令的豁免上限。模型常用 `exec sleep N` 做轮询间隔，30s 软超时会把
-# sleep 30/45/60 一并掐断（sleep 30 正好卡边界）。上限受工具外层超时 180s 约束，
-# 留 30s 余量给收尾；更长的等待应走真正的后台任务，而不是 sleep。
-_MAX_INLINE_SLEEP = 150
+# 长 sleep 拦截阈值。软超时转后台 + 完成通知 + 空闲唤醒落地后，「用 sleep 等任务」
+# 已是过时用法：纯 sleep 转后台再收到「完成」什么也没干，白耗一轮推理；而
+# `sleep 50; tail …` 这类组合还会因为首段 sleep 把整条命令拖进后台，套出一层无用日志。
+# 只拦顶层纯 sleep（模型直接写的等待），循环体里的 sleep 0.5、引号内文本、脚本内部
+# 的 sleep 都放行，避免误伤「等条件成立」的 until 循环。
+_LONG_SLEEP_SECONDS = 25
+_SLEEP_CMD_RE = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)\s*$")
+_CMD_SEP_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
 MAX_OUTPUT_BYTES = 102400  # 100KB
 _KILL_GRACE = 2.0  # SIGTERM 后等待优雅退出的秒数，超时补 SIGKILL
 _LOG_DIR = Path(tempfile.gettempdir()) / "jify_exec"
@@ -45,7 +49,15 @@ _LOG_KEEP = 60  # 保留最近 N 份日志，避免长跑堆积成灾
 _live_background: dict = {}
 _live_lock = threading.Lock()
 
-_SLEEP_ONLY_RE = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)\s*[;&]?\s*$")
+# 后台任务元信息：{pid: {command, log_path, start}}，供 CLI 输入态 bottom_toolbar
+# 显示「还在跑什么、跑了多久」。与 _live_background 同锁维护。
+_bg_meta: dict = {}
+# 完成事件队列：watchdog 观察到进程退出时登记，主 loop 在迭代开头 drain 后
+# 以 system-reminder 注入上下文；loop 已结束则滞留到下一轮 run() 搭车注入。
+_bg_events: list = []
+_EVENTS_KEEP = 20  # 未消费事件上限，防长跑进程反复转后台堆积
+
+
 
 
 def _prune_logs() -> None:
@@ -64,39 +76,90 @@ def _prune_logs() -> None:
         pass
 
 
-def _soft_timeout_for(command: str) -> float:
-    """解析本条命令的软超时。
+def _long_sleep_blocker(command: str) -> Optional[str]:
+    """检测顶层的长 sleep，命中则返回拒绝文案（含替代路径），否则 None。
 
-    纯 `sleep N` 按 N 放宽（+5s 收尾余量），封顶 _MAX_INLINE_SLEEP：
-    轮询间隔是模型的高频动作，被 30s 硬掐会白白多耗一轮推理。
+    按 `&&` `||` `;` `|` 拆段后逐段匹配「纯 sleep N」：
+    - `sleep 50; tail …` / `cat x && sleep 60` 命中，防套娃
+    - `until nc -z h p; do sleep 0.5; done` 拆出 `do sleep 0.5`，不命中
+    - `echo "a; sleep 60"` 拆出 `sleep 60"`（带引号），不命中
     """
-    m = _SLEEP_ONLY_RE.match(command)
-    if m:
+    for seg in _CMD_SEP_RE.split(command):
+        m = _SLEEP_CMD_RE.match(seg)
+        if not m:
+            continue
         try:
-            return min(float(m.group(1)) + 5.0, _MAX_INLINE_SLEEP)
+            secs = float(m.group(1))
         except ValueError:
-            pass
-    return float(DEFAULT_TIMEOUT)
+            continue
+        if secs >= _LONG_SLEEP_SECONDS:
+            return (
+                f"被拒绝：顶层 sleep {m.group(1)}s 属于无效等待，本轮不会执行。"
+                "软超时后命令会自动转后台，完成时会通知你并自动唤醒继续，不需要 sleep 等。"
+                "按场景改：等条件成立用 `until <探测命令>; do sleep 1; done`（如 "
+                "`until nc -z 127.0.0.1 8080; do sleep 1; done`）；跑长命令直接执行，"
+                "超时会自动转后台；只剩等待时直接结束本轮回复，不要空转或反复 sleep。"
+            )
+    return None
 
 
-def _schedule_hard_kill(proc: subprocess.Popen, kill_fn, delay: float) -> None:
+def _schedule_hard_kill(proc: subprocess.Popen, kill_fn, delay: float,
+                        command: str = "", log_path: str = "") -> None:
     """转后台后挂一个 daemon watchdog：到点仍未退出就杀整个进程组。
 
     必须是 daemon 线程：进程退出时不该被它 join 住。
-    退出时注销 _live_background，让该日志重新可被 prune。
+    退出时注销 _live_background，让该日志重新可被 prune；
+    同时登记完成事件，由主 loop 注入上下文（见 drain_background_events）。
     """
     def _watch() -> None:
+        hard_killed = False
         try:
             proc.wait(timeout=delay)
         except subprocess.TimeoutExpired:
+            hard_killed = True
             kill_fn()
         except Exception:
             pass
         finally:
             with _live_lock:
                 _live_background.pop(proc.pid, None)
+                _bg_meta.pop(proc.pid, None)
+                _bg_events.append({
+                    "pid": proc.pid,
+                    "command": command,
+                    "log_path": log_path,
+                    "exit_code": proc.returncode,
+                    "hard_killed": hard_killed,
+                    "finished_at": time.time(),
+                })
+                del _bg_events[:-_EVENTS_KEEP]
 
     threading.Thread(target=_watch, name=f"exec-hardkill-{proc.pid}", daemon=True).start()
+
+
+def drain_background_events() -> list:
+    """取走全部未消费的后台完成事件（读走即弃）。无事件返回空列表。"""
+    with _live_lock:
+        events = list(_bg_events)
+        _bg_events.clear()
+    return events
+
+
+def background_snapshot() -> list:
+    """当前在跑的后台任务快照（不消费），供 CLI 输入态 toolbar 渲染。
+
+    返回 [{pid, command, log_path, elapsed}]，按启动时间排序。
+    """
+    now = time.time()
+    with _live_lock:
+        return sorted(
+            (
+                {"pid": pid, "command": m["command"], "log_path": m["log_path"],
+                 "elapsed": now - m["start"]}
+                for pid, m in _bg_meta.items()
+            ),
+            key=lambda x: x["elapsed"], reverse=True,
+        )
 
 
 def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
@@ -114,8 +177,9 @@ def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
         "Execute a shell command on the local system. "
         "Soft timeout turns the command into a background process instead of killing it: "
         "on timeout you get {background:true, log_path, pid} plus whatever output was already "
-        "produced. In that case DO NOT re-run the same command — poll with "
-        "`cat <log_path>` (sleep a few seconds between polls) and read the result there."
+        "produced. In that case DO NOT re-run the same command and do not poll in a loop — "
+        "you will be notified automatically when it finishes. Continue with other work "
+        "meanwhile, or `cat <log_path>` if you need progress early."
     ),
     parameters={
         "type": "object",
@@ -129,11 +193,19 @@ def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
     requires_approval=False,
     # 该工具内部会自行调用 request_approval（最长等待 120s），加命令执行时长，
     # 故不能落在 15s 默认档，否则用户还在审批时外层已报超时、命令却照旧执行。
-    # 软超时最长 _MAX_INLINE_SLEEP(150)，须留出余量给收尾。
+    # 软超时 30s 转后台后由 watchdog 兜底，这里留余量给审批与收尾。
     timeout=180,
 )
 def exec_tool(command: str, workdir: Optional[str] = None) -> str:
     """Execute shell command with allowlist + approval + soft-timeout-to-background"""
+
+    # 顶层长 sleep 直接拒绝：转后台 + 完成通知已取代「轮询等待」的旧用法
+    block_msg = _long_sleep_blocker(command)
+    if block_msg:
+        return json.dumps({
+            "error": block_msg,
+            "blocked": True,
+        })
 
     # 白名单检查
     allowed, needs_approval, reason, parsed = check_allowlist(command)
@@ -227,7 +299,7 @@ def exec_tool(command: str, workdir: Optional[str] = None) -> str:
     # 登记给外层：调用被取消时由外层触发清理
     register_killer(f"exec(pgid={pgid})", _kill_group)
 
-    soft = _soft_timeout_for(command)
+    soft = float(DEFAULT_TIMEOUT)
     try:
         proc.wait(timeout=soft)
         timed_out = False
@@ -275,7 +347,9 @@ def exec_tool(command: str, workdir: Optional[str] = None) -> str:
     partial = _read_log(log_path)[:MAX_OUTPUT_BYTES].strip()
     with _live_lock:
         _live_background[proc.pid] = log_path
-    _schedule_hard_kill(proc, _kill_group, max(1.0, HARD_TIMEOUT - soft))
+        _bg_meta[proc.pid] = {"command": command, "log_path": str(log_path), "start": time.time()}
+    _schedule_hard_kill(proc, _kill_group, max(1.0, HARD_TIMEOUT - soft),
+                        command=command, log_path=str(log_path))
 
     payload = {
         "timed_out": True,
@@ -286,9 +360,15 @@ def exec_tool(command: str, workdir: Optional[str] = None) -> str:
         "hard_timeout_sec": HARD_TIMEOUT,
         "partial_output": partial or None,
         "hint": (
-            f"命令仍在后台运行（pid={proc.pid}），输出持续写入 {log_path}。"
-            f"不要重跑同样的命令 —— 用 `exec cat {log_path}` 读取进展，"
-            f"两次读取之间可用 `exec sleep 10` 间隔。"
+            f"命令只是转入后台继续执行（pid={proc.pid}），不是失败也不是任务结束，"
+            f"不要重跑同样的命令。输出持续写入 {log_path}，"
+            f"结束时会自动通知你（含退出码与输出尾部），无需轮询等待。"
+            f"接下来怎么走取决于是否还有别的工作："
+            f"（1）还有其他可推进的步骤 → 直接继续做，不要等这条命令；"
+            f"（2）这条命令是唯一剩余工作、后续步骤依赖它的结果 → "
+            f"向用户简要说明正在后台执行什么，然后结束本轮回复即可——"
+            f"命令完成时会自动唤醒你继续，不要为了等待而空转或反复 sleep。"
+            f"若需提前查看进展，用 `exec cat {log_path}`。"
             f"进程会在 {HARD_TIMEOUT}s 后被强制终止（除非先自行结束）。"
         ),
     }

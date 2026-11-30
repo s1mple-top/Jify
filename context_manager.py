@@ -30,6 +30,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import List, Optional, Callable
 
+from context_shed import format_tool_calls
+
 
 @dataclass
 class TurnRecord:
@@ -67,6 +69,11 @@ class ContextManager:
         self._pending_compress: List[TurnRecord] = []  # 尚未折叠进摘要的轮次
         self._skip_pending_once: bool = False  # 兜底整体压缩已含当前轮，下一轮 end_turn 跳过入 pending
         self._summary_lock = threading.Lock()
+        # 摘要版本号：每次写入 session_summary 递增。后台增量压缩在发起 LLM 前
+        # 记下版本，写回前再核对 —— 期间若主流程做过覆盖式压缩，就丢弃自己
+        # 那份基于旧摘要的结果，避免把更新的摘要顶掉（那会丢失刚并入的轮次，
+        # 且 pending 已被清空，形成永久缺口）。
+        self._summary_version: int = 0
 
         # 单一后台线程串行消费压缩任务，消除并发写入冲突
         self._compress_queue: queue.Queue = queue.Queue()
@@ -217,7 +224,14 @@ class ContextManager:
                     else:
                         lines.append(f"工具调用: {name}")
                 elif role == "assistant":
-                    lines.append(f"Jify: {entry.get('content', '')}")
+                    content = entry.get("content", "") or ""
+                    # 调工具那一轮的 content 常为空，动作全在 tool_calls 里。
+                    # 只取 content 会得到一行空的「Jify: 」，摘要因此不知道
+                    # 后面的工具结果来自哪条命令（与 context_shed.serialize_for_summary 同源）。
+                    call_text = format_tool_calls(entry.get("tool_calls") or [])
+                    if call_text:
+                        content = f"{content}\n{call_text}" if content else call_text
+                    lines.append(f"Jify: {content}")
             return "\n".join(lines)
         return f"用户: {t.user_msg}\nJify: {t.assistant_msg}"
 
@@ -234,52 +248,101 @@ class ContextManager:
                 self._do_compact()
 
     def _do_incremental_compress(self, pending_turns: List[TurnRecord]) -> None:
-        """增量压缩：基于当前 session_summary 追加新轮次信息。成功后从缓冲移除。"""
+        """增量压缩：基于当前 session_summary 追加新轮次信息。成功后从缓冲移除。
+
+        LLM 调用放在锁外：主流程的覆盖式压缩需要能立刻拿到锁写入新摘要，否则
+        会被这里的同步等待拖住数秒乃至超时。写回前核对版本号 —— 期间若摘要
+        已被主流程整体换掉，本次结果基于旧摘要，直接丢弃（pending 保持不动，
+        那些轮次的原文已被主流程压缩并入新摘要，不会丢失）。
+        """
         with self._summary_lock:
             # 已被 flush 处理过的轮次可能已不在 pending，过滤掉
             turns = [t for t in pending_turns if t in self._pending_compress]
             if not turns:
                 return
+            current_summary = self.session_summary
+            version = self._summary_version
             new_turns_text = "\n\n".join(self._format_turn(t) for t in turns)
 
-            current_summary = self.session_summary
-            if current_summary:
-                prompt = (
-                    "以下是之前对话的摘要，请严格保留其全部内容，"
-                    "只能追加、不能删除或修改已有摘要中的任何内容：\n\n"
-                    f"{current_summary}\n\n"
-                    "以下是新的对话轮次，请将其中的用户意图、关键结果、"
-                    "主要进展、正在进行还未完成的工作追加整合到摘要末尾：\n\n"
-                    f"{new_turns_text}"
-                )
-            else:
-                prompt = (
-                    "请总结以下对话轮次中的用户意图、关键结果和主要进展，"
-                    "要求尽可能简洁但保留核心：\n\n"
-                    f"{new_turns_text}"
-                )
+        if current_summary:
+            prompt = (
+                "以下是之前对话的摘要，请严格保留其全部内容，"
+                "只能追加、不能删除或修改已有摘要中的任何内容：\n\n"
+                f"{current_summary}\n\n"
+                "以下是新的对话轮次，请将其中的用户意图、关键结果、"
+                "主要进展、正在进行还未完成的工作追加整合到摘要末尾：\n\n"
+                f"{new_turns_text}"
+            )
+        else:
+            prompt = (
+                "请总结以下对话轮次中的用户意图、关键结果和主要进展，"
+                "要求尽可能简洁但保留核心：\n\n"
+                f"{new_turns_text}"
+            )
 
-            try:
-                result = self.summarizer(prompt)
-            except Exception:
-                return  # 后台压缩失败不影响主流程，pending 保留待下次重试
+        try:
+            # 发请求前再核对一次：从上面读到版本号到这里，主流程可能刚做过
+            # 覆盖式压缩。此时再调 LLM 纯属浪费（结果必然被丢弃）。
+            with self._summary_lock:
+                if self._summary_version != version:
+                    return
+            result = self.summarizer(prompt)
+        except Exception:
+            return  # 后台压缩失败不影响主流程，pending 保留待下次重试
 
-            if result:
-                self.session_summary = result
-                self._pending_compress = [
-                    t for t in self._pending_compress if t not in turns
-                ]
+        if not result:
+            return
+        with self._summary_lock:
+            if self._summary_version != version:
+                return  # 摘要已被主流程整体替换，本次结果已过时
+            self.session_summary = result
+            self._summary_version += 1
+            self._pending_compress = [
+                t for t in self._pending_compress if t not in turns
+            ]
 
     def _do_compact(self) -> None:
-        """二次压缩：对超长的 session_summary 做全量 LLM 压缩。"""
+        """二次压缩：对超长的 session_summary 做全量 LLM 压缩。
+
+        与增量压缩同样的版本核对：LLM 在锁外跑，写回前确认摘要没被主流程换掉。
+        """
         with self._summary_lock:
             current = self.session_summary
+            version = self._summary_version
             if len(current) <= self.MAX_SESSION_SUMMARY_CHARS:
                 return  # 已被之前的 compact 任务处理过
 
-            compressed = self._llm_compress(current)
-            if compressed and compressed != current:
-                self.session_summary = compressed
+        compressed = self._llm_compress(current)
+        if not compressed or compressed == current:
+            return
+        with self._summary_lock:
+            if self._summary_version != version:
+                return  # 摘要已被主流程整体替换，本次结果已过时
+            self.session_summary = compressed
+            self._summary_version += 1
+
+    def replace_summary(self, text: str, clear_pending: bool = True) -> None:
+        """用主流程压缩得到的摘要整体替换旁路摘要。
+
+        与旁路增量压缩的区别：这是「全量覆盖」而非「追加」。主流程压缩时已经把
+        待压缩轮次的原文一并压进新摘要（合并旧摘要），旧摘要的信息也在其中，
+        所以直接覆盖即可；若与旧摘要拼接反而会重复。
+
+        递增版本号让正在跑的后台压缩感知「摘要已被换掉」，丢弃自己那份基于旧
+        摘要的结果 —— 否则后台慢一步返回就会把更新的摘要覆盖回去，刚并入的
+        轮次信息丢失且 pending 已被清空，形成永久缺口。
+
+        Args:
+            text: 新的摘要文本
+            clear_pending: 是否清空未压缩轮次缓冲。主流程压缩同时把那些轮次的
+                原文折进了摘要，因此必须清空；只替换已压缩正文（路径 A）时不调用
+                本方法。
+        """
+        with self._summary_lock:
+            self.session_summary = text
+            self._summary_version += 1
+            if clear_pending:
+                self._pending_compress.clear()
 
     def _llm_compress(self, prompt: str) -> str:
         """通过 summarizer 调用 LLM 压缩文本（全量二次压缩，安全兜底用）。"""

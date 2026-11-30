@@ -22,7 +22,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 from event_bus import event_bus, UIEvent
 from rich.text import Text
 from subagent import SubagentRunner
-from context_shed import SUMMARY_HEADER
+from context_shed import SUMMARY_HEADER, estimate_tokens, serialize_for_summary
 from tools.registry import registry, _subagent_whitelist
 from tools.call_context import (
     CallContext, register_killer, set_call_context, reset_call_context,
@@ -155,7 +155,6 @@ class WorkerDef:
     system_prompt: str
     whitelist: Set[str]                        # 可用工具白名单
     max_iterations: int = 100
-    current_task: Optional[str] = None         # 当前正在执行的任务 ID
     stats: Dict = field(default_factory=dict)  # {tasks_completed, total_elapsed}
 
 
@@ -928,8 +927,6 @@ class TeamWorker:
         # set_result 之前这段执行期队列已空，仅靠 qsize 会误判"空闲"，
         # 导致并行分配把新任务堆给正在忙的 worker
         self._executing = False
-        self._result_events: Dict[str, threading.Event] = {}
-        self._results: Dict[str, str] = {}
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._lock = threading.Lock()
@@ -1520,16 +1517,15 @@ class TeamWorker:
         压缩把整个历史对话压成一段摘要文本，替换 self._history，后续任务
         以摘要 + 新任务继续。采用全量（而非增量）压缩策略。
         """
-        threshold = getattr(self.config, "context_compress_threshold", 1000000)
+        threshold = getattr(self.config, "context_compress_threshold_tokens", 900000)
         if not self._history:
             return
-        if len(json.dumps(self._history, ensure_ascii=False)) < threshold:
+        # 两套度量并行：字节估算 / 字符÷2，任一超阈值即压缩（宁可早压）
+        legacy = sum(len(str(m)) for m in self._history) // 2
+        if estimate_tokens(self._history) < threshold and legacy < threshold:
             return
 
-        full_text = "\n\n".join(
-            f"[{m.get('role', '')}] {m.get('content', '')}"
-            for m in self._history
-        )
+        full_text = serialize_for_summary(self._history)
         prompt = (
             "请对以下团队成员的过往任务对话进行压缩总结，保留用户意图、关键结果、"
             "主要进展、已解决的问题，以及正在进行尚未完成的工作，压缩成模型可参考"

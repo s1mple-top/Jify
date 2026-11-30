@@ -79,6 +79,10 @@ class BaseStreamConsumer:
         self.last_stream_error: Optional[Exception] = None
         # 出错时距上一个 payload chunk 的实际静默秒数，供错误提示显示真实耗时
         self.last_stall_seconds: float = 0.0
+        # 服务端报告的本次请求 token 用量（压缩判定用，与 UI 字符计数无关）。
+        # 0 表示网关未返回，调用方退回本地估算。
+        self.last_input_tokens: int = 0
+        self.last_output_tokens: int = 0
 
         try:
             _chunk_iter = iter(response)
@@ -177,6 +181,12 @@ class BaseStreamConsumer:
 
                 if chunk.finish_reason:
                     finish_reason = chunk.finish_reason
+
+                # usage-only chunk（choices=[]）不带 payload，不参与停滞检测，
+                # 但必须在这里收下：它是上下文总量的精确锚点。
+                if getattr(chunk, "input_tokens", 0):
+                    self.last_input_tokens = chunk.input_tokens
+                    self.last_output_tokens = getattr(chunk, "output_tokens", 0)
 
                 self._post_chunk(chunk)
 

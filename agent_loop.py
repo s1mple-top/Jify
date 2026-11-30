@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import asyncio
+import copy
 import json
 import math
 import concurrent.futures
@@ -24,7 +25,9 @@ logger = logging.getLogger(__name__)
 from context_manager import ContextManager
 
 from model_client import get_model_client, format_api_error
-from context_shed import persist_large_result, shed_tool_outputs, SUMMARY_HEADER
+from context_shed import (compress_with_shedding, estimate_tokens,
+                          persist_large_result, serialize_for_summary,
+                          shed_tool_results, SUMMARY_HEADER)
 from jify_tool import registry, ToolCall, should_parallel, _MAX_WORKERS
 from tools.registry import set_agent_config, reset_agent_config, accepts_timeout_param
 from tools.call_context import (
@@ -52,12 +55,106 @@ class Message:
 @dataclass
 class ModelConfig:
     """单个模型配置 —— 包含 provider / model / base_url / api_key 的完整配置"""
-    name: str            # 显示名称，如 "gpt-4o", "deepseek-chat"
+    name: str            # 显示名称，如 "gpt-4o", "deepseek-chat"；可带窗口标注如 "deepseek[1M]"
     provider: str        # openai | anthropic
     model: str           # 实际模型 ID，如 "gpt-4o-2024-08-06"
     base_url: str = ""
     api_key: str = ""
     extra_body: dict = field(default_factory=dict)
+    context_window: int = 0  # 上下文窗口 token 数；0 表示未确定，加载时按标注/映射表/默认值填充
+
+
+# 系列前缀 → 上下文窗口（token）。长前缀/更具体者在前，匹配到即返回。
+# 依据各厂商公开的模型卡；SFT/蒸馏一般不改窗口，故按系列判断可靠。
+# 第三方中转的自定义模型名匹配不上时走 _DEFAULT_CONTEXT_WINDOW。
+_SERIES_CONTEXT_WINDOWS: tuple = (
+    ("deepseek", 1_000_000),
+    ("gpt-6", 1_000_000),
+    ("gpt-5.5", 1_000_000),
+    ("gpt-5", 1_000_000),
+    ("o3", 200_000),
+    ("claude", 1_000_000),
+    ("gemini", 1_000_000),
+    ("qwen3", 262_000),
+    ("kimi-k2.7", 262_144),
+    ("kimi", 1_000_000),
+    ("glm", 1_000_000),
+    ("grok", 2_000_000),
+    ("mistral", 1_000_000),
+    ("ernie", 1_000_000),
+    ("minimax", 1_000_000),
+    ("step", 1_000_000),
+    ("mimo", 1_000_000),
+)
+
+_DEFAULT_CONTEXT_WINDOW = 1_000_000
+
+_WINDOW_ANNOTATION_RE = re.compile(r"\[\s*([0-9]+(?:\.[0-9]+)?)\s*([KMG])\s*\]\s*$", re.IGNORECASE)
+_WINDOW_UNIT = {"K": 1_000, "M": 1_000_000, "G": 1_000_000_000}
+
+
+def _parse_window_annotation(name: str) -> int:
+    """从 name 尾部的 [1M]/[256K]/[1.5M] 标注解析窗口 token 数，无标注返回 0。"""
+    if not name:
+        return 0
+    m = _WINDOW_ANNOTATION_RE.search(name)
+    if not m:
+        return 0
+    try:
+        return int(float(m.group(1)) * _WINDOW_UNIT[m.group(2).upper()])
+    except (ValueError, KeyError):
+        return 0
+
+
+def _series_context_window(model: str) -> int:
+    """按实际模型 ID 的前缀查系列窗口，未命中返回 0。"""
+    name = (model or "").lower()
+    for prefix, window in _SERIES_CONTEXT_WINDOWS:
+        if name.startswith(prefix):
+            return window
+    return 0
+
+
+def resolve_context_window(mc: "ModelConfig") -> int:
+    """确定模型窗口：显式标注 > 系列前缀 > 默认值。
+
+    优先级如此排序是因为标注是用户声明、最可靠；系列映射基于「SFT 不改窗口」
+    的经验，覆盖不到中转自定义名；默认值只在两者都失手时兜底。
+    """
+    w = _parse_window_annotation(mc.name)
+    if w:
+        return w
+    w = _series_context_window(mc.model)
+    if w:
+        return w
+    return _DEFAULT_CONTEXT_WINDOW
+
+
+def derive_compress_params(window_tokens: int) -> dict:
+    """按模型上下文窗口推导压缩相关参数（字符数）。
+
+    全部以 1M 窗口下的既有取值为基准等比缩放，保证换窗口时各参数仍互相配套：
+    单条工具结果闸门与条数门槛的配比不变，折叠段与摘要分块的比例不变。
+
+    字符数按 token 数 ×2 粗算（与项目内 //2 换算保持一致，中文略偏保守）。
+    """
+    w = max(int(window_tokens or 0), 1)
+    ratio = w / 1_000_000
+    window_chars = w * 2
+    return {
+        # 阈值取窗口的 85%，留余量给 system prompt、tool schemas 与输出。
+        # 90% 时 MAX_TOKENS 预留（默认 32K）在小窗口模型上会吃掉大半余量
+        # （128K 窗口只剩 12.8K 可用），85% 把余量提到 19.2K。
+        "context_compress_threshold": int(window_chars * 0.85),
+        # token 口径阈值：供「usage 锚定 + 增量估算」的压缩判定使用。
+        # 与上面的字符阈值并存 —— 字符阈值仍派生各类字符预算（摘要上限、
+        # 规则截断块大小、召回提示预算），那些本来就是字符量纲，不受影响。
+        "context_compress_threshold_tokens": int(w * 0.85),
+        # 降级分块的单块上限（1M 下 400000）
+        "summary_chunk_chars": max(1000, int(400_000 * ratio)),
+        # 单条工具结果闸门（1M 下 50000）
+        "tool_result_max_chars": max(1000, int(50_000 * ratio)),
+    }
 
 
 @dataclass
@@ -78,22 +175,14 @@ class AgentConfig:
     SelfEvolutionModel: str= ""
     SelfEvolutionTurn: int = 8  # 每 N 轮做一次画像提取
     enabled_plugins: Optional[List[str]] = None  # None = 全部加载
-    context_compress_threshold: int = 1800000  # 总字符数超过此阈值时触发上下文压缩
-    # 单轮长程折叠：按 API 轮次分组后，尾部保留的字符预算（按 token 预算
-    # 换算的字符额度，不再用「保留最近 N 块」固定窗口）
-    compact_keep_chars: int = 175000
-    summary_chunk_chars: int = 60000  # 降级分块压缩时单块字符上限（整段压缩失败后才用）
-    summary_prompt_cap: int = 200000  # 单次压缩摘要请求的原文上限（字符），超出直接 peel 不摘要
+    context_compress_threshold: int = 1700000  # 字符口径阈值：派生摘要上限/规则截断块/召回提示等字符预算。按 1M 窗口（约 200 万字符）留 15% 余量得出
+    context_compress_threshold_tokens: int = 850000  # token 口径阈值：压缩判定用（usage 锚定 + 增量估算）。按 1M 窗口留 15% 余量得出，不开放配置
+    summary_chunk_chars: int = 400000  # 降级分块压缩时单块字符上限（整段压缩失败后才用）
     summary_parallel_workers: int = 2  # 分段摘要并行度（1 = 串行），兼顾限流风险与折叠延迟
-    summary_model: str = ""  # 独立摘要模型（空 = 用主模型），可指向便宜大窗模型
     summary_timeout: float = 600.0  # 摘要单次请求超时（秒），2 次尝试；整段压缩需给足，等待可被 Ctrl+C 中断
     # 工具结果摄入侧闸门（级 0）：超限即落盘，上下文只留 preview，避免巨型结果先进上下文再压
     tool_result_max_chars: int = 50000  # 单条工具结果上限（字符），<=0 关闭闸门
     tool_result_preview_chars: int = 2000  # 落盘后上下文中保留的 preview 字符数
-    # 历史工具结果减重（级 1）：按条数触发，一次清到保留窗口，保留消息结构与 tool_call_id
-    tool_shed_enabled: bool = True  # 级 1 总开关
-    tool_shed_trigger_count: int = 20  # 未清空的工具结果超过此条数才动手（避免逐条清、反复改写前缀）
-    tool_shed_keep_recent: int = 10  # 保留最近 N 条工具结果原文（工作现场）
     models: List[ModelConfig] = field(default_factory=list)  # 多模型配置列表
     active_model_name: Optional[str] = None  # 当前激活的模型配置名，None 表示 config.yaml 首个默认
 
@@ -119,14 +208,16 @@ class AgentConfig:
         models = []
         for entry in (models_raw if isinstance(models_raw, list) else []):
             if isinstance(entry, dict):
-                models.append(ModelConfig(
+                mc = ModelConfig(
                     name=entry.get("name", ""),
                     provider=entry.get("provider", "openai"),
                     model=entry.get("model", ""),
                     base_url=entry.get("base_url", ""),
                     api_key=entry.get("api_key", ""),
                     extra_body=entry.get("extra_body", {}),
-                ))
+                )
+                mc.context_window = resolve_context_window(mc)
+                models.append(mc)
 
         # 只解析 models 列表：有则取第一个，否则回退到默认值。
         if models:
@@ -136,19 +227,28 @@ class AgentConfig:
             base_url = first.base_url
             api_key = first.api_key
             extra_body = first.extra_body
+            active_window = first.context_window
         else:
             model = defaults.model
             provider = defaults.provider
             base_url = defaults.base_url
             api_key = defaults.api_key
             extra_body = defaults.extra_body
-            models.append(ModelConfig(
+            fallback = ModelConfig(
                 name=model,
                 provider=provider,
                 model=model,
                 base_url=base_url,
                 api_key=api_key,
-            ))
+            )
+            fallback.context_window = resolve_context_window(fallback)
+            active_window = fallback.context_window
+            models.append(fallback)
+
+        # 压缩参数按激活模型的窗口派生，不再开放配置：
+        # 阈值配大会导致折叠不及时而 API 溢出，配小则频繁折叠浪费 token，
+        # 且其余参数需与阈值配套缩放，单独配置容易互相矛盾。
+        derived = derive_compress_params(active_window)
 
         return cls(
             model=model,
@@ -166,18 +266,16 @@ class AgentConfig:
             SelfEvolutionModel=raw.get("SelfEvolutionModel", defaults.SelfEvolutionModel),
             SelfEvolutionTurn=raw.get("SelfEvolutionTurn", defaults.SelfEvolutionTurn),
             enabled_plugins=raw.get("enabled_plugins", defaults.enabled_plugins),
-            context_compress_threshold=raw.get("context_compress_threshold", defaults.context_compress_threshold),
-            compact_keep_chars=raw.get("compact_keep_chars", defaults.compact_keep_chars),
-            summary_chunk_chars=raw.get("summary_chunk_chars", defaults.summary_chunk_chars),
-            summary_prompt_cap=raw.get("summary_prompt_cap", defaults.summary_prompt_cap),
+            # 压缩五参数全部按激活模型窗口派生，不开放配置：
+            # 阈值配大会导致折叠不及时而 API 溢出，配小则频繁折叠浪费 token；
+            # 其余四个需与阈值配套缩放，单独配置容易互相矛盾。
+            context_compress_threshold=derived["context_compress_threshold"],
+            context_compress_threshold_tokens=derived["context_compress_threshold_tokens"],
+            summary_chunk_chars=derived["summary_chunk_chars"],
             summary_parallel_workers=raw.get("summary_parallel_workers", defaults.summary_parallel_workers),
-            summary_model=raw.get("summary_model", defaults.summary_model),
             summary_timeout=raw.get("summary_timeout", defaults.summary_timeout),
-            tool_result_max_chars=raw.get("tool_result_max_chars", defaults.tool_result_max_chars),
+            tool_result_max_chars=derived["tool_result_max_chars"],
             tool_result_preview_chars=raw.get("tool_result_preview_chars", defaults.tool_result_preview_chars),
-            tool_shed_enabled=raw.get("tool_shed_enabled", defaults.tool_shed_enabled),
-            tool_shed_trigger_count=raw.get("tool_shed_trigger_count", defaults.tool_shed_trigger_count),
-            tool_shed_keep_recent=raw.get("tool_shed_keep_recent", defaults.tool_shed_keep_recent),
             models=models,
         )
 
@@ -194,8 +292,11 @@ class AgentConfig:
         return [m.name for m in self.models]
 
     def activate_model(self, name: str) -> bool:
-        """
-        激活指定模型配置 —— 同步 provider / model / base_url / api_key / extra_body
+        """激活指定模型配置 —— 同步 provider / model / base_url / api_key / extra_body
+
+        压缩五参数随模型的上下文窗口一起重算：切换到不同窗口的模型时，
+        阈值与分块、闸门必须同步缩放，否则会出现「阈值按旧窗口、实际窗口更小」
+        导致的溢出。
         """
         mc = self.get_model_config(name)
         if not mc:
@@ -206,6 +307,11 @@ class AgentConfig:
         self.api_key = mc.api_key
         self.extra_body = (mc.extra_body or {}).copy()
         self.active_model_name = name
+        derived = derive_compress_params(mc.context_window)
+        self.context_compress_threshold = derived["context_compress_threshold"]
+        self.context_compress_threshold_tokens = derived["context_compress_threshold_tokens"]
+        self.summary_chunk_chars = derived["summary_chunk_chars"]
+        self.tool_result_max_chars = derived["tool_result_max_chars"]
         return True
 
 
@@ -476,6 +582,25 @@ class AgentLoop:
         self._resume_messages: List[Message] = []  # /resume 加载的历史消息
         self._last_api_error: Optional[str] = None
         self._emergency_count: int = 0  # 本轮紧急压缩累计次数，run() 开始时复位（见 emergency_compress_limit）
+        # 本轮是否已做过「压缩历史」。避免同一次超限里反复调模型压同一段历史。
+        self._emergency_history_done: bool = False
+        # 本轮全量压缩（含当前轮往返）的调用次数。保留窗口按它递减，
+        # 否则反复调用得到同样大小、重试永远不收敛。
+        self._all_compress_count: int = 0
+        # 上下文 token 锚定（仅用于压缩判定，UI 的字符计数不受影响）：
+        #   _usage_anchor_tokens —— 上次请求服务端报告的 input+output 总量
+        #   _usage_anchor_count  —— 那次请求覆盖到的 messages 条数
+        # 锚点之后新增的消息（工具结果等）尚未被服务端计费，用本地估算补上。
+        # 这样误差只落在最近几条上，不会随轮次累积；锚点为 0（网关不返回 usage）
+        # 时退回全量估算。
+        self._usage_anchor_tokens: int = 0
+        self._usage_anchor_count: int = 0
+        self._last_request_msg_count: int = 0
+        # 本地估算的在线校准系数（实际 token / 估算 token），初始 1.0。
+        # 每拿到一次服务端 usage 就用 EMA 修正，使「4 字节 = 1 token」这个
+        # 粗略换算逐步贴合该模型真实的 tokenizer 表现。
+        self._estimate_ratio: float = 1.0
+        self._estimate_ratio_samples: int = 0
         self._turn_start_idx: int = 0  # 本轮新增消息的起始索引（折叠前缀时保留尾部）
         self._turn_archived: bool = True  # 本轮消息是否已归档进 _session_messages（True=无待归档）
         self._dirty: bool = False  # 自上次落库后是否有新增归档，False 时 save_conversation 直接跳过
@@ -488,7 +613,6 @@ class AgentLoop:
         self._summary_lock = threading.Lock()
         self._summary_fail_streak: int = 0
         self._summary_cooldown_until: float = 0.0
-        self._active_turn_transcript: Optional[List[Dict]] = None  # run() 本轮 transcript 引用
         self._console: Any = None  # 本轮 console 引用（压缩进度实时回报用）
 
         # 活跃流引用：ESC 中断时关闭底层 HTTP 连接
@@ -708,6 +832,8 @@ class AgentLoop:
         old = list(self.messages)
         self.messages = new_msgs
         self._mark_folded_stream(old)
+        # 序列被整体重写，旧 usage 锚点的「输入量 + 覆盖条数」不再对应现有内容
+        self._invalidate_usage_anchor()
 
     def _archive_current_turn(self) -> None:
         """把本轮新增消息归档进 _session_messages（幂等，每轮至多归档一次）。
@@ -837,6 +963,8 @@ class AgentLoop:
         self.iteration_count = 0
         self._last_api_error = None
         self._emergency_count = 0  # 紧急压缩额度按轮计：一天期任务不应被历史轮的失败额度锁死
+        self._emergency_history_done = False  # 历史压缩标记按轮复位
+        self._all_compress_count = 0  # 全量压缩的保留窗口按轮复位
         self._interrupt_requested = False
         self._interrupt_event.clear()
         # 轮次起点兜底：上一轮异常退出（中断 / API 报错）可能残留思考原文，
@@ -844,12 +972,14 @@ class AgentLoop:
         console.last_reasoning_content = ""
         from tools.approval import clear_break, clear_auto_approve
         clear_break()
+        # 上一轮压缩成功后若未走到 end_turn（Ctrl+C 等），该标记会残留到本 run，
+        # 吞掉本 run 首轮的 pending 记录。轮次起点统一复位。
+        self.ctx._skip_pending_once = False
         # 轮次级免审批（审批时按 s）只在本轮内有效，轮次起点重置
         clear_auto_approve()
 
         run_start = time.time()
 
-        console.token_num = 0
 
         # Hook before_prompt_build
         ctx = hook_manager.trigger("before_prompt_build", {
@@ -900,8 +1030,6 @@ class AgentLoop:
         # True，run() finally 的兜底归档 no-op，不会把上轮消息重复归档
         self._turn_archived = False
         # 轮内折叠状态：分组在压缩时现算，无需在此重置
-        # 挂载本轮 transcript 引用（同一 list 对象），供路径 C 折叠时占位清理
-        self._active_turn_transcript = _turn_transcript
 
         # Hook after_prompt_build
         hook_manager.trigger("after_prompt_build", {
@@ -929,6 +1057,11 @@ class AgentLoop:
 
             self.iteration_count += 1
 
+            # 后台 exec 完成事件注入点：上一轮 tool_calls 已全部执行完、
+            # 本轮请求未组装，此处插入 user 消息不破坏 assistant/tool 配对。
+            # loop 已结束期间完成的任务滞留队列，下一轮 run() 首轮在此搭车注入。
+            self._inject_background_events()
+
             # 发送前预检：总字符超阈值先折叠前缀，避免带着超长序列发请求后
             # 一步跨过真实模型窗口导致 API 报错（把检查点从「迭代末」提前到「发请求前」）。
             # preserve_current=True：本轮尚未产出回复，绝不能把用户真实问题一并摘要化。
@@ -952,14 +1085,26 @@ class AgentLoop:
             except Exception as e:
                 # 完整堆栈只在 debug 级别留档，默认只给一行友好提示
                 logger.debug("API call failed at iteration %d", self.iteration_count, exc_info=True)
-                # 紧急压缩：上下文溢出 → 压缩后重试。额度按轮累计（run() 开始复位），
-                # 单轮内耗尽说明路径 C 折叠已无法收敛，继续重试无意义。
+                # 紧急压缩：上下文溢出 → 阶梯压缩后重试。额度按轮累计（run() 开始复位），
+                # 单轮内耗尽说明所有阶梯都无法收敛，继续重试无意义。
                 if (self._emergency_count < self.config.emergency_compress_limit
                         and self._looks_like_context_overflow(e)):
                     self._emergency_count += 1
                     self._notify("[上下文溢出] 正在调用模型压缩上下文...")
-                    self._emergency_compress(user_message)
-                    continue
+                    if self._emergency_compress(user_message):
+                        continue
+                    # 阶梯耗尽：如实上报压缩失败，不再空烧注定失败的请求
+                    self._last_api_error = "上下文压缩失败：所有压缩阶梯均未收敛"
+                    friendly = ("上下文压缩失败：清空工具结果并做规则截断后仍超出模型窗口。"
+                                "请用 /clear 清空会话或换更大窗口的模型后重试。")
+                    tool_calls = []
+                    text_content = friendly
+                    try:
+                        console.report_api_error(friendly)
+                    except Exception:
+                        pass
+                    event_bus.put(UIEvent("ERROR", friendly))
+                    break
                 self._last_api_error = str(e)
                 tool_calls = []
                 friendly = format_api_error(e)
@@ -978,6 +1123,14 @@ class AgentLoop:
                 console.consume_stream(response, self._interrupt_event)
 
             self._active_stream = None  # 流已消费完毕或被中断，清除引用
+
+            # 记录服务端报告的 token 用量作为上下文锚点。游标取「本次请求实际
+            # 发送的消息条数」——其后新增的工具结果尚未被服务端计费，需本地估算。
+            self._record_usage_anchor(
+                getattr(console, "last_input_tokens", 0),
+                getattr(console, "last_output_tokens", 0),
+                self._last_request_msg_count,
+            )
 
             # 等待打印线程结束
             # printer.join(timeout=1)
@@ -1001,8 +1154,19 @@ class AgentLoop:
                         and self._looks_like_context_overflow(_stream_error)):
                     self._emergency_count += 1
                     self._notify("[上下文溢出] 正在调用模型压缩上下文...")
-                    self._emergency_compress(user_message)
-                    continue
+                    if self._emergency_compress(user_message):
+                        continue
+                    self._last_api_error = "上下文压缩失败：所有压缩阶梯均未收敛"
+                    friendly = ("上下文压缩失败：清空工具结果并做规则截断后仍超出模型窗口。"
+                                "请用 /clear 清空会话或换更大窗口的模型后重试。")
+                    # 半截文本不能当最终回复（会误导为正常产出），清空走错误收尾
+                    text_content = ""
+                    try:
+                        console.report_api_error(friendly)
+                    except Exception:
+                        pass
+                    event_bus.put(UIEvent("ERROR", friendly))
+                    break
                 self._last_api_error = str(_stream_error)
                 friendly = format_api_error(_stream_error)
                 # 半截文本不能当最终回复（会误导为正常产出），清空走错误收尾
@@ -1117,6 +1281,15 @@ class AgentLoop:
 
             # 清空 reasoning_content，下轮 consume_stream 会重新填充
             console.last_reasoning_content = ""
+
+            # transcript 记录本轮 assistant 动作。必须带上 tool_calls：
+            # 调工具那一轮的 content 通常是空串，只有 tool_calls 能说明"执行了什么"，
+            # 缺了它上下文压缩后只剩一堆无来源的工具输出（见 context_manager._format_turn）。
+            _turn_transcript.append({
+                "role": "assistant",
+                "content": text_content or "",
+                "tool_calls": tool_calls or [],
+            })
 
             # 执行工具（传入预执行结果，已完成的直接跳过） 兜底策略，防止fire漏掉
             results = self._execute_tools(tool_calls, pre_results)
@@ -1510,6 +1683,9 @@ class AgentLoop:
                 stream=True,
                 extra_body=extra_body
             )
+            # 本次请求实际发送的消息条数：usage 锚点的游标。其后新增的工具结果
+            # 尚未被服务端计费，压缩判定时需对这部分做本地估算。
+            self._last_request_msg_count = len(api_messages)
 
             # 保存活跃流引用，供 interrupt() 关闭底层连接
             self._active_stream = response
@@ -1576,7 +1752,7 @@ class AgentLoop:
                     time.time() + self._summary_cooldown_sec(self._summary_fail_streak))
 
     def _summarize(self, prompt: str, count_failure: bool = True) -> str:
-        """调用 LLM 做摘要压缩（优先用独立 summary_model，未配置则用主模型）
+        """调用 LLM 做摘要压缩（固定走主模型，与主对话共用同一套 provider 配置）
 
         连续失败达上限后进入冷却期：期间直接返回空串，由调用方走规则兜底，
         避免长任务里每次折叠都等一次超时。冷却结束自动放行一次探活。
@@ -1607,7 +1783,7 @@ class AgentLoop:
                 box["resp"] = self.model_client.chat(
                     messages=[{"role": "user", "content": prompt}],
                     tool_schemas=[],
-                    model=self.config.summary_model or self.config.model,
+                    model=self.config.model,
                     stream=False,
                     # 摘要 prompt 每次唯一、永不命中缓存，打 cache_control 只会
                     # 让 Anthropic 官方按 1.25x 收取缓存写入费，故跳过断点注入
@@ -1656,7 +1832,8 @@ class AgentLoop:
     )
 
     def _summarize_long(self, text: str, instruction: str = None,
-                        allow_rule_fallback: bool = True) -> str:
+                        allow_rule_fallback: bool = True,
+                        allow_chunking: bool = True) -> str:
         """压缩超长文本：单次整段优先，失败才降级为分块（map-reduce）。
 
         默认认为模型窗口足够容纳整段折叠文本，故先整段一次压缩——分段会把
@@ -1664,7 +1841,7 @@ class AgentLoop:
         跨块的「改这里 / 还是不行」类指代会被各自提炼成互相矛盾的结论。
         整段压缩保住完整上下文，也省掉 map 的并行等待与 reduce 的同步调用。
 
-        整段失败（超窗口/超时/空返回）时才降级分块：块边界优先在 '\\n['
+        整段失败（超窗口/超时/空返回）时才降级分块：块边界优先在 '\\\\n['
         消息头处切开，逐块摘要后 reduce 合并一次。降级路径的失败正常计入
         熔断；整段试探本身不计（见 _summarize 的 count_failure）。全部失败
         时退化为规则式截断（_rule_based_fold），确定性产出非空结果。
@@ -1676,6 +1853,10 @@ class AgentLoop:
             allow_rule_fallback: LLM 失败时是否允许规则截断兜底。历史折叠
                 必须收敛故为 True；工具结果压缩应为 False——LLM 失败时返回
                 空串，由调用方降级为硬截断（保留原文头尾，优于行级规则截断）。
+            allow_chunking: 整段失败后是否允许降级为分块压缩。压缩阶梯用
+                False——分块是最后手段，必须在清理工具结果之类更省的手段
+                试完之后才轮到它，否则分块一旦成功就会静默吞掉那些阶梯
+                （它对外总是返回非空，调用方再也拿不到失败信号）。
         """
         chunk = max(self.config.summary_chunk_chars, 1000)
         prefix = instruction if instruction is not None else self._SUMMARY_CHUNK_INSTRUCTION
@@ -1685,22 +1866,39 @@ class AgentLoop:
         if r:
             return r
 
+        # 调用方禁止分块（压缩阶梯的前几级）→ 如实返回失败，让外层继续
+        # 尝试清理工具结果等更省的手段
+        if not allow_chunking:
+            return ""
+
         if len(text) <= chunk:
             return self._rule_based_fold(text) if allow_rule_fallback else ""
 
-        # 分块
-        chunks = []
-        start = 0
-        while start < len(text):
-            end = min(start + chunk, len(text))
-            if end < len(text):
-                cut = text.rfind("\n[", start, end)
-                if cut > start + chunk // 2:
-                    end = cut + 1
-            chunks.append(text[start:end])
-            start = end
+        # 分块压缩：近乎兜底路径，正常不会走到这里。
+        #
+        # 只在「整段压缩失败」且调用方允许分块时才走。压缩阶梯会传
+        # allow_chunking=False，先尝试清理工具结果这类更省的手段，全部失败
+        # 后才回头用它做最后一搏——否则分块一旦成功就会静默吞掉那些阶梯。
+        #
+        # 策略：块数从 2 起逐级翻倍，最多两轮（2 块、4 块）。每多一个断点就
+        # 多断一条跨块因果链（map 阶段各块互不知全局任务，「改这里/还是不行」
+        # 类指代会被切成互相矛盾的结论），故优先用最少块数。
+        #
+        # 不再往下细分：按阈值派生关系，2 块每块必然小于窗口的 90%，理论上
+        # 一轮就该成功；连续两轮都失败说明模型本身不可用，切更多块无意义，
+        # 退规则截断保证收敛即可。
+        n_parts = 2
+        partials: List[str] = []
+        for _ in range(2):
+            chunks = self._split_text(text, n_parts)
+            # 分块阶段失败不计熔断：块仍过大与「模型不可用」是两回事，
+            # 计入会让逐级细分被熔断短路，退不到本可成功的更小块数。
+            partials = [p for p in self._map_summarize(
+                chunks, prefix, count_failure=False) if p]
+            if partials:
+                break
+            n_parts *= 2
 
-        partials = [p for p in self._map_summarize(chunks, prefix) if p]
         if not partials:
             return self._rule_based_fold(text) if allow_rule_fallback else ""
 
@@ -1719,7 +1917,31 @@ class AgentLoop:
         # reduce 失败或合并后仍超长：分段摘要本身已是压缩态，直接使用
         return merged
 
-    def _map_summarize(self, chunks: List[str], prefix: str) -> List[str]:
+    def _split_text(self, text: str, n_parts: int) -> List[str]:
+        """把 text 均分成 n_parts 块，边界优先落在消息头（'\\n['）处。
+
+        均分而非按固定大小切：调用方按「最少块数」策略逐级细分，这里只需
+        保证每块长度接近、且不在一条消息中间断开。
+        """
+        n = max(1, int(n_parts))
+        if len(text) <= n or n == 1:
+            return [text]
+        chunks: List[str] = []
+        start = 0
+        total = len(text)
+        for i in range(1, n):
+            target = start + (total - start) // (n - i + 1)
+            cut = text.rfind("\n[", start + 1, target)
+            # 切点需落在目标点前半段内，否则块会失衡
+            if cut > start + (target - start) // 2:
+                target = cut + 1
+            chunks.append(text[start:target])
+            start = target
+        chunks.append(text[start:])
+        return [c for c in chunks if c]
+
+    def _map_summarize(self, chunks: List[str], prefix: str,
+                       count_failure: bool = True) -> List[str]:
         """并行压缩各分块，返回与 chunks 顺序一致的摘要列表（失败块为空串）。
 
         map 阶段的各块彼此独立，串行会在同一次折叠里叠加 N 倍单次延迟（实测
@@ -1734,13 +1956,13 @@ class AgentLoop:
         if workers <= 1:
             out = []
             for i, c in enumerate(chunks, 1):
-                out.append(self._summarize(prefix + c))
+                out.append(self._summarize(prefix + c, count_failure=count_failure))
                 self._notify(f"[compact] 摘要进度 {i}/{len(chunks)}")
             return out
         # 预热 client：lru_cache 不做 single-flight，并发首次创建会重复构造客户端
         self.model_client
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._summarize, prefix + c): i
+            futures = {pool.submit(self._summarize, prefix + c, count_failure): i
                        for i, c in enumerate(chunks)}
             out: List[str] = [""] * len(chunks)
             done = 0
@@ -1773,22 +1995,6 @@ class AgentLoop:
             result = "[...前文截断...]\n" + result[-cap:]
         return result or "[空轨迹]"
 
-    def _summarize_messages(self, messages: List[Message]) -> str:
-        """对一组消息做一次全量 LLM 压缩，返回摘要文本（阶段4 兜底通道）。
-
-        与旁路每 N 轮的增量压缩相互独立：把整段正文交给 LLM 一次性总结，
-        供无可用摘要时直接替换正文上下文使用。非 system 消息为空时返回空串。
-        """
-        non_system = [m for m in messages if m.role != "system"]
-        if not non_system:
-            return ""
-        full_context = "\n\n".join(
-            f"[{m.role}] {m.content}" for m in non_system
-        )
-        # 超长文本走分段压缩（防摘要请求自身超窗）；LLM 失败时内部有规则兜底，
-        # 保证返回非空——折叠必须成功，否则上下文无法收敛
-        return self._summarize_long(full_context)
-
     @staticmethod
     def _format_tool_calls_text(tool_calls: List[Dict]) -> str:
         """将 tool_calls 列表转为可读文本描述，用于保存对话时替代原始 tool_calls 字段。
@@ -1820,6 +2026,49 @@ class AgentLoop:
             except Exception:
                 pass
         event_bus.put(UIEvent("MESSAGE", message))
+
+    # 后台完成事件单条输出尾部预算：事件是「通知」不是「结果搬运」，
+    # 全文留在日志文件里，模型需要时用 read_file/exec cat 取。
+    _BG_EVENT_TAIL_CHARS = 1500
+
+    def _inject_background_events(self) -> None:
+        """drain exec 后台完成事件，包成 system-reminder 的 user 消息注入。
+
+        只在迭代开头调用（tool_calls 已全部配对），协议安全。
+        无事件时 no-op，不产生任何消息。
+        """
+        from tools.builtin.exec_tool import drain_background_events
+        events = drain_background_events()
+        if not events:
+            return
+        lines = []
+        for ev in events:
+            status = ("被硬超时强制终止" if ev.get("hard_killed")
+                      else f"已退出（exit {ev.get('exit_code')}）")
+            tail = ""
+            try:
+                with open(ev["log_path"], "r", errors="replace") as f:
+                    content = f.read()
+                tail = content[-self._BG_EVENT_TAIL_CHARS:].strip()
+            except Exception:
+                tail = "(日志读取失败)"
+            lines.append(
+                f"- 命令: {ev.get('command', '')}\n"
+                f"  状态: {status}，pid={ev.get('pid')}\n"
+                f"  完整输出: {ev.get('log_path')}\n"
+                f"  输出尾部:\n{tail}"
+            )
+        text = (
+            "<system-reminder>\n"
+            "以下后台 exec 命令已完成（此前因软超时转入后台）。这是系统事件通知，"
+            "不是用户的新指令。请结合你转后台时的意图继续推进任务；"
+            "输出尾部仅供参考，需要全文时读取日志文件。\n"
+            + "\n".join(lines) +
+            "\n</system-reminder>"
+        )
+        self.messages.append(Message(role="user", content=text))
+        self.messages[-1]._stream_id = self._persist_stream("user", text)
+        event_bus.put(UIEvent("Token_Send", len(text)))
 
     def _set_phase(self, phase: str) -> None:
         """同步状态栏 phase（如 compressing）；console 不支持时静默跳过。
@@ -1916,34 +2165,8 @@ class AgentLoop:
                 if path:
                     self._recent_read_paths.append(str(path))
 
-    def _shed_tool_outputs(self, head: List[Message], turn_start_idx: int) -> bool:
-        """级 1 减重：把早期工具结果换成占位符（委托 context_shed 公共实现）。
-
-        主 agent 只需提供「保护尾部」边界（本轮 user 下标），其余判定（阈值、
-        条数触发、收益门槛、收敛门槛）与 subagent / team worker 共用同一套逻辑，
-        避免三处各写一份、行为漂移。
-
-        Args:
-            head: system 消息列表（公共函数内部自行跳过，此处仅为签名兼容）
-            turn_start_idx: 本轮 user 原文下标，其后内容不清理（保留工作现场）
-
-        Returns:
-            True 表示确实清空了一批内容。
-        """
-        try:
-            changed, _saved = shed_tool_outputs(
-                self.messages,
-                self.config,
-                notify=self._notify,
-                session_id=self._session_id,
-                protect_tail_from=turn_start_idx,
-            )
-            return changed
-        except Exception:
-            logger.debug("shed tool outputs failed", exc_info=True)
-            return False
-
-    def _maybe_compact_prefix(self, preserve_current: bool = False) -> None:
+    def _maybe_compact_prefix(self, preserve_current: bool = False,
+                              only_replace: bool = False) -> None:
         """上下文超阈值时折叠前缀历史。
 
         统一入口，纯对话轮与工具轮均需调用，避免折叠检查点被
@@ -1952,33 +2175,27 @@ class AgentLoop:
         Args:
             preserve_current: 发送前预检模式。True 时禁止把「本轮进行中的 user」
                 随历史一并压进摘要（会丢失真实问题），只折叠本轮之前的历史。
+            only_replace: 只做「用已有摘要替换已压缩正文」这一零 LLM 动作。
+                紧急压缩阶梯用 True —— 其余压缩路径由 _emergency_compress
+                自己按序驱动（先压历史、再压全部），避免这里顺带折叠当前轮。
         """
-        _total_chars = sum(len(str(m)) for m in self.messages)
-        if _total_chars > self.config.context_compress_threshold:
-            # 级 1 先行：清空早期工具结果（零 LLM、零失败风险）。
-            # 只有压到水位以下才罢手；否则继续走摘要路径（级 2/3）。
-            head = [m for m in self.messages if m.role == "system"]
-            try:
-                self._shed_tool_outputs(head, self._turn_start_idx)
-            except Exception:
-                # 减重是旁路优化，任何异常都不能阻断主流程压缩
-                logger.debug("shed tool outputs failed", exc_info=True)
+        # 两套度量并行判定（usage 锚定+估算 / 字符÷2），任一超阈值即压缩
+        if not self._should_compress():
+            return
 
-            _total_chars = sum(len(str(m)) for m in self.messages)
-            if _total_chars <= self.config.context_compress_threshold:
-                return  # 仅靠清空工具结果就已收敛，无需摘要
-
-            self._set_phase("compressing")
-            try:
-                self._compact_prefix(self._turn_start_idx, preserve_current=preserve_current)
-            except KeyboardInterrupt:
-                # 约定：压缩被中断即放弃本次压缩，上下文原样保留。
-                # 只打开熔断 —— 下次触发压缩时 _summarize 直接走本地规则截断
-                # （零网络调用），用户重发不会又卡在同一个不响应的请求上。
-                self._trip_summary_breaker()
-                raise
-            finally:
-                self._set_phase("idle")
+        self._set_phase("compressing")
+        try:
+            self._compact_prefix(self._turn_start_idx,
+                                 preserve_current=preserve_current,
+                                 only_replace=only_replace)
+        except KeyboardInterrupt:
+            # 约定：压缩被中断即放弃本次压缩，上下文原样保留。
+            # 只打开熔断 —— 下次触发压缩时 _summarize 直接走本地规则截断
+            # （零网络调用），用户重发不会又卡在同一个不响应的请求上。
+            self._trip_summary_breaker()
+            raise
+        finally:
+            self._set_phase("idle")
 
     def _trip_summary_breaker(self) -> None:
         """立即打开摘要熔断：用户已放弃本次压缩，说明摘要通道不可用。
@@ -1992,7 +2209,8 @@ class AgentLoop:
             self._summary_cooldown_until = time.time() + self._summary_cooldown_sec(
                 self._SUMMARY_FAIL_LIMIT + 2)
 
-    def _compact_prefix(self, turn_start_idx: int, preserve_current: bool = False) -> None:
+    def _compact_prefix(self, turn_start_idx: int, preserve_current: bool = False,
+                        only_replace: bool = False) -> None:
         """超阈值折叠前缀，置于序列前端。分两条路径：
 
         边界 = ctx.get_compress_boundary()：session_summary **已覆盖到**的下标。
@@ -2010,28 +2228,36 @@ class AgentLoop:
         Args:
             preserve_current: 发送前预检模式。无摘要兜底分支中，仅压缩「本轮之前的历史」并
                 保留本轮 user 原文；无历史可压（如第一轮）时不动作，避免把用户真实问题摘要化。
+            only_replace: 只允许「用已有摘要替换已压缩正文」这一零 LLM 动作；
+                无摘要可替换时什么都不做，交由调用方按序驱动后续压缩。
         """
         head = [m for m in self.messages if m.role == "system"]
         summary = self.ctx.get_session_summary()
 
         if not summary:
+            if only_replace:
+                return
             if preserve_current:
                 # 发送前预检、且尚无旁路摘要：绝不能压「含本轮」的全部内容，
                 # 否则用户本轮真实问题会被摘要化后发给模型。
                 if turn_start_idx <= len(head):
-                    # 第一轮无跨轮历史可压：按 API 轮次折叠本轮已完成的迭代
-                    self._fold_api_rounds(head, turn_start_idx)
+                    # 第一轮无跨轮历史可压：整个上下文都是本轮产生的，
+                    # 直接压缩全部（保留 user 原文）。压缩请求超窗时内部按
+                    # 体积降序清工具结果后重试。
+                    self._compress_all_with_shedding()
                     return
                 # 只压本轮之前的历史，保留本轮 user 原文
                 history = self.messages[len(head):turn_start_idx]
                 self._collect_read_paths(history)  # 折叠后这些消息不再存在，先记下读过的文件
                 self._notify(f"[compact] 正在压缩历史上下文（{len(history)} 条消息，"
                              "同步调用模型，可能需要数十秒）...")
-                folded = self._summarize_messages(history)
+                # 与紧急压缩共用压缩通道：压缩请求超窗时清副本里的历史 tool 后重试。
+                # 此处无已有摘要，走 _summarize_compaction 分支。
+                folded = self._summarize_body_with_shedding(
+                    history, len(history), require_existing_summary=False)
                 if not folded:
                     return
-                self.ctx.session_summary = folded
-                self.ctx._pending_compress.clear()
+                self.ctx.replace_summary(folded)
                 head_msgs = head + [
                     Message(role="user", content=self._summary_message_text(folded)),
                 ]
@@ -2040,28 +2266,12 @@ class AgentLoop:
                 return
 
             # 兜底：尚无旁路摘要（如不足一轮压缩周期就已超阈值）。
-            # 先按 API 轮次折叠：保留 compact_keep_chars 预算内的工作现场，
-            # 优于把一切压成一条摘要。无可压轮次（如单个巨型工具结果一步撑爆）
-            # 才退化为全量压缩。
-            if self._fold_api_rounds(head, turn_start_idx):
-                return
-            # 全量压缩「全部上下文（含本轮）」，直接把摘要替换进正文后继续处理。
-            # 本轮 user 原文必须原样保留：它是任务指令锚点，摘要化会导致长任务跑偏
+            # 全量压缩（含本轮往返），本轮 user 原文原样保留 —— 它是任务指令
+            # 锚点，摘要化会导致长任务跑偏。压缩请求超窗时内部按体积降序
+            # 清工具结果后重试。
             self._notify(f"[compact] 正在全量压缩上下文（{len(self.messages)} 条消息，"
                          "同步调用模型，可能需要数十秒）...")
-            self._collect_read_paths(self.messages)
-            summary = self._summarize_compaction(self.messages)
-            if not summary:
-                return
-            self.ctx.session_summary = summary
-            self.ctx._pending_compress.clear()
-            self.ctx._skip_pending_once = True  # 本轮已并入摘要，end_turn 不再重复入 pending
-            keep_user = self.messages[turn_start_idx] if turn_start_idx < len(self.messages) else None
-            head_msgs = head + [Message(role="user", content=self._summary_message_text(summary))]
-            if keep_user is not None:
-                head_msgs.append(keep_user)
-            self._replace_messages(head_msgs)
-            self._turn_start_idx = len(head) + 1
+            self._compress_all_with_shedding()
             return
 
         # 摘要消息若已存在，固定停靠在 head 之后（下标 len(head)）
@@ -2075,21 +2285,24 @@ class AgentLoop:
         effective = boundary - len(head) - (1 if has_summary_msg else 0)
 
         if effective <= 0:
+            if only_replace:
+                return  # 只做零 LLM 替换，路径 B 交给调用方按序驱动
             # 路径 B：无可直接替换的旧正文 → 合并「现有摘要 + 未压缩轮次」重新压缩
             fold_start = len(head) + (1 if has_summary_msg else 0)
             if fold_start >= turn_start_idx:
-                # 单轮长程：轮间机制（pending/boundary）不工作，改按 API 轮次折叠
-                self._fold_api_rounds(head, turn_start_idx)
+                # 摘要之后到本轮之前没有正文可合并 → 只能压缩全部（含本轮往返）
+                self._compress_all_with_shedding()
                 return
             fold_msgs = self.messages[fold_start:turn_start_idx]
             self._collect_read_paths(fold_msgs)
             self._notify(f"[compact] 正在压缩历史上下文（{len(fold_msgs)} 条消息，"
                          "同步调用模型，可能需要数十秒）...")
-            merged = self._merge_summary(summary, fold_msgs)
+            # 与紧急压缩共用同一条压缩通道：压缩请求本身超窗时，在副本上按体积
+            # 降序清历史工具结果后重试，而不是直接退化为规则截断。
+            merged = self._summarize_body_with_shedding(fold_msgs, len(fold_msgs))
             if not merged:
                 return
-            self.ctx.session_summary = merged
-            self.ctx._pending_compress.clear()
+            self.ctx.replace_summary(merged)
             head_msgs = head + [
                 Message(role="user", content=self._summary_message_text(merged)),
             ]
@@ -2113,147 +2326,58 @@ class AgentLoop:
         self.ctx.rebase(shift)
         self._turn_start_idx = turn_start_idx + shift
 
-    @staticmethod
-    def _group_by_api_round(msgs: List[Message]) -> List[List[Message]]:
-        """按 API 轮次分组。
+    def _summarize_compaction(self, fold_msgs: List[Message],
+                              allow_rule_fallback: bool = True,
+                              allow_chunking: bool = True) -> str:
+        """对一段消息做一次全量 LLM 压缩，返回摘要文本。
 
-        分组边界 = 新 assistant 消息的起点。API 契约保证每个 tool_use 在下一条
-        assistant 之前必被解析，因此 [assistant(tool_calls), tool...] 作为一组
-        整体进出天然合法，无需再维护任何下标索引（省掉平移与失效维护）。
+        折叠段过大时走分段压缩，而不是直接放弃：放弃等于把整段历史丢弃，
+        上下文里连「这里做过什么」都不会留下。分段会切断跨块的因果指代，
+        质量不如整段，但保留内容远优于丢弃内容 —— 与 _merge_summary
+        保持一致的降级策略。
+
+        不在此处判断折叠段大小：阈值由模型窗口派生，折叠段必然小于窗口，
+        整段请求本就能装下；交由 _summarize_long 统一处理（先整段、失败才
+        分块、全失败退规则截断），避免重复判断。
         """
-        groups: List[List[Message]] = []
-        cur: List[Message] = []
-        for m in msgs:
-            if m.role == "assistant" and cur:
-                groups.append(cur)
-                cur = [m]
-            else:
-                cur.append(m)
-        if cur:
-            groups.append(cur)
-        return groups
-
-    def _summarize_compaction(self, fold_msgs: List[Message]) -> str:
-        """单次 LLM 调用生成压缩摘要。
-
-        输入 = 现有摘要（若有）+ 折叠范围原文。不做二级叠加压缩：旧摘要本身已是
-        上一轮压缩的产物，再压一次是双重有损（这正是 _merge_summary 的问题）。
-        折叠段超过单次摘要上限时直接放弃，避免先烧掉一个注定超窗的请求。
-        """
-        fold_text = "\n\n".join(f"[{m.role}] {m.content}" for m in fold_msgs)
-        if len(fold_text) > self.config.summary_prompt_cap:
-            return ""
-        prompt = (
+        fold_text = serialize_for_summary(fold_msgs)
+        prompt_prefix = (
             "以下是一段正在进行的任务的上下文，请压缩成一份摘要，"
             "保留用户意图、关键结果、主要进展、未完成的工作。\n\n"
         )
         prior = self.ctx.get_session_summary()
         if prior:
-            prompt += f"【已有摘要，须严格保留其全部关键信息】\n{prior}\n\n"
-        prompt += f"【新增的对话原文，需并入上述摘要】\n{fold_text}"
-        return self._summarize(prompt)
+            prompt_prefix += f"【已有摘要，须严格保留其全部关键信息】\n{prior}\n\n"
 
-    def _peel_head_rounds(self, head: List[Message], turn_start_idx: int,
-                          groups: List[List[Message]]) -> bool:
-        """从头部丢弃最老的若干 API 轮次。
+        prompt = prompt_prefix + f"【新增的对话原文，需并入上述摘要】\n{fold_text}"
+        return self._summarize_long(prompt, instruction=prompt_prefix,
+                                    allow_rule_fallback=allow_rule_fallback,
+                                    allow_chunking=allow_chunking)
 
-        丢弃量 = max(1, floor(总轮次 * 20%))，且至少保留 1 组。只做截断不做摘要 ——
-        连摘要都拿不出来的上下文再压一遍只会更糟。截断后序列仍以本轮 user 原文
-        开头，不会出现 assistant-first 的非法序列。
-        """
-        if len(groups) < 2:
-            return False
-        drop = min(max(1, int(len(groups) * 0.2)), len(groups) - 1)
-        kept = [m for g in groups[drop:] for m in g]
-        summary = self.ctx.get_session_summary()
-        head_msgs = list(head)
-        if summary:
-            head_msgs.append(Message(role="user", content=self._summary_message_text(summary)))
-        head_msgs.append(self.messages[turn_start_idx])
-        self._replace_messages(head_msgs + kept)
-        self._turn_start_idx = len(head_msgs) - 1
-        logger.debug("summarizer unavailable, peeled %d/%d api rounds", drop, len(groups))
-        return True
-
-    def _fold_api_rounds(self, head: List[Message], turn_start_idx: int) -> bool:
-        """单轮长程收敛通道：按 API 轮次分组折叠，尾部保留 compact_keep_chars 预算。
-
-        折叠策略：
-        - 分组现算（_group_by_api_round），不维护索引
-        - 保留量按字符预算而非固定块数，一组都留不下时至少留最后一组
-        - 摘要单次 LLM 调用，不做二级叠加压缩
-        - 摘要拿不出来则 peel 掉最老的等价轮次，保证一定收敛
-
-        本轮 user 原文永不被摘要化，它是任务指令锚点。
-
-        Returns:
-            True 表示已完成折叠/裁剪（messages 已替换）；False 表示无可压轮次。
-        """
-        groups = self._group_by_api_round(self.messages[turn_start_idx + 1:])
-        if len(groups) < 2:
-            return False  # 只有进行中的一组，无完整历史轮次可折叠
-
-        # 预算夹在阈值一半以内：否则折叠一次降不下来，等于空转
-        budget = max(1000, min(self.config.compact_keep_chars,
-                               self.config.context_compress_threshold // 2))
-        acc, keep = 0, 0
-        for g in reversed(groups):
-            acc += sum(len(str(m)) for m in g)
-            if acc > budget:
-                break
-            keep += 1
-        keep = max(1, keep)
-        fold_count = len(groups) - keep
-        if fold_count < 1:
-            return False
-
-        fold_msgs = [m for g in groups[:fold_count] for m in g]
-        keep_msgs = [m for g in groups[fold_count:] for m in g]
-        self._collect_read_paths(fold_msgs)
-        self._notify(f"[compact] 折叠 {fold_count}/{len(groups)} 个 API 轮次"
-                     f"（{len(fold_msgs)} 条消息，同步调用模型，可能需要数十秒）...")
-
-        summary = self._summarize_compaction(fold_msgs)
-        if not summary:
-            return self._peel_head_rounds(head, turn_start_idx, groups)
-
-        self.ctx.session_summary = summary
-        keep_user = self.messages[turn_start_idx]  # 本轮 user 原文
-        head_msgs = head + [
-            Message(role="user", content=self._summary_message_text(summary)),
-            keep_user,
-        ]
-        self._replace_messages(head_msgs + keep_msgs)
-        self._turn_start_idx = len(head) + 1
-
-        # 已折叠内容从 transcript 占位清理：已被摘要覆盖，防止 end_turn 重复
-        # 压缩与长任务内存膨胀（按 tool_call_id 精确匹配）
-        folded_ids = {m.tool_call_id for m in fold_msgs if m.role == "tool"}
-        transcript = self._active_turn_transcript
-        if transcript and folded_ids:
-            for i, entry in enumerate(transcript):
-                if entry.get("tool_call_id") in folded_ids:
-                    transcript[i] = {
-                        "role": "tool",
-                        "name": entry.get("name", "unknown"),
-                        "tool_call_id": entry.get("tool_call_id"),
-                        "result": "[已折叠进摘要] " + str(entry.get("result", ""))[:200],
-                    }
-        return True
-
-    def _merge_summary(self, existing_summary: str, fold_msgs: List[Message]) -> str:
+    def _merge_summary(self, existing_summary: str, fold_msgs: List[Message],
+                       allow_rule_fallback: bool = True,
+                       allow_chunking: bool = True) -> str:
         """把「现有摘要」与「待并入的对话原文」合并压缩成一份新摘要（路径 B/C 共用）。
 
         严格保留已有摘要信息，仅追加新轮次的用户意图、关键结果、主要进展与未完成工作。
         待并入原文超长时先分段压缩，防止合并请求自身超窗；合并 LLM 失败时
         退化为「现有摘要 + 规则截断追加」，保证返回非空（折叠必须收敛）。
+
+        Args:
+            allow_rule_fallback: LLM 合并失败时是否允许规则截断兜底。常规折叠路径
+                必须收敛故为 True；紧急压缩阶梯需要「失败」这个信号来决定是否继续
+                清理工具结果，传 False 让失败如实返回空串。
+            allow_chunking: 允许预压缩步骤降级为分块。压缩阶梯用 False，
+                使分块成为所有更省手段都失败后的最后手段。
         """
-        fold_text = "\n\n".join(
-            f"[{m.role}] {m.content}" for m in fold_msgs
-        )
+        fold_text = serialize_for_summary(fold_msgs)
         chunk = max(self.config.summary_chunk_chars, 1000)
         if len(fold_text) > chunk:
-            fold_text = self._summarize_long(fold_text)
+            fold_text = self._summarize_long(
+                fold_text, allow_rule_fallback=allow_rule_fallback,
+                allow_chunking=allow_chunking)
+            if not fold_text:
+                return ""
         prompt = (
             "以下是一份已有的会话摘要，请严格保留其全部关键信息：\n\n"
             f"{existing_summary}\n\n"
@@ -2267,6 +2391,8 @@ class AgentLoop:
                 return result
         except Exception:
             pass
+        if not allow_rule_fallback:
+            return ""
         # 合并失败兜底：保留现有摘要 + 追加规则截断文本；总量超限时
         # 尾部优先（最新折叠信息价值更高），保证 LLM 长期不可用时摘要仍有界
         merged = (existing_summary + "\n\n[追加折叠-规则截断]\n"
@@ -2276,32 +2402,349 @@ class AgentLoop:
             merged = "[...更早摘要截断...]\n" + merged[-cap:]
         return merged
 
-    def _emergency_compress(self, user_message: str) -> None:
-        """上下文溢出后的反应式压缩。
+    @staticmethod
+    def _estimate_tokens(messages) -> int:
+        """按 UTF-8 字节估算 token 的原始值（未乘校准系数）。"""
+        return estimate_tokens(messages)
 
-        先走常规折叠入口；仍未收敛则按 API 轮次从头部 peel 掉最老的轮次
-        （只截断不摘要）—— 溢出说明真实窗口已经不够，这时再发一次可能同样
-        超窗的摘要请求没有意义。
+    def _estimate_tokens_calibrated(self, messages) -> int:
+        """估算并乘以在线校准系数，向该模型的实际 tokenizer 收敛。
+
+        系数由 _calibrate_estimate_ratio 用服务端 usage 反推得到，初始 1.0
+        （即原始「4 字节 = 1 token」）。样本不足或从未拿到 usage 时保持原值。
+        """
+        raw = estimate_tokens(messages)
+        if raw <= 0 or self._estimate_ratio == 1.0:
+            return raw
+        return int(raw * self._estimate_ratio)
+
+    def _record_usage_anchor(self, input_tokens: int, output_tokens: int,
+                             msg_count: int) -> None:
+        """记录服务端 usage 作为上下文锚点；取不到则不动（沿用旧锚点或全量估算）。
+
+        input_tokens 是「本次请求发送的全部输入」，加上本次生成量即为截至该次
+        请求的上下文总量。msg_count 是那次请求覆盖的消息条数，其后的新增内容
+        由本地估算补齐。
+        """
+        if not input_tokens or msg_count <= 0:
+            return
+        # 先用本次「实际输入 / 本地估算」标定比例，再更新锚点 —— 顺序反了会
+        # 用新的 msg_count 去切旧消息，比例失真。
+        self._calibrate_estimate_ratio(input_tokens, msg_count)
+        self._usage_anchor_tokens = int(input_tokens) + int(output_tokens or 0)
+        self._usage_anchor_count = int(msg_count)
+
+    def _calibrate_estimate_ratio(self, input_tokens: int, msg_count: int) -> None:
+        """用服务端真实输入量标定本地估算的偏差系数。
+
+        固定「4 字节 = 1 token」在不同内容上偏差可达 ±40%（实测：真实英文散文
+        高估 47%、JSON 低估 40%），而 JSON 恰是工具输出的常见格式。这里用实际
+        值反推比例做在线校准，误差随轮次自动收敛。
+
+        平滑而非直接替换：单次请求可能因为缓存命中/tokenizer 边界效应出现
+        离群值，直接采纳会让判定抖动。EMA 取 0.3 权重，跑几轮即可稳定。
+
+        采样条件：估算基数太小（<500 token）时比例的信噪比很低，跳过；
+        算出的比例落在 [0.5, 5.0] 之外说明这次采样异常（如网关回报口径不同），
+        同样跳过，避免污染。
+        """
+        base = self._estimate_tokens(self.messages[:msg_count])
+        if base < 500:
+            return
+        ratio = input_tokens / base
+        if not (0.5 <= ratio <= 5.0):
+            return
+        if self._estimate_ratio_samples == 0:
+            self._estimate_ratio = ratio
+        else:
+            self._estimate_ratio = 0.7 * self._estimate_ratio + 0.3 * ratio
+        self._estimate_ratio_samples += 1
+
+    def _invalidate_usage_anchor(self) -> None:
+        """上下文被整体重写（压缩替换正文）后作废旧锚点。
+
+        锚点记的是「那次请求的输入量 + 覆盖条数」，正文被摘要替换后两者都不再
+        对应现有序列，继续用会严重错算。作废后退回全量估算，下次请求拿到新
+        usage 自动重建。校准比例不随之作废 —— 它反映的是模型对文本的压缩率，
+        与具体上下文内容无关。
+        """
+        self._usage_anchor_tokens = 0
+        self._usage_anchor_count = 0
+
+    def _context_tokens(self) -> int:
+        """当前上下文的 token 量：服务端锚点 + 锚点之后新增内容的估算。
+
+        无锚点时（首轮、或网关不返回 usage）退回全量估算。估算值乘以在线
+        校准得到的偏差系数，使其向该模型的实际 tokenizer 收敛。
+        """
+        if self._usage_anchor_tokens and 0 < self._usage_anchor_count <= len(self.messages):
+            fresh = self.messages[self._usage_anchor_count:]
+            return self._usage_anchor_tokens + self._estimate_tokens_calibrated(fresh)
+        return self._estimate_tokens_calibrated(self.messages)
+
+    def _context_tokens_legacy(self) -> int:
+        """字符口径的 token 估算（字符数 ÷ 2），与 UI 计数同一口径。
+
+        与 _context_tokens 并行的第二道判据。两者偏差方向相反：
+          - 中文：字节/4 估 0.75 tok/字（偏低），字符/2 估 0.5 tok/字（更低）
+          - 英文/代码：字节/4 估 0.25 tok/字符（准），字符/2 估 0.5（偏高）
+        取两者较大值判定，任一口径认为该压就压 —— 宁可早压一次，也不要
+        因为某一口径低估而撞上服务端硬限制。
+        """
+        return sum(len(str(m)) for m in self.messages) // 2
+
+    def _should_compress(self) -> bool:
+        """两套度量并行判定，任一达到各自阈值即触发压缩。
+
+        token 口径用服务端 usage 锚定（精确）+ 增量估算；字符口径沿用项目
+        既有的 ÷2 换算。两者阈值都由同一个模型窗口派生，量纲各自匹配。
+        """
+        cfg = self.config
+        if self._context_tokens() > cfg.context_compress_threshold_tokens:
+            return True
+        if self._context_tokens_legacy() > cfg.context_compress_threshold_tokens:
+            return True
+        return False
+
+    def _shed_regions(self) -> tuple:
+        """返回 (摘要之后的起点, 本轮 user 下标)，用于限定工具结果的清理范围。
+
+        起点跳过 system 与旁路摘要消息：两者都不能被工具结果清理碰到，
+        摘要消息更不是 tool 消息，跳过只为让下游下标计算简单。
+        """
+        start = 0
+        while start < len(self.messages) and self.messages[start].role == "system":
+            start += 1
+        if (start < len(self.messages)
+                and self.messages[start].role == "user"
+                and str(self.messages[start].content or "").startswith(SUMMARY_HEADER)):
+            start += 1
+        turn_start = self._turn_start_idx
+        if not (start <= turn_start <= len(self.messages)):
+            turn_start = start
+        return start, turn_start
+
+    def _summarize_body_with_shedding(self, body: List[Message], cur_start: int,
+                                      allow_rule_fallback: bool = False,
+                                      require_existing_summary: bool = True) -> str:
+        """压缩 body；压缩请求本身超窗时，在【副本】上逐级清工具结果后重试。
+
+        主上下文全程不动 —— 清理只作用于这份要发给压缩模型的快照。只有拿到
+        非空摘要才由调用方写回主上下文。
+
+        清理顺序（历史价值最低优先牺牲）：
+            不清理 → 历史轮工具结果全清 → 当前轮 50% → 再一半 → 全清
+        每级按体积降序挑，清完立即重试压缩。
+
+        Args:
+            body: 待压缩消息（内部会 deepcopy，调方的列表不被修改）
+            cur_start: body 中当前轮往返的起始下标；其后视为「当前轮」
+            allow_rule_fallback: 压缩失败时是否退化为规则截断
+            require_existing_summary: True 时仅当 ctx 已有旁路摘要才用
+                _merge_summary（合并旧摘要）；False 时忽略已有摘要，直接对
+                body 做全量摘要（无旁路摘要的首次压缩场景）。
+
+        Returns:
+            摘要文本；所有级别都失败时返回空串。
+        """
+        existing = self.ctx.get_session_summary() if require_existing_summary else ""
+
+        def _summarize(msgs, allow_chunking):
+            if existing:
+                return self._merge_summary(
+                    existing, msgs, allow_rule_fallback=allow_rule_fallback,
+                    allow_chunking=allow_chunking)
+            return self._summarize_compaction(
+                msgs, allow_rule_fallback=allow_rule_fallback,
+                allow_chunking=allow_chunking)
+
+        def _chunking(msgs):
+            # 最后手段：允许分块降级（耗时更长但能保留内容）
+            if existing:
+                return self._merge_summary(
+                    existing, msgs, allow_rule_fallback=allow_rule_fallback)
+            return self._summarize_compaction(
+                msgs, allow_rule_fallback=allow_rule_fallback)
+
+        return compress_with_shedding(body, cur_start, _summarize,
+                                      notify=self._notify,
+                                      chunking_fn=_chunking)
+
+    def _compact_history_with_shedding(self) -> bool:
+        """压缩「历史摘要 + 当前 user 之前的内容」，请求超限时清历史 tool 重试。
+
+        与旧路径 B 的区别：压缩请求本身超窗时，在这份压缩输入的副本上按体积
+        降序清历史轮工具结果后重试，而不是直接退化为规则截断。主上下文全程
+        不动，只有拿到摘要才写回。
+
+        当前轮的完整往返原样保留在摘要之后 —— 它还没到牺牲的时候。
+
+        Returns:
+            True 表示已生成摘要并替换上下文。
+        """
+        head = [m for m in self.messages if m.role == "system"]
+        start, turn_start = self._shed_regions()
+        body = self.messages[start:turn_start]
+        if not body:
+            return False
+        self._collect_read_paths(body)
+        summary = self._summarize_body_with_shedding(body, len(body))
+        if not summary:
+            return False
+        self.ctx.replace_summary(summary)
+        head_msgs = head + [
+            Message(role="user", content=self._summary_message_text(summary)),
+        ]
+        self._replace_messages(head_msgs + self.messages[turn_start:])
+        self._turn_start_idx = len(head_msgs)
+        return True
+
+    def _compress_all_with_shedding(self, keep_recent: Optional[int] = None) -> bool:
+        """压缩「历史摘要 + 当前 user 之前 + 当前轮往返」，请求超限时清副本重试。
+
+        当前轮大多让步给摘要，但保留最近若干条往返原文 —— 压缩后模型仍要看得到
+        最近几次工具的确切输出，否则容易重复调用同一条命令。保留窗口从 assistant
+        起头，避免破坏「assistant(tool_calls) 紧跟同数量 tool」的配对契约。
+
+        保留窗口默认逐次递减（4 → 2 → 0）：反复调用而大小不变的话，重试永远
+        不会收敛，只是在空烧模型调用。传显式值可覆盖该策略。
+
+        压缩输入超窗时，在副本上按体积降序逐级清工具结果
+        （历史轮全清 → 当前轮 50% → 再一半 → 全清）后重试，主上下文全程不动。
+
+        Args:
+            keep_recent: 保留的最近消息条数（工作现场）。None 表示按调用次数
+                递减；传 0 表示全量压缩、一点现场都不留。
+
+        Returns:
+            True 表示已生成摘要并替换上下文。
+        """
+        if keep_recent is None:
+            keep_recent = max(0, 4 - 2 * self._all_compress_count)
+            self._all_compress_count += 1
+        head = [m for m in self.messages if m.role == "system"]
+        start, turn_start = self._shed_regions()
+        history = self.messages[start:turn_start]
+        cur_turn_all = (self.messages[turn_start + 1:]
+                        if turn_start < len(self.messages) else [])
+
+        # 保留窗口起点必须落在 assistant 上：从 tool 起头会让 tool_call_id
+        # 找不到对应的 assistant(tool_calls)，网关直接 400。
+        tail: List[Message] = []
+        cut = len(cur_turn_all)
+        if keep_recent > 0 and cur_turn_all:
+            cut = max(0, len(cur_turn_all) - keep_recent)
+            while cut < len(cur_turn_all) and cur_turn_all[cut].role != "assistant":
+                cut += 1
+            tail = cur_turn_all[cut:]
+
+        body = history + cur_turn_all[:cut]
+        if not body:
+            return False
+        self._collect_read_paths(body)
+        summary = self._summarize_body_with_shedding(body, len(history))
+        if not summary:
+            return False
+        self.ctx.replace_summary(summary)
+        # 仅当本轮往返全部并入摘要（无保留现场）时才跳过 pending。tail 非空时
+        # 本轮原文仍在正文且不在摘要里，必须入 pending —— 否则下次压缩 boundary
+        # 会越过它走零 LLM 路径 A，把未进摘要的原文直接删掉（内容永久丢失）。
+        if not tail:
+            self.ctx._skip_pending_once = True
+        head_msgs = head + [
+            Message(role="user", content=self._summary_message_text(summary)),
+        ]
+        if turn_start < len(self.messages):
+            head_msgs.append(self.messages[turn_start])  # 本轮 user 原文
+        head_msgs.extend(tail)
+        self._replace_messages(head_msgs)
+        self._turn_start_idx = len(head_msgs) - len(tail) - 1
+        return True
+
+    def _emergency_compress(self, user_message: str) -> bool:
+        """上下文溢出后的反应式压缩阶梯。
+
+        清工具结果只发生在「压缩请求本身超窗」时，且只作用于发给压缩模型的
+        快照副本 —— 目的是让压缩请求能发出去，清完必须接着压缩。
+        主上下文只在压缩成功、拿到摘要后才改。
+
+        阶梯：
+            0. 旁路摘要替换（零 LLM）：有已生成但未替换进上下文的摘要 → 替换
+            1. 压缩历史：把「已有摘要 + 当前 user 之前的内容」发压缩模型。
+               压缩请求超窗 → 在副本上清历史轮工具结果后重试（全清）
+            2. 压缩全部：历史已摘要化仍超窗，把当前轮往返也并入。
+               压缩请求超窗 → 在副本上清当前轮工具结果后重试（50% → 25% → 0%）
+            3. 全部失败 → 返回 False，由调用方如实上报，提示用户 /clear
+
+        Args:
+            user_message: 本轮用户输入（保留签名兼容，当前未使用）
+
+        Returns:
+            True 表示已重新组织上下文，主请求值得重试；False 表示所有阶梯耗尽。
         """
         self._set_phase("compressing")
         try:
-            self._maybe_compact_prefix()
-            if sum(len(str(m)) for m in self.messages) < self.config.context_compress_threshold:
-                return
-            head = [m for m in self.messages if m.role == "system"]
-            groups = self._group_by_api_round(self.messages[self._turn_start_idx + 1:])
-            self._peel_head_rounds(head, self._turn_start_idx, groups)
+            def converged() -> bool:
+                return not self._should_compress()
+
+            # 阶梯 0：旁路摘要替换（零 LLM），当前轮工作现场不动
+            self._maybe_compact_prefix(preserve_current=True, only_replace=True)
+            if converged():
+                return True
+
+            # 阶梯 1：压缩历史，压缩请求超窗时清副本里的历史 tool 后重试
+            if not self._emergency_history_done:
+                start, turn_start = self._shed_regions()
+                if self.messages[start:turn_start]:   # 有历史正文可压
+                    self._notify("[compact] 正在压缩历史上下文"
+                                 "（同步调用模型，可能需要数十秒）...")
+                    if self._compact_history_with_shedding():
+                        self._emergency_history_done = True
+                        if converged():
+                            return True
+
+            # 阶梯 2：历史已摘要化仍超窗 → 连当前轮往返一并压缩
+            self._notify("[compact] 历史已摘要化仍超限，"
+                         "正在把当前轮往返一并压缩...")
+            if self._compress_all_with_shedding():
+                self._emergency_history_done = True
+                return converged()
+            return False
         finally:
             self._set_phase("idle")
 
     @staticmethod
     def _looks_like_context_overflow(error: Exception) -> bool:
-        """判断 API 错误是否由上下文溢出导致。"""
+        """判断 API 错误是否由上下文溢出导致。
+
+        关键词取自实测的真实报错（第三方网关口径）：
+          - anthropic 兼容端点：{"code":"InvalidParameter","message":
+            "Range of input length should be [1, 983616]"}
+          - openai 兼容端点：{"code":"invalid_parameter_error","message":
+            "Range of input length should be [1, 1048576]"}
+        两者共用 "range of input length should be" 这句。
+
+        刻意不含 max_tokens / reduce / truncate：前者会把「输出上限配置错误」
+        误判成上下文溢出（压缩对输出上限毫无作用，只会白烧一轮阶梯），
+        后两个过于宽泛，任何带这两词的错误都会被误吃。
+        """
         msg = str(error).lower()
         overflow_keywords = [
-            "context length", "context too long", "maximum context",
-            "token limit", "too many tokens", "context window",
-            "reduce", "truncate", "max_tokens",
+            # 实测：第三方 anthropic / openai 兼容端点
+            "range of input length should be",
+            # OpenAI 官方
+            "context_length_exceeded",
+            "maximum context length",
+            # Anthropic 官方
+            "prompt is too long",
+            "input is too long",
+            # 通用兜底
+            "context length",
+            "context too long",
+            "maximum context",
+            "token limit",
+            "too many tokens",
+            "context window",
         ]
         return any(kw in msg for kw in overflow_keywords)
 

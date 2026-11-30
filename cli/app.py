@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import locale
 import time
 import json
 import os
@@ -189,6 +190,12 @@ _cli_session = PromptSession(
         "": "#cdd6f4",
         "completion-menu.completion": "bg:#1e1e2e #cdd6f4",
         "completion-menu.completion.current": "bg:#45475a #cdd6f4",
+        # 覆盖 prompt_toolkit 默认的 bottom-toolbar=reverse，否则整个 toolbar
+        # 行（含填充空格）都是反色块。注意必须写 noreverse：空字符串不产生
+        # 任何属性覆盖，合并 default_ui_style 后 reverse 仍为 True。
+        "bottom-toolbar": "noreverse",
+        "bg-toolbar": "noreverse #f5d6a8",
+        "bg-toolbar.rule": "noreverse #45475a",
     }),
 )
 
@@ -242,7 +249,6 @@ class JifyCLI:
             self.plugin_loader.load_all(enabled_only=self.config.enabled_plugins)
         except Exception:
             self.plugin_loader = None
-        self.plugin_count = len(self.plugin_loader.list_loaded()) if self.plugin_loader else 0
 
         # 加载MCP 配置（快捷路径，仅加载配置不建连）
         self._mcp_loaded = False
@@ -501,7 +507,6 @@ class JifyCLI:
 
         try:
             self._interrupt.clear()
-            self.cli_console.token_num = 0
             self.cli_console.last_reasoning_content = ""
             self.cli_console._stream_count = 0
             self.cli_console._pending_sent_tokens = 0
@@ -538,12 +543,14 @@ class JifyCLI:
                                     tools_used.append(name)
 
                 final_resp = result.get('final_response', '') if result else ''
-                self.evolution.submit(EvolutionTask(
-                    user_msg=user_input,
-                    assistant_msg=final_resp,
-                    tools_used=tools_used,
-                    outcome=final_resp[:5000],
-                ))
+                # 后台唤醒轮不是用户交互，不参与自进化（避免把系统事件当用户偏好）
+                if user_input != _BG_WAKE_PROMPT:
+                    self.evolution.submit(EvolutionTask(
+                        user_msg=user_input,
+                        assistant_msg=final_resp,
+                        tools_used=tools_used,
+                        outcome=final_resp[:5000],
+                    ))
 
             finally:
                 # 事件队列必须在 finalize 前清空：Ctrl+C 让 agent.run() 抛异常时
@@ -557,8 +564,23 @@ class JifyCLI:
             console.print()
 
             if result:
-                meta(
-                    f"✓ 完成 — {result.get('iterations', 0)} 轮迭代, 总耗时 {result.get('elapsed', 0):.1f}s, 总消耗 token {result.get('total_tokens', 0) // 2}")
+                # 不给 Text 设基础 style，避免子段继承斜体
+                is_en = _system_lang() == "en"
+                iters, elapsed, tokens = (result.get('iterations', 0), result.get('elapsed', 0),
+                                          result.get('total_tokens', 0) // 2)
+                line = Text()
+                if is_en:
+                    line.append(f"✓ Done — {iters} iteration{'s' if iters != 1 else ''}, "
+                                f"{elapsed:.1f}s elapsed, {tokens:,} tokens used",
+                                style=f"italic {JifyTheme.SUBTLE}")
+                else:
+                    line.append(f"✓ 完成 — {iters} 轮迭代, 总耗时 {elapsed:.1f}s, 总消耗 token {tokens}",
+                                style=f"italic {JifyTheme.SUBTLE}")
+                hour = datetime.now().hour
+                if hour >= 23 or hour < 5:
+                    line.append("  It's late, get some rest" if is_en else "  夜深了，注意休息",
+                                style=JifyTheme.YELLOW)
+                console.print(line)
         finally:
             self._agent_lock.release()
 
@@ -619,6 +641,18 @@ def divider() -> None:
 
 def meta(text: str) -> None:
     console.print(Text(text, style=f"italic {JifyTheme.SUBTLE}"))
+
+
+def _system_lang() -> str:
+    """系统语言代码（如 'zh'/'en'），按 POSIX 优先级 LC_ALL > LC_MESSAGES > LANG > getlocale；无法判定返回 ''"""
+    for c in (os.environ.get("LC_ALL"), os.environ.get("LC_MESSAGES"),
+              os.environ.get("LANG"), locale.getlocale()[0]):
+        if not c:
+            continue
+        code = c.split(".")[0].split("@")[0]           # zh_CN.UTF-8 -> zh_CN；C.UTF-8 -> C
+        if code not in ("C", "POSIX"):
+            return code.split("_")[0].lower()
+    return ""
 
 
 # ── /learn：学习当前会话，沉淀为 skill ──
@@ -890,14 +924,155 @@ def _hard_exit() -> None:
     os._exit(0)
 
 
-# 主 REPL
-def read_input(prompt: str = "> ") -> str:
-    global _paste_buffers
+def _fmt_elapsed(sec: float) -> str:
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec}s"
+    return f"{sec // 60}m{sec % 60:02d}s"
+
+
+def _bg_toolbar():
+    """输入态 bottom_toolbar：上方一条隔离横线，下方显示后台 exec 任务状态。
+
+    无后台任务且无待取事件时返回 None（整块不渲染，输入体验与原先一致）。
+    两行内容都必须按终端宽度裁剪：横线多一列就会折行，状态行超宽同样折行，
+    都会撑高输入区。
+    """
     try:
+        from tools.builtin.exec_tool import background_snapshot, _bg_events, _live_lock
+        tasks = background_snapshot()
+        with _live_lock:
+            n_done = len(_bg_events)
+    except Exception:
+        return None
+    if not tasks and not n_done:
+        return None
+    parts = []
+    if tasks:
+        t = tasks[0]
+        cmd = " ".join(t["command"].split())
+        parts.append(f"⧗ bash: {cmd} · {_fmt_elapsed(t['elapsed'])}")
+        if len(tasks) > 1:
+            parts.append(f"(共{len(tasks)}个)")
+    if n_done:
+        parts.append(f"✓ {n_done} 个后台命令已完成，发送任意消息后查看结果")
+    width = max(shutil.get_terminal_size().columns - 1, 10)
+    text = _fit("  " + "  ".join(parts), width)
+    return [
+        ("class:bg-toolbar.rule", "─" * width + "\n"),
+        ("class:bg-toolbar", text),
+    ]
+
+
+# 空闲唤醒哨兵：read_input 检测到后台完成事件且输入框为空时返回此对象，
+# main_loop 据此发起事件驱动轮（不渲染用户气泡，只渲染模型回复）。
+_BG_WAKE = object()
+
+# 唤醒宽限期：本次 prompt 期间 buffer 有过文字即视为「用户在组织输入」，
+# 删空后 _WAKE_GRACE 秒内仍不抢占；超过宽限期（人走开了）恢复可唤醒。
+_prompt_had_text = False
+_last_text_seen = 0.0
+_wake_after = 0.0
+_WAKE_GRACE = 3.0
+# 首帧保护：prompt 刚启动的一小段内不唤醒。终端 typeahead 会把用户抢跑
+# 敲的字延迟喂进 buffer，立刻退出会吞掉这些输入。
+_WAKE_START_DELAY = 0.8
+_prompt_started = 0.0
+
+# 唤醒轮的驱动输入：真实的事件内容由 _inject_background_events 在迭代开头
+# 以 system-reminder 注入，这条只是让 run() 正常起轮的占位说明（model-only，
+# CLI 不渲染它）。
+_BG_WAKE_PROMPT = (
+    "<system-reminder>后台任务完成事件已到达，事件详情见后续注入的通知。"
+    "请查看完成结果并继续推进此前转入后台的任务；若无后续工作，简要汇报结果即可。"
+    "这不是用户的新指令。</system-reminder>"
+)
+
+
+def _has_bg_events() -> bool:
+    try:
+        from tools.builtin.exec_tool import _bg_events, _live_lock
+        with _live_lock:
+            return bool(_bg_events)
+    except Exception:
+        return False
+
+
+def _bg_wake_watcher(app) -> None:
+    """prompt 存活期间的轻量 watcher：有完成事件且输入框为空时退出 prompt。
+
+    半截输入不抢占：buffer 非空（用户在打字）时只让 toolbar 提示，
+    等用户提交后事件自然搭车注入。refresh_interval=0.5 驱动重绘，
+    这里借用同一节奏由 toolbar 回调触发检查，无需独立线程。
+    """
+    try:
+        global _last_text_seen, _wake_after
+        # 首帧保护期：typeahead 里可能有用户抢跑敲的字，先让它们进 buffer
+        if time.monotonic() - _prompt_started < _WAKE_START_DELAY:
+            return
+        if app.current_buffer.text:
+            _last_text_seen = time.monotonic()
+            # 用户在打字：事件到达也不抢占，把唤醒推迟到停笔后宽限期结束
+            _wake_after = _last_text_seen + _WAKE_GRACE
+            return
+        # 打过字且仍在宽限期内（含打字期间事件已到达的情形）：等用户提交
+        if _prompt_had_text and time.monotonic() < _wake_after:
+            return
+        if _has_bg_events():
+            app.exit(result=_BG_WAKE)
+    except Exception:
+        pass
+
+
+def _bg_toolbar_with_wake():
+    """toolbar 渲染回调兼职唤醒检查：每 0.2s 重绘时顺带看一眼。
+
+    prompt_toolkit 的 bottom_toolbar 回调在 app 线程内执行，
+    在这里调 app.exit 是安全的（与 keybinding 同线程）。
+    """
+    from prompt_toolkit.application.current import get_app
+    try:
+        _bg_wake_watcher(get_app())
+    except Exception:
+        pass
+    return _bg_toolbar()
+
+
+# 主 REPL
+def read_input(prompt: str = "> "):
+    global _paste_buffers, _prompt_had_text
+    # 进 prompt 前已有积压事件（上一轮 chat 期间完成）：先让 toolbar 亮出来，
+    # 由 0.2s 重绘节奏触发唤醒检查——用户至少能看到一眼「任务完成」提示，
+    # 而不是提示符闪都不闪就被拿走。打字场景 watcher 自会放行。
+    _prompt_had_text = False
+    global _wake_after, _prompt_started
+    _wake_after = 0.0
+    _prompt_started = time.monotonic()
+    buf = _cli_session.default_buffer
+
+    def _on_text_changed(_buf):
+        global _prompt_had_text
+        if _buf.text:
+            _prompt_had_text = True
+
+    buf.on_text_changed += _on_text_changed
+    # 无后台任务时才不挂 toolbar：prompt_toolkit 的 bottom_toolbar 区域在
+    # 传了 callable 后会恒定占据至少 1 行（filter 只判断入参是否为 None，
+    # 不看回调返回值），空内容会留下一行空白。exec 只在 chat 轮内运行，
+    # 进入 prompt 时状态不会中途「从无到有」，所以只需在进入前判断一次：
+    # 有任务（运行中或待取事件）才挂 toolbar + 定时重绘，否则完全走原始布局。
+    need_toolbar = _bg_toolbar() is not None
+    try:
+        if need_toolbar:
+            return _cli_session.prompt(prompt, wrap_lines=True,
+                                       bottom_toolbar=_bg_toolbar_with_wake,
+                                       refresh_interval=0.2)
         return _cli_session.prompt(prompt, wrap_lines=True)
     except (EOFError, KeyboardInterrupt):
         _paste_buffers = []
         return ""
+    finally:
+        buf.on_text_changed -= _on_text_changed
 
 
 def _disp_width(s: str) -> int:
@@ -1179,6 +1354,20 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
             user_input = read_input("> ")
             agent_cli.cli_console.set_input_active(False)
 
+            # 空闲唤醒：后台命令完成且输入框为空。不渲染用户气泡（model-only），
+            # 只发起一轮事件驱动的 chat，用户看到的是模型回复多了一段。
+            if user_input is _BG_WAKE:
+                console.print()
+                meta(f"Jify · {datetime.now().strftime('%H:%M')} · 后台任务完成")
+                try:
+                    agent_cli.chat(_BG_WAKE_PROMPT)
+                except KeyboardInterrupt:
+                    agent_cli.interrupt()
+                    console.print()
+                    meta("  [已中断]")
+                divider()
+                continue
+
             if not user_input.strip():
                 continue
 
@@ -1292,10 +1481,16 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta(f"  当前模型: {agent_cli.config.model}")
                         names = agent_cli.config.model_names
                         if names:
+                            # active_model_name 仅在 /model 切换后才有值；启动时为 None，
+                            # 此时实际用的是 models[0]，需回退到首项才能标出当前。
+                            active = agent_cli.config.active_model_name or names[0]
                             meta("  已配置模型:")
                             for n in names:
                                 mc = agent_cli.config.get_model_config(n)
-                                marker = " ← 当前" if mc and mc.model == agent_cli.config.model else ""
+                                # 按 name 判定而非 model 字段：不同配置项可能指向同一个
+                                # 实际模型 ID（如两个 glm-5.4 走不同 base_url），
+                                # 按 model 比较会让多项同时显示为当前
+                                marker = " ← 当前" if n == active else ""
                                 meta(f"    {n}  ({mc.provider if mc else '?'}){marker}")
                         else:
                             meta("  (未配置多模型，使用顶层 provider/model 字段)")
