@@ -26,7 +26,7 @@ from tools.registry import register_tool
 from tools.builtin.allowlist import check_allowlist, is_file_modifying
 from tools.call_context import register_killer, is_cancelled
 
-# 软超时：到点转为后台，不杀进程
+# 软超时：到点转为后台，不杀进程。模型可用 timeout 参数覆盖，但不得超过硬超时
 DEFAULT_TIMEOUT = int(os.environ.get("JIFY_EXEC_TIMEOUT", "30"))
 # 硬超时：转后台后最多再跑这么久，到点强杀进程组
 HARD_TIMEOUT = int(os.environ.get("JIFY_EXEC_HARD_TIMEOUT", "600"))
@@ -40,6 +40,8 @@ _SLEEP_CMD_RE = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)\s*$")
 _CMD_SEP_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
 MAX_OUTPUT_BYTES = 102400  # 100KB
 _KILL_GRACE = 2.0  # SIGTERM 后等待优雅退出的秒数，超时补 SIGKILL
+# 进程退出路径上的优雅期：用户正等着 /exit 返回，不能为顽固进程等满 _KILL_GRACE
+_EXIT_KILL_GRACE = 0.2
 _LOG_DIR = Path(tempfile.gettempdir()) / "jify_exec"
 _LOG_KEEP = 60  # 保留最近 N 份日志，避免长跑堆积成灾
 
@@ -162,6 +164,46 @@ def background_snapshot() -> list:
         )
 
 
+def kill_all_background() -> list:
+    """终止全部仍在后台运行的 exec 进程组，供进程退出前清理。
+
+    watchdog 是 daemon 线程，进程一退即消失，硬超时不会再触发；不在这里收掉，
+    后台命令会过继给 init 变成孤儿继续跑。返回处理过的 pgid 列表。
+
+    与 watchdog 的 _KILL_GRACE 不同：退出路径上只等 0.2s。用户正在等进程结束，
+    SIGTERM 给了这段窗口还不走，说明它本就不打算体面退出，直接 SIGKILL 收掉。
+    """
+    with _live_lock:
+        pgids = list(_live_background.keys())
+    if not pgids:
+        return []
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
+            pass
+    deadline = time.time() + _EXIT_KILL_GRACE
+    while time.time() < deadline:
+        if not any(_pgid_alive(p) for p in pgids):
+            break
+        time.sleep(0.05)
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except Exception:
+            pass
+    return pgids
+
+
+def _pgid_alive(pgid: int) -> bool:
+    """进程组是否仍有存活进程（signal 0 只做权限/存在性检查）。"""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except Exception:
+        return False
+
+
 def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
     """读取日志文件；不存在或读失败返回空串。"""
     try:
@@ -175,9 +217,10 @@ def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
     name="exec",
     description=(
         "Execute a shell command on the local system. "
-        "Soft timeout turns the command into a background process instead of killing it: "
-        "on timeout you get {background:true, log_path, pid} plus whatever output was already "
-        "produced. In that case DO NOT re-run the same command and do not poll in a loop — "
+        "Pass `timeout` (seconds) to control how long this call waits synchronously — it is "
+        "NOT a kill switch: on timeout the command keeps running in the background and you get "
+        "{background:true, log_path, pid} plus whatever output was already produced. "
+        "In that case DO NOT re-run the same command and do not poll in a loop — "
         "you will be notified automatically when it finishes. Continue with other work "
         "meanwhile, or `cat <log_path>` if you need progress early."
     ),
@@ -186,6 +229,15 @@ def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
         "properties": {
             "command": {"type": "string", "description": "Shell command to execute"},
             "workdir": {"type": "string", "description": "Working directory"},
+            "timeout": {
+                "type": "number",
+                "description": (
+                    f"Seconds to wait synchronously before handing the command to the "
+                    f"background (default {DEFAULT_TIMEOUT}s, max {HARD_TIMEOUT}s). "
+                    "The process is not killed; raise it for slow commands when you need "
+                    "the result inline."
+                ),
+            },
         },
         "required": ["command"],
     },
@@ -196,7 +248,8 @@ def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
     # 软超时 30s 转后台后由 watchdog 兜底，这里留余量给审批与收尾。
     timeout=180,
 )
-def exec_tool(command: str, workdir: Optional[str] = None) -> str:
+def exec_tool(command: str, workdir: Optional[str] = None,
+              timeout: Optional[float] = None) -> str:
     """Execute shell command with allowlist + approval + soft-timeout-to-background"""
 
     # 顶层长 sleep 直接拒绝：转后台 + 完成通知已取代「轮询等待」的旧用法
@@ -299,7 +352,7 @@ def exec_tool(command: str, workdir: Optional[str] = None) -> str:
     # 登记给外层：调用被取消时由外层触发清理
     register_killer(f"exec(pgid={pgid})", _kill_group)
 
-    soft = float(DEFAULT_TIMEOUT)
+    soft = min(float(timeout), float(HARD_TIMEOUT)) if timeout else float(DEFAULT_TIMEOUT)
     try:
         proc.wait(timeout=soft)
         timed_out = False
