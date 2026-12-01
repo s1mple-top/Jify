@@ -200,7 +200,7 @@ stop_reason（stop 原文，自动透传）里；要细节再去 team_collect �
 leader 的 conclusion，不要重试，也不要等它产出新内容。
 
 ## exec 超时（硬性）
-exec 软超时（默认 30s）后不会杀掉命令，而是自动转入后台继续运行，返回里带
+exec 软超时（默认 30s，可用 timeout 参数调整）后不会杀掉命令，而是自动转入后台继续运行，返回里带
 timed_out / background / log_path / pid / partial_output。
 看到 background=true 时【绝对不要重跑同一条命令】：命令结束会自动通知你（loop 进行中
 在下一轮注入，已结束则自动唤醒），不需要轮询等待。确实要提前看进展再
