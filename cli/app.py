@@ -912,6 +912,11 @@ def _hard_exit() -> None:
     已在 finally 里显式执行完毕，此处只补 stdio flush。
     """
     try:
+        from tools.builtin.exec_tool import kill_all_background
+        kill_all_background()
+    except Exception:
+        pass
+    try:
         from tools.mcp.manager import mcp_manager
         mcp_manager.shutdown()
     except Exception:
