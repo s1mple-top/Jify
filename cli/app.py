@@ -912,11 +912,6 @@ def _hard_exit() -> None:
     已在 finally 里显式执行完毕，此处只补 stdio flush。
     """
     try:
-        from tools.builtin.exec_tool import kill_all_background
-        kill_all_background()
-    except Exception:
-        pass
-    try:
         from tools.mcp.manager import mcp_manager
         mcp_manager.shutdown()
     except Exception:
@@ -1078,6 +1073,29 @@ def read_input(prompt: str = "> "):
         return ""
     finally:
         buf.on_text_changed -= _on_text_changed
+
+
+def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
+    """执行一轮对话，统一处理 Ctrl+C。
+
+    KeyboardInterrupt 是 BaseException 的子类，只有显式 except 才能接住；
+    任何直接调用 chat() 的入口若只写 except Exception，中断会穿透到
+    main_loop 最外层，变成「保存会话并退出程序」而不是回到输入框。
+
+    chat() 的 finally 已经 drain+finalize，但中断也可能落在 finalize
+    内部（连续 Ctrl+C、rich Live 停摆中抛异常），此时 status 会残留。
+    中断路径在这里再兜底 finalize 一次（幂等）。
+    """
+    try:
+        agent_cli.chat(user_input)
+    except KeyboardInterrupt:
+        agent_cli.interrupt()
+        try:
+            agent_cli.cli_console.finalize()
+        except Exception:
+            pass
+        console.print()
+        meta("  [已中断]")
 
 
 def _disp_width(s: str) -> int:
@@ -1364,12 +1382,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
             if user_input is _BG_WAKE:
                 console.print()
                 meta(f"Jify · {datetime.now().strftime('%H:%M')} · 后台任务完成")
-                try:
-                    agent_cli.chat(_BG_WAKE_PROMPT)
-                except KeyboardInterrupt:
-                    agent_cli.interrupt()
-                    console.print()
-                    meta("  [已中断]")
+                _chat_with_interrupt(agent_cli, _BG_WAKE_PROMPT)
                 divider()
                 continue
 
@@ -1588,12 +1601,14 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta("  当前会话暂无内容可学习")
                         divider()
                         continue
-                    agent_cli.chat(_LEARN_PROMPT.format(history=history))
+                    _chat_with_interrupt(
+                        agent_cli, _LEARN_PROMPT.format(history=history))
                     divider()
                     continue
                 elif cmd == "jify":
                     try:
-                        agent_cli.chat(
+                        _chat_with_interrupt(
+                            agent_cli,
                             "浏览当前目录下的项目，了解下整体的架构，把最终的理解生成Jify.md写在当前目录下")
                     except Exception as e:
                         meta(f"  ⚠ 了解项目失败: {e}")
@@ -1613,14 +1628,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
 
             # AI 回复
             meta(f"Jify · {datetime.now().strftime('%H:%M')}")
-            try:
-                agent_cli.chat(user_input)
-            except KeyboardInterrupt:
-                agent_cli.interrupt()
-                console.print()
-                meta("  [已中断]")
-                divider()
-                continue
+            _chat_with_interrupt(agent_cli, user_input)
             divider()
 
     except (EOFError, KeyboardInterrupt):
