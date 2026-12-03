@@ -22,9 +22,6 @@ from rich import box as rich_box
 from rich.markup import escape, MarkupError
 from rich.text import Text
 from rich.cells import cell_len
-from rich.theme import Theme
-from pygments.styles.monokai import MonokaiStyle
-from pygments.styles.dracula import DraculaStyle
 
 # Team 状态栏框线：仅保留列间竖线（│），无顶部/底部横线、无左右边框，
 # 用于把多个 worker 的实时细节在状态栏里竖线分割并列展示。
@@ -162,70 +159,9 @@ def sa_frame() -> str:
 # 全局终端模式锁：保护所有 tcgetattr/tcsetattr 操作。
 # 审批流程(approval)与 prompt_toolkit、动画线程都可能切换终端模式，
 # 统一用这把锁串行化，防止并发切换导致 termios 状态错乱（输入失效）。
-termios_lock = threading.Lock()
-
-
-def restore_terminal_sane() -> None:
-    """把 stdin 恢复到规范的 canonical + echo 状态，作为 prompt_toolkit 进入前的兜底。
-
-    exec 子进程或审批流程若遗留 raw / -echo 等异常终端状态，会导致下一次
-    read_input() 无法回显或无法输入；此函数在每次进入输入前强制纠正。
-    非 tty 环境（如管道、重定向）直接跳过，避免无谓报错。
-    """
-    import sys
-    try:
-        fd = sys.stdin.fileno()
-        if not sys.stdin.isatty():
-            return
-        with termios_lock:
-            attr = termios.tcgetattr(fd)
-            attr[0] |= termios.ICRNL                    # iflag: CR -> NL
-            attr[3] |= termios.ECHO | termios.ICANON    # lflag: 规范模式 + 回显
-            termios.tcsetattr(fd, termios.TCSADRAIN, attr)
-    except (termios.error, OSError, ValueError):
-        pass
-
-
-class JifyTheme:
-    ACCENT = "#d4a373"
-    SUBTLE = "#585b70"
-    GREEN = "#a6e3a1"
-    YELLOW = "#f9e2af"
-    RED = "#f38ba8"
-
-    class CodeMonokai(MonokaiStyle):
-        background_color = None
-
-    class CodeDracula(DraculaStyle):
-        background_color = None
-
-    code = CodeMonokai
-
-    MARKDOWN = Theme({
-        "markdown.h1": "bold italic",
-        "markdown.h2": "bold italic",
-        "markdown.h3": "bold italic",
-        "markdown.block_quote": "italic default",
-        "markdown.code": "bold default",
-        "markdown.strong": "bold default",
-        "markdown.emphasis": "italic default",
-        "markdown.item.bullet": "default",
-        "markdown.item.number": "default",
-        "markdown.list": "default",
-        "markdown.paragraph": "default",
-        "markdown.text": "default",
-        "markdown.table": "default",
-        "markdown.table.header": "bold default",
-        "markdown.table.border": "default",
-    })
-
-    @classmethod
-    def create_console(cls) -> RichConsole:
-        return RichConsole(theme=cls.MARKDOWN)
-
-    @classmethod
-    def markdown(cls, text: str, code_theme=None) -> Markdown:
-        return Markdown(text, code_theme=code_theme or cls.code)
+# 实现在 term_state，避免审批模块为拿这把锁而反向 import 展示层。
+from term_state import termios_lock, restore_terminal_sane  # noqa: E402
+from theme import JifyTheme  # noqa: F401  re-export：既有 `from output_engine import JifyTheme` 保持不变
 
 
 class OutputEngine:
@@ -306,7 +242,7 @@ class OutputEngine:
         self._input_active = threading.Event()  # 初始 cleared = 非活跃
         self._pending_output: list = []
 
-    # ── Properties ──
+    # Properties
     @property
     def stream_buffer(self) -> str:
         return self._stream_buffer
@@ -422,7 +358,7 @@ class OutputEngine:
     def console(self) -> RichConsole:
         return self._console
 
-    # ── Formatting ──
+    # Formatting
     @staticmethod
     def fmt_tokens(n: int) -> str:
         if n < 1000:
@@ -588,6 +524,17 @@ class OutputEngine:
 
                 cell = Text()
                 cell.append(f"{symbol} {wid}", style="bold yellow")
+                # 出勤标记：×N 表示该 worker 第几次出手，前面的符号是上一次的终态。
+                # 没有它时，同一个 worker 连续接手两个任务只表现为计时归零，
+                # 看起来像被重启；有了它就能看出是复用而非重建。
+                _runs = info.get("runs") or 0
+                if _runs > 1:
+                    prev = {"completed": "✓", "failed": "✗",
+                            "limit_hit": "⚡", "interrupted": "⊘",
+                            "stopped": "■"}.get(info.get("last_status", ""), "")
+                    cell.append(f" ×{_runs}", style=JifyTheme.SUBTLE)
+                    if prev:
+                        cell.append(prev, style=JifyTheme.SUBTLE)
                 # 未读消息角标：只在有积压时出现，不占固定宽度，避免状态栏抖动
                 _inbox_n = info.get("inbox", 0)
                 if _inbox_n:

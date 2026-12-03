@@ -28,6 +28,91 @@ _STOPPED_RESULT = (
 _SKIPPED_TOOL_RESULT = "[Skipped — task interrupted before this tool ran]"
 
 
+# 任务内保留的最近完整往返数（一轮 = 一条 assistant 及其后的工具结果）。
+# 按往返而非消息条数：一次并行调用 k 个工具就是 1 + k 条消息，按条数切会
+# 把这一轮的输出整段压进摘要，只剩「调过工具」这件事。
+DEFAULT_KEEP_ROUNDS = 8
+
+# 保留轮数递减下限：连续压缩仍超阈时 8→4→2，避免保留段本身过大导致原地打转
+_MIN_KEEP_ROUNDS = 2
+
+# 摘要调用熔断：连续失败达上限后按指数退避冷却。与主 agent 同一套口径。
+_SUMMARY_FAIL_LIMIT = 2
+_SUMMARY_COOLDOWN_STEPS = (2.0, 8.0, 30.0, 60.0)
+
+# 摘要请求的单次超时与尝试次数。默认重试序列是 10 次（10s×5 + 15s×5），
+# worker 线程上最坏要卡两分多钟；这里收敛为 2 次 × 150s（合计上界 300s）——
+# 失败还有规则兜底，快速失败优于长重试阻塞。熔断保证同一窗口内只付一次这个代价。
+_SUMMARY_TIMEOUT = 150.0
+_SUMMARY_ATTEMPTS = 2
+
+# 摘要调用的角色约束。没有它时，模型会把「待压缩的历史」当成待办任务接着做
+# （输出有结论、有时甚至带工具调用），下游却把它当摘要写回，历史就此清零。
+_SUMMARY_SYSTEM_PROMPT = (
+    "你是一个上下文压缩器。你的唯一任务是把给定的对话记录压缩成一份摘要。\n"
+    "硬性要求：\n"
+    "1. 只输出摘要正文，不要回答问题、不要给建议或方案、不要调用工具、"
+    "不要复述或续写任务描述。\n"
+    "2. 用第三人称叙述已经发生的事（任务是什么、执行者做了什么、结果如何）。\n"
+    "3. 必须保留：任务的目标与约束、已确认的结论及其关键标识"
+    "（文件路径、主机/端口、凭证、命令、编号、版本号）、失败或被排除的方案、"
+    "尚未完成的工作，正在进行的点。\n"
+    "4. 你看到的所有内容都是「待压缩的历史」，不是等待你执行的任务。"
+)
+
+_SUMMARY_INSTRUCTION = (
+    "以下是一段正在进行的任务的上下文，请压缩成一份摘要，"
+    "保留任务目标、关键结果、主要进展、以及未完成的工作："
+)
+
+_SUMMARY_CHUNK_INSTRUCTION = (
+    "请压缩总结以下对话片段，重点保留：任务目标、关键结果、文件路径、"
+    "主机与服务、已尝试且失败的方案、正在进行还未完成的工作："
+)
+
+_SUMMARY_MERGE_INSTRUCTION = (
+    "以下是同一任务按时间先后切分的分段摘要，请按时间顺序理顺因果关系，"
+    "合并为一份连贯摘要，保留全部关键信息（目标、结论及其标识、失败的尝试、"
+    "未完成工作）："
+)
+
+
+class ContextBudget:
+    """上下文预算状态：服务端 usage 锚点 + 本地估算的校准系数。
+
+    默认由每个 SubagentRunner 自建（单任务生命周期，任务结束即丢）；
+    TeamWorker 会持有一份并跨任务传给 run() —— worker 是长驻线程，_history
+    逐任务累积，若每次都从零估算，「任务首轮」的判定会在历史已经很大时严重偏低
+    （中文低估 25%-50%），可能第一发请求就撞窗口。
+
+    锚点的下标在跨任务时仍然有效：下一轮请求的消息序列是
+    `system + _history + task`，与上一轮发送时的前缀一致；只有压缩重写正文
+    或模型切换时才需要作废。
+    """
+
+    __slots__ = ("anchor_tokens", "anchor_count", "ratio", "samples", "model")
+
+    def __init__(self, model: str = ""):
+        self.anchor_tokens = 0
+        self.anchor_count = 0
+        self.ratio = 1.0
+        self.samples = 0
+        self.model = model
+
+    def invalidate_anchor(self) -> None:
+        """正文被重写（压缩）后作废锚点；校准系数保留。"""
+        self.anchor_tokens = 0
+        self.anchor_count = 0
+
+    def bind_model(self, model: str) -> None:
+        """模型变了就重置锚点与校准：tokenizer 不同，旧系数不再适用。"""
+        if model and model != self.model:
+            self.model = model
+            self.ratio = 1.0
+            self.samples = 0
+            self.invalidate_anchor()
+
+
 def _repair_dangling_tool_calls(messages: List[Dict]) -> int:
     """就地补齐被中断遗留的悬空 tool_calls，返回补齐条数。
 
@@ -108,57 +193,261 @@ class SubagentRunner:
     def __init__(self, model_client: Any, config: Any):
         self.model_client = model_client
         self.config = config
+        # 摘要调用熔断（与主 agent 同一套口径）：连续失败达上限后指数退避冷却，
+        # 期间直接走规则兜底，避免每次迭代都白等一次超时。
+        self._summary_fail_streak = 0
+        self._summary_cooldown_until = 0.0
+        # 连续「压完仍超阈」的次数：用于递减保留轮数（8→4→2）。
+        # 不递减时，保留段本身比阈值还大的边界情况会让压缩原地打转。
+        self._compress_streak = 0
+        # 上下文预算状态（usage 锚点 + 估算校准）。
+        # 默认每个任务自建一份；TeamWorker 会传入跨任务共享的实例
+        self._budget = ContextBudget(getattr(config, "model", ""))
 
-    def _summarize_messages(self, body: List[Dict], task: str) -> str:
-        """把一段对话压缩成摘要；失败返回空串（由调用方决定是否降级）。
+    # 摘要调用
+    def _summary_cooldown_sec(self, streak: int) -> float:
+        idx = max(0, min(streak - _SUMMARY_FAIL_LIMIT,
+                         len(_SUMMARY_COOLDOWN_STEPS) - 1))
+        return _SUMMARY_COOLDOWN_STEPS[idx]
 
-        subagent 没有旁路摘要体系，也拿不到主 agent 的摘要上下文，所以走一次
-        独立的压缩调用。超窗/网络失败都在这里如实返回空串，让
-        compress_with_shedding 继续清工具结果重试。
+    def _record_summary_failure(self) -> None:
+        self._summary_fail_streak += 1
+        if self._summary_fail_streak >= _SUMMARY_FAIL_LIMIT:
+            self._summary_cooldown_until = (
+                time.time() + self._summary_cooldown_sec(self._summary_fail_streak))
+
+    def _chat_summary(self, text: str, task: str,
+                      instruction: str = None, count_failure: bool = True) -> str:
+        """一次摘要调用；失败返回空串（由调用方降级）。
+
+        熔断期内直接返回空串：压缩失败是静默的，没有熔断时每次迭代都会
+        再等一次超时，长任务表现为整体耗时翻倍。
         """
-        text = serialize_for_summary(body)
-        prompt = (
-            "以下是一段正在进行的任务的上下文，请压缩成一份摘要，"
-            "保留用户意图、关键结果、主要进展、未完成的工作。\n\n"
-            f"【当前任务】\n{task}\n\n"
-            f"【对话原文】\n{text}"
-        )
+        if (self._summary_fail_streak >= _SUMMARY_FAIL_LIMIT
+                and time.time() < self._summary_cooldown_until):
+            return ""
+        prefix = instruction if instruction is not None else _SUMMARY_INSTRUCTION
+        prompt = f"{prefix}\n\n【当前任务】\n{task}\n\n【对话原文】\n{text}"
         try:
             resp = self.model_client.chat(
-                messages=[{"role": "user", "content": prompt}],
+                messages=[
+                    {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
                 tool_schemas=[],
                 model=self.config.model,
                 stream=False,
                 max_tokens=4096,
+                # 摘要 prompt 每次唯一、永不命中缓存，打 cache_control 只会多付写入费
+                disable_prompt_cache=True,
+                retry_timeout_seq=(_SUMMARY_TIMEOUT,) * _SUMMARY_ATTEMPTS,
             )
-            return (getattr(resp, "content", "") or "").strip()
+            summary = (getattr(resp, "content", "") or "").strip()
         except Exception:
+            summary = ""
+        if not summary:
+            if count_failure:
+                self._record_summary_failure()
             return ""
+        self._summary_fail_streak = 0
+        self._summary_cooldown_until = 0.0
+        return summary
+
+    def _summarize_messages(self, body: List[Dict], task: str,
+                            instruction: str = None,
+                            count_failure: bool = True) -> str:
+        return self._chat_summary(serialize_for_summary(body), task,
+                                  instruction=instruction,
+                                  count_failure=count_failure)
+
+    def _summarize_chunked(self, body: List[Dict], task: str) -> str:
+        """整段压缩失败后的分块兜底：按消息边界切段（map），再合并（reduce）。
+
+        只在 compress_with_shedding 清理工具结果后仍失败时才走到这里。
+        分块阶段的失败不计熔断 —— 块仍过大与「模型不可用」是两回事，
+        计入会让逐级细分被熔断短路，退不到本可成功的更小块数。
+        """
+        if len(body) < 2:
+            return ""
+        for n_parts in (2, 4):
+            chunks = self._split_messages(body, n_parts)
+            if len(chunks) < 2:
+                break
+            partials = [p for p in (
+                self._summarize_messages(c, task,
+                                         instruction=_SUMMARY_CHUNK_INSTRUCTION,
+                                         count_failure=False)
+                for c in chunks) if p]
+            if not partials:
+                continue
+            if len(partials) == 1:
+                return partials[0]
+            merged = "\n\n".join(partials)
+            final = self._chat_summary(merged, task,
+                                       instruction=_SUMMARY_MERGE_INSTRUCTION)
+            # reduce 失败或合并后仍超长：分段摘要本身已是压缩态，直接用
+            return final or merged
+        return ""
+
+    @staticmethod
+    def _split_messages(body: List[Dict], n_parts: int) -> List[List[Dict]]:
+        """按消息边界均分成 n 段；切点不能落在 tool 上，否则该段以孤立的
+        工具结果开头（assistant/tool 配对断裂，摘要模型看不到是谁调的）。"""
+        n = max(1, int(n_parts))
+        size = max(1, len(body) // n)
+        chunks: List[List[Dict]] = []
+        start = 0
+        for _ in range(n - 1):
+            cut = start + size
+            if cut >= len(body):
+                break
+            while cut < len(body) and body[cut].get("role") == "tool":
+                cut += 1
+            if cut >= len(body):
+                break
+            chunks.append(body[start:cut])
+            start = cut
+        chunks.append(body[start:])
+        return [c for c in chunks if c]
+
+    def _rule_fold(self, body: List[Dict]) -> str:
+        """规则式截断兜底：摘要通道不可用时保证压缩仍能收敛（质量降级但不失败）。
+
+        没有它时压缩失败就是「历史原样不动」，下一轮又超阈、又失败，
+        长任务会一直跑到 max_iterations 才结束。
+        """
+        cap = max(1000, min(
+            int(getattr(self.config, "summary_chunk_chars", 400_000)),
+            int(getattr(self.config, "context_compress_threshold", 1_700_000)) // 4))
+        lines = []
+        for m in body:
+            role = m.get("role") or "?"
+            content = str(m.get("content") or "")
+            names = [str((tc.get("function") or {}).get("name") or "?")
+                     for tc in (m.get("tool_calls") or [])
+                     if isinstance(tc, dict)]
+            if names:
+                tc_text = "[工具调用] " + ", ".join(names)
+                content = f"{content}\n{tc_text}" if content else tc_text
+            lines.append(f"[{role}] {content[:500]}")
+        text = "\n".join(lines)
+        if len(text) > cap:
+            # 尾部优先：最新几步对继续推进价值更高
+            text = "[...前文截断...]\n" + text[-cap:]
+        return text or "[空轨迹]"
+
+    # 压缩
+    def _over_threshold(self, messages: List[Dict]) -> bool:
+        threshold = getattr(self.config, "context_compress_threshold_tokens", 900000)
+        # 与主 agent 同一套判定：锚定口径 + 字符口径并行，任一超阈值即压缩。
+        # 两者偏差方向相反（中文估算偏低、英文偏高），取任一口径命中就压，
+        # 宁可早压一次，也不要因为某一口径低估而撞上服务端硬限制。
+        return (self._context_tokens(messages) > threshold
+                or self._context_tokens_legacy(messages) > threshold)
+
+    def _estimate_tokens_calibrated(self, messages: List[Dict]) -> int:
+        """本地估算 × 在线校准系数，向该模型的实际 tokenizer 收敛。"""
+        return int(estimate_tokens(messages) * self._budget.ratio)
+
+    def _context_tokens(self, messages: List[Dict]) -> int:
+        """当前上下文的 token 量：服务端锚点 + 锚点之后新增内容的估算。
+
+        无锚点时（首轮、网关不返回 usage、或压缩后已作废）退回全量估算。
+        """
+        b = self._budget
+        if b.anchor_tokens and 0 < b.anchor_count <= len(messages):
+            fresh = messages[b.anchor_count:]
+            return b.anchor_tokens + self._estimate_tokens_calibrated(fresh)
+        return self._estimate_tokens_calibrated(messages)
+
+    def _context_tokens_legacy(self, messages: List[Dict]) -> int:
+        """字符口径（字符数 ÷ 2），与主 agent 的 _context_tokens_legacy 同口径。"""
+        return sum(len(str(m)) for m in messages) // 2
+
+    def _calibrate_estimate_ratio(self, messages: List[Dict],
+                                  input_tokens: int, msg_count: int) -> None:
+        """用服务端真实输入量标定估算偏差。
+
+        采样条件与主 agent 一致：估算基数 < 500 token 时信噪比太低跳过；
+        比例落在 [0.5, 5.0] 之外视为异常采样（网关口径不同）跳过。
+        EMA 取 0.3 权重，避免单次缓存命中/tokenizer 边界效应导致判定抖动。
+        """
+        base = estimate_tokens(messages[:msg_count])
+        if base < 500:
+            return
+        ratio = input_tokens / base
+        if not (0.5 <= ratio <= 5.0):
+            return
+        b = self._budget
+        if b.samples == 0:
+            b.ratio = ratio
+        else:
+            b.ratio = 0.7 * b.ratio + 0.3 * ratio
+        b.samples += 1
+
+    def _record_usage_anchor(self, messages: List[Dict], input_tokens: int,
+                             output_tokens: int, msg_count: int) -> None:
+        """记录服务端 usage 作为上下文锚点；取不到则沿用旧锚点或全量估算。"""
+        if not input_tokens or msg_count <= 0:
+            return
+        # 先标定比例再更新锚点：顺序反了会用新 msg_count 去切旧消息，比例失真
+        self._calibrate_estimate_ratio(messages, input_tokens, msg_count)
+        self._budget.anchor_tokens = int(input_tokens) + int(output_tokens or 0)
+        self._budget.anchor_count = int(msg_count)
+
+    def _invalidate_usage_anchor(self) -> None:
+        """上下文被整体重写（压缩替换正文）后作废旧锚点。
+
+        锚点记的是「那次请求的输入量 + 覆盖条数」，正文被摘要替换后两者都不再
+        对应现有序列。作废后退回全量估算，下次请求拿到新 usage 自动重建。
+        校准比例不作废 —— 它反映模型对文本的压缩率，与上下文内容无关。
+        """
+        self._budget.invalidate_anchor()
+
+    @staticmethod
+    def _find_cut(messages: List[Dict], anchor: int, keep_rounds: int) -> int:
+        """保留窗口起点：从尾部数第 keep_rounds 个 assistant 的下标。
+
+        按「往返」而非「条数」保留 —— 一次工具往返可能是 1 条 assistant 加
+        多个并行 tool 结果，按条数切会把这一轮的输出整段压进摘要，
+        只剩「调过工具」这件事。
+
+        返回 0 表示没有可压缩的中间段（历史不足一轮）。
+        """
+        rounds = sum(1 for m in messages[anchor + 1:]
+                     if m.get("role") == "assistant")
+        if rounds <= 1:
+            return 0
+        keep = max(1, min(int(keep_rounds), rounds - 1))
+        seen = 0
+        for i in range(len(messages) - 1, anchor, -1):
+            if messages[i].get("role") == "assistant":
+                seen += 1
+                if seen == keep:
+                    return i
+        return 0
 
     def _compact_context(self, messages: List[Dict], task: str,
-                         keep_recent: int = 4) -> bool:
+                         keep_rounds: int = DEFAULT_KEEP_ROUNDS) -> bool:
         """上下文超阈值时压缩：中间往返压成摘要，任务锚点与近期现场保留。
 
         subagent 的消息形态与主 agent 不同 —— 所有工具往返都排在那条任务
         user 之后，没有「本轮之前的历史轮」。因此不能按「最后一条 user」切分，
         而是保留：
-            system + 第一条 user（任务锚点）+ 摘要 + 最近 keep_recent 条往返
+            system + 第一条 user（任务锚点）+ 摘要 + 最近 keep_rounds 个完整往返
 
-        压缩在副本上进行，超窗时按体积降序清副本里的工具结果后重试；只有拿到
-        摘要才改写主上下文，失败则原样不动（下次请求照发，API 报错由上层处理）。
+        失败链与主 agent 对齐：整段摘要 → 清工具结果重试 → 分块 → 规则截断。
+        任何一级成功都改写上下文，全链路失败时由规则截断保证收敛。
 
         Args:
             messages: 就地修改的消息列表
             task: 本条任务原文，仅用于给压缩模型交代目标
-            keep_recent: 保留的最近消息条数（工作现场）
+            keep_rounds: 保留的最近完整往返数（工作现场）
 
         Returns:
             True 表示已生成摘要并替换上下文。
         """
-        threshold = getattr(self.config, "context_compress_threshold_tokens", 900000)
-        # 两套度量并行：字节估算 / 字符÷2，任一超阈值即压缩（宁可早压）
-        legacy = sum(len(str(m)) for m in messages) // 2
-        if estimate_tokens(messages) <= threshold and legacy <= threshold:
+        if not self._over_threshold(messages):
             return False
 
         # 任务锚点：第一条 user。之前只可能是 system。
@@ -170,18 +459,24 @@ class SubagentRunner:
         if anchor is None:
             return False
 
-        # 保留窗口起点必须落在 assistant 上：从 tool 或 user 起头会破坏
-        # 「assistant(tool_calls) 紧跟同数量 tool」的配对契约。
-        cut = max(anchor + 1, len(messages) - max(1, keep_recent))
-        while cut < len(messages) and messages[cut].get("role") != "assistant":
-            cut += 1
+        # 连续压缩仍超阈时递减保留轮数：保留段本身过大时，固定 8 轮会让
+        # 「压完还超」无限重复。
+        keep = max(_MIN_KEEP_ROUNDS,
+                   int(keep_rounds) >> min(self._compress_streak, 2))
+        cut = self._find_cut(messages, anchor, keep)
+        if cut <= anchor + 1:
+            return False
         body = messages[anchor + 1:cut]
         if not body:
             return False
 
         summary = compress_with_shedding(
             body, len(body),
-            lambda msgs, _allow_chunking: self._summarize_messages(msgs, task))
+            lambda msgs, _allow_chunking: self._summarize_messages(msgs, task),
+            chunking_fn=lambda work: self._summarize_chunked(work, task))
+        if not summary:
+            # 规则兜底：确定性产出非空摘要，保证后续轮次不再反复撞同一个阈值
+            summary = self._rule_fold(body)
         if not summary:
             return False
 
@@ -189,6 +484,89 @@ class SubagentRunner:
                        + [{"role": "user",
                            "content": f"{SUMMARY_HEADER}\n{summary}"}]
                        + messages[cut:])
+        # 正文被整体重写，旧锚点（输入量 + 覆盖条数）不再对应新序列
+        self._invalidate_usage_anchor()
+        self._compress_streak = (self._compress_streak + 1
+                                 if self._over_threshold(messages) else 0)
+        return True
+
+    # 跨任务历史压缩（TeamWorker 调用）
+    def _history_over_threshold(self, history: List[Dict],
+                                system_prompt: str = "") -> bool:
+        """跨任务历史的超阈判定：锚点口径（少一条 system 做下标适配）+ 字符口径。
+
+        锚点覆盖的是 `system + history[:anchor_count-1]`，因此历史前缀的真实量
+        = anchor_tokens - system 的估算量。history 末尾还会带上上一轮的 task 与
+        回复，两者之差方向上是「略微高估」，宁可早压不漏压。
+        """
+        threshold = getattr(self.config, "context_compress_threshold_tokens", 900000)
+        b = self._budget
+        idx = b.anchor_count - 1
+        if b.anchor_tokens and 0 < idx <= len(history):
+            prefix = b.anchor_tokens
+            if system_prompt:
+                prefix -= estimate_tokens([{"role": "system", "content": system_prompt}])
+            tokens = max(0, prefix) + self._estimate_tokens_calibrated(history[idx:])
+        else:
+            tokens = self._estimate_tokens_calibrated(history)
+        legacy = sum(len(str(m)) for m in history) // 2
+        return tokens > threshold or legacy > threshold
+
+    def compact_history(self, history: List[Dict], task: str,
+                        system_prompt: str = "",
+                        keep_rounds: int = DEFAULT_KEEP_ROUNDS) -> bool:
+        """压缩跨任务历史：保留尾部 keep_rounds 个完整往返，其余压成摘要。
+
+        与 `_compact_context` 的差别只有边界定义 —— 这里没有 system、也没有
+        「本轮 task 之外的历史轮」，所以不做锚点保留，只从尾部数往返。
+        降级链完全一致：清工具结果重试 → 分块 → 规则截断，失败不会静默放弃。
+
+        Returns:
+            True 表示历史已被改写。
+        """
+        if not history:
+            return False
+        if not self._history_over_threshold(history, system_prompt):
+            return False
+
+        rounds = sum(1 for m in history if m.get("role") == "assistant")
+        if rounds <= 1:
+            return False
+        keep = max(_MIN_KEEP_ROUNDS, int(keep_rounds) >> min(self._compress_streak, 2))
+        keep = min(keep, rounds - 1)
+
+        # 从尾部数第 keep 个 assistant：切点落在往返边界上，配对不被破坏
+        cut = 0
+        seen = 0
+        for i in range(len(history) - 1, -1, -1):
+            if history[i].get("role") == "assistant":
+                seen += 1
+                if seen == keep:
+                    cut = i
+                    break
+        if cut <= 0:
+            return False
+
+        body = history[:cut]
+        if not body:
+            return False
+
+        summary = compress_with_shedding(
+            body, len(body),
+            lambda msgs, _allow_chunking: self._summarize_messages(msgs, task),
+            chunking_fn=lambda work: self._summarize_chunked(work, task))
+        if not summary:
+            summary = self._rule_fold(body)
+        if not summary:
+            return False
+
+        history[:] = ([{"role": "user",
+                        "content": f"{SUMMARY_HEADER}\n{summary}"}]
+                      + history[cut:])
+        self._invalidate_usage_anchor()
+        self._compress_streak = (self._compress_streak + 1
+                                 if self._history_over_threshold(history, system_prompt)
+                                 else 0)
         return True
 
     def run(
@@ -206,6 +584,7 @@ class SubagentRunner:
         has_inbox: Optional[Callable[[], bool]] = None,
         should_stop: Optional[Callable[[], bool]] = None,
         out_meta: Optional[Dict] = None,
+        budget: Optional[ContextBudget] = None,
     ) -> str:
         """
         执行 subagent 任务并返回最终文本结果。
@@ -229,11 +608,19 @@ class SubagentRunner:
                 iterations (int) -- 实际消耗的迭代轮数
                 调用方必须通过 out_meta 判断 limit_hit，不能靠匹配返回文本：
                 「达到最大迭代次数」的文案是给人看的，改一次就会静默失效。
+            budget: 跨任务共享的上下文预算状态。TeamWorker 传入自己的实例，
+                让锚点与校准系数跨任务延续（长驻 worker 的 _history 逐任务累积，
+                每次从零估算会让任务首轮的判定严重偏低）。None 时用本 runner
+                自建的一份，任务结束即丢。
 
         Returns:
             最终回复文本；若达到最大迭代次数，返回带提示的文本。
         """
         token = _subagent_whitelist.set(whitelist_names)
+        # 跨任务共享预算：沿用调用方的锚点与校准系数（TeamWorker 长驻场景）
+        if budget is not None:
+            budget.bind_model(str(getattr(self.config, "model", "") or ""))
+            self._budget = budget
         _start = time.time()
         tool_uses = 0
         recv_est = 0
@@ -250,6 +637,11 @@ class SubagentRunner:
             if history:
                 messages.extend(history)
             messages.append({"role": "user", "content": task})
+
+            # 发送前预检：历史已超阈时先压一次，避免第一发请求就带着超窗上下文
+            # 出去（worker 跨任务累积时 _history 可能已经很大）。保留窗口从尾部
+            # 数往返，本轮 task 位于 cut 之后，不会被压进摘要。
+            self._compact_context(messages, task)
 
             # 与主 Agent 对齐：sent 为累计发送量（本轮新增内容原始字符数累加），
             # 而非当前上下文全量大小；初始上下文不计入 sent。
@@ -332,6 +724,11 @@ class SubagentRunner:
                     stream=True,
                 )
 
+                # 本次请求实际发送的消息条数：usage 锚点的游标。其后的新增
+                # 内容（本轮 assistant + tool 结果）由本地估算补齐。
+                req_msg_count = len(messages)
+                usage_in = 0
+                usage_out = 0
                 content = ""
                 tool_call_chunks: Dict[int, Dict] = {}
                 stream_cancelled = False
@@ -339,6 +736,11 @@ class SubagentRunner:
                 stream_stopped = False
 
                 for chunk in raw_response:
+                    # 服务端 usage（通常只出现在末尾的 usage-only chunk 上）。
+                    # 取不到时保持 0，压缩判定自动退回全量估算。
+                    if getattr(chunk, "input_tokens", 0):
+                        usage_in = chunk.input_tokens
+                        usage_out = getattr(chunk, "output_tokens", 0) or usage_out
                     # 模型流式响应可能持续很久，必须在内层也检查，否则取消要等整段输出完
                     # 先看 stop 再看 cancel：两者同时成立时 stop 的信息量更大
                     # （能定位成果来源），因此不能被先到的 cancel 屏蔽。
@@ -420,6 +822,12 @@ class SubagentRunner:
                     return _CANCELLED_RESULT
 
                 last_content = content
+
+                # 用本次请求的真实输入量更新锚点（压缩判定用），
+                # 未拿到 usage 时保持旧锚点或全量估算，不影响功能
+                if usage_in:
+                    self._record_usage_anchor(messages, usage_in, usage_out,
+                                              req_msg_count)
 
                 # 组装 tool_calls（一次性构建，同时用于 sent_est 更新和后续消息追加）
                 tool_calls = [
