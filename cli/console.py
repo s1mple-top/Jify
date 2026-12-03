@@ -160,7 +160,7 @@ class CLIConsole(BaseStreamConsumer):
             except queue.Empty:
                 break
 
-    # ---- BaseStreamConsumer 钩子 ----
+    # BaseStreamConsumer 钩子
 
     def _reset_stream_state(self) -> None:
         self._output.stream_buffer = ""

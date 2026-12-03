@@ -131,5 +131,5 @@ class HookManager:
         return len(self._hooks.get(hook_point, []))
 
 
-# ── 全局单例 ──────────────────────────────────────────────────────────
+# 全局单例
 hook_manager = HookManager()

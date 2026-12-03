@@ -69,7 +69,7 @@ def session_search(
     except Exception as e:
         return json.dumps({"success": False, "error": f"存储不可用: {e}"}, ensure_ascii=False)
 
-    # ── SCROLL 模式 ──
+    # SCROLL 模式
     if session_id and around_message_id is not None:
         msgs = store.window(session_id, around_message_id,
                             before=window, after=window)
@@ -93,7 +93,7 @@ def session_search(
                                f"{rng[0]}~{rng[1]}），返回的是该会话中与锚点位置相邻的窗口。")
         return json.dumps(payload, ensure_ascii=False)
 
-    # ── BROWSE 模式 ──
+    # BROWSE 模式
     if not query:
         try:
             from storage.db import get_db
@@ -112,7 +112,7 @@ def session_search(
         return json.dumps(
             {"mode": "browse", "sessions": items}, ensure_ascii=False)
 
-    # ── DISCOVERY 模式 ──
+    # DISCOVERY 模式
     exclude = None if include_current else get_current_session()
     hits = store.search(query, limit=limit, exclude_session=exclude)
     results = []

@@ -169,7 +169,7 @@ class SelfEvolutionEngine:
         except Exception as e:
             self._log_exception("skill", e)
 
-    # ── 用户负反馈检测 ──
+    # 用户负反馈检测
     _NEGATIVE_PATTERNS = [
         "不对", "错了", "不是", "有问题", "不满意", "不行", "不要",
         "重新", "改回", "恢复", "不是这样的", "你搞错了",

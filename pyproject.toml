@@ -28,11 +28,14 @@ jify = "cli.app:main"
 py-modules = [
     "agent_loop", "agent_p2p", "context_manager", "context_shed",
     "event_bus", "experience_extractor",
-    "jify_tool", "long_term_memory", "model_client",
+    "jify_tool", "json_store", "logging_setup", "long_term_memory", "mcts", "model_client",
     "output_engine", "self_evolution", "skill_detector",
-    "skill_verifier", "stream_consumer", "subagent", "team", "user_profile",
+    "stream_consumer", "subagent", "team", "term_state", "theme", "user_profile",
     "version_check",
 ]
 
 [tool.setuptools.packages.find]
-include = ["cli", "config", "gateway", "tools", "tools.*", "plugins", "plugins.*", "storage", "storage.*"]
+include = ["cli", "config", "gateway", "gateway_web", "tools", "tools.*", "plugins", "plugins.*", "storage", "storage.*"]
+
+[tool.setuptools.package-data]
+gateway_web = ["*.html", "vendor/*"]

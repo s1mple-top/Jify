@@ -126,7 +126,7 @@ class WebSocketConsole(BaseStreamConsumer):
             return {"type": "workflow_step", "data": ev.data}
         return None
 
-    # ---- BaseStreamConsumer 钩子实现 ----
+    # BaseStreamConsumer 钩子实现
 
     def _reset_stream_state(self) -> None:
         self._thinking_blocks = {}

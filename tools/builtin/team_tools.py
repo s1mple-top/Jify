@@ -591,7 +591,7 @@ def team_read(seq: int) -> str:
     }, ensure_ascii=False)
 
 
-# ---- 团队通信 ----
+# 团队通信
 
 def _current_sender() -> str:
     """当前调用者身份。

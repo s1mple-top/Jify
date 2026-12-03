@@ -913,7 +913,7 @@ class AutoAgent:
             with self._pending_replies_lock:
                 self._pending_replies.pop(conv_id, None)
             result_text = reply_container.get("response", "")
-            # ═══ 包裹为最终交付物标记，防止 A 收到后再向 B 发确认 ═══
+            # 包裹为最终交付物标记，防止 A 收到后再向 B 发确认
             return (
                 "📬 **{} 的任务结果（最终交付物）**\n"
                 "{}\n"

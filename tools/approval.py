@@ -22,14 +22,20 @@ import uuid
 from concurrent.futures import Future
 import termios
 import threading
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, TYPE_CHECKING
 
 from rich.panel import Panel
 from rich.text import Text
 
-from output_engine import OutputEngine, JifyTheme, termios_lock, restore_terminal_sane
+from term_state import termios_lock, restore_terminal_sane
+from theme import JifyTheme
 
-_engine: Optional[OutputEngine] = None
+if TYPE_CHECKING:  # 仅类型标注用，运行期不 import 展示层
+    from output_engine import OutputEngine
+
+# 用字符串注解：TYPE_CHECKING 下的名字在运行期不存在，
+# 而 Python 3.14 起注解惰性求值，get_type_hints / __annotations__ 访问时仍会求值。
+_engine: "Optional[OutputEngine]" = None
 _web_bridge = None  # Web 审批桥（gateway 启动时设置，设置后审批改走浏览器弹窗）
 break_requested = threading.Event()
 _approval_active = False
@@ -39,7 +45,7 @@ _consumer_lock = threading.Lock()
 _no_approve = False  # 免审批开关：True 时 request_approval 直接放行（--no-approve 启动）
 _auto_approve = False  # 轮次级免审批：审批时按 s(shift) 开启，本轮后续审批直接放行
 
-def set_approval_engine(engine: OutputEngine) -> None:
+def set_approval_engine(engine: "OutputEngine") -> None:
     global _engine
     _engine = engine
 

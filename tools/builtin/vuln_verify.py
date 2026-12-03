@@ -66,9 +66,7 @@ def _is_local_target(url: str) -> bool:
     return host in _LOCAL_HOSTS or host.startswith("127.")
 
 
-# ═══════════════════════════════════════════════════════════
 # 审批预览 — 展示「验证类型 / 目标 / Payload / 预期结果」
-# ═══════════════════════════════════════════════════════════
 
 def _preview_vuln_verify(vuln_type=None, target=None, method=None, payload=None,
                          expected_outcome=None, data=None, headers=None, **kwargs):
@@ -88,9 +86,7 @@ def _preview_vuln_verify(vuln_type=None, target=None, method=None, payload=None,
     return "\n".join(lines)
 
 
-# ═══════════════════════════════════════════════════════════
 # 本地回调监听（SSRF 回连验证）
-# ═══════════════════════════════════════════════════════════
 
 class _CallbackHandler(BaseHTTPRequestHandler):
     def _record(self, body: bytes = b""):
@@ -124,9 +120,7 @@ def _start_listener():
     return server, server.server_address[1]
 
 
-# ═══════════════════════════════════════════════════════════
 # 主工具
-# ═══════════════════════════════════════════════════════════
 
 @register_tool(
     name="vuln_verify",
@@ -183,7 +177,7 @@ def vuln_verify(vuln_type: str, target: str, payload: str, method: str = "GET",
                 headers: dict = None) -> dict:
     """执行一次漏洞黑盒验证，返回验证证据。"""
 
-    # ── 参数校验 ──
+    # 参数校验
     if vuln_type not in VALID_VULN_TYPES:
         return {"success": False, "error": f"无效的 vuln_type '{vuln_type}'，可选: {', '.join(VALID_VULN_TYPES)}"}
     if not target or not target.startswith(("http://", "https://")):
@@ -192,7 +186,7 @@ def vuln_verify(vuln_type: str, target: str, payload: str, method: str = "GET",
     if method not in VALID_METHODS:
         return {"success": False, "error": f"无效的 method '{method}'"}
 
-    # ── 安全约束 ──
+    # 安全约束
     if not _is_local_target(target):
         return {"success": False, "error": "拒绝：target 不是本地地址，黑盒验证仅允许 localhost/127.0.0.1"}
     for candidate in (payload or "", data or ""):
@@ -200,7 +194,7 @@ def vuln_verify(vuln_type: str, target: str, payload: str, method: str = "GET",
         if m:
             return {"success": False, "error": f"拒绝：Payload 包含破坏性操作 '{m.group(0)}'，请使用无副作用载荷"}
 
-    # ── SSRF 回调监听 ──
+    # SSRF 回调监听
     listener = None
     if vuln_type == "ssrf":
         listener, port = _start_listener()
@@ -211,7 +205,7 @@ def vuln_verify(vuln_type: str, target: str, payload: str, method: str = "GET",
     request_headers = dict(headers or {})
     request_headers.setdefault("User-Agent", "Jify-VulnVerify/1.0")
 
-    # ── 发送请求 ──
+    # 发送请求
     started = time.monotonic()
     try:
         resp = requests.request(
@@ -241,7 +235,7 @@ def vuln_verify(vuln_type: str, target: str, payload: str, method: str = "GET",
                 time.sleep(0.1)
             listener.shutdown()
 
-    # ── 检测信号（按漏洞维度） ──
+    # 检测信号（按漏洞维度）
     signals = {}
     low_body = body.lower()
 

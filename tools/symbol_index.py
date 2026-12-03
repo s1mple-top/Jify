@@ -14,9 +14,7 @@ import ast
 import re
 from pathlib import Path
 
-# ═══════════════════════════════════════════════════════════════════
 # 扩展名 → 策略映射
-# ═══════════════════════════════════════════════════════════════════
 
 _AST_EXTS = frozenset({".py"})
 
@@ -44,9 +42,7 @@ _REGEX_LANG: dict[str, str] = {
 
 _HEADING_EXTS = frozenset({".md", ".markdown", ".rst", ".org"})
 
-# ═══════════════════════════════════════════════════════════════════
 # Public API
-# ═══════════════════════════════════════════════════════════════════
 
 
 def build_symbol_index(path: str, total_lines: int) -> str:

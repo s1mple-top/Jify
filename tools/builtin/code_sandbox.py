@@ -31,11 +31,9 @@ from event_bus import UIEvent, event_bus
 # 共用一个常量会让改 exec 的默认值意外改变沙箱行为
 DEFAULT_TIMEOUT = 15
 
-# ============================================================
 # Docker 强制沙箱
 # 所有 code_sandbox 验证一律在 Docker 容器内执行，本地解释器不再直跑。
 # 镜像需预先 build 好（见 docker/sandbox/Dockerfile），运行期不拉取、不下载。
-# ============================================================
 
 # 沙箱镜像名，可通过环境变量 JIFY_SANDBOX_IMAGE 覆盖
 SANDBOX_IMAGE = os.environ.get("JIFY_SANDBOX_IMAGE", "jify-code-sandbox:latest")
@@ -155,7 +153,7 @@ def code_sandbox(
 
     try:
         import tempfile, os
-        # ---------- 临时文件类语言（go/java）：源码挂进容器再跑 ----------
+        # 临时文件类语言（go/java）：源码挂进容器再跑
         if need_temp:
             ext = TEMP_FILE_LANGS[lang]
             with tempfile.TemporaryDirectory() as td:
@@ -176,7 +174,7 @@ def code_sandbox(
                 result = _run_docker(container_cmd, timeout)
                 return _format_result(result)
 
-        # ---------- -c / -e / -r 字符串类语言：代码作为容器命令参数透传 ----------
+        # -c / -e / -r 字符串类语言：代码作为容器命令参数透传
         container_cmd = CONTAINER_BASE + [SANDBOX_IMAGE, executable, *prefix_args, code]
         result = _run_docker(container_cmd, timeout)
         return _format_result(result)

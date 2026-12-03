@@ -141,6 +141,16 @@ stop 也按任务作用域生效：
   delegation 只认本次委派提交之后写入的 stop，不会被队友早先留下的标记秒杀。
   两者都仍受任务作用域约束 —— 别的并行任务的 stop 不会停到本任务。
 
+share_task_id=true 是「同一目标」专用，不是并行加速开关：
+- 它把黑板可见性与 stop 语义绑在同一个作用域上。N 个互不相干的子任务
+  （分别探测不同 URL、分别审计不同文件、分别验证不同漏洞）传了它，任一
+  worker 完成并写 stop，其余会被当场打断，任务直接做不完。
+- 判定标准只有一条：这些子任务需不需要看到彼此的中间结论？
+  不需要 → 用默认（各自独立作用域），各自 team_delegate / team_delegate_async 派。
+  需要 → 才传 share_task_id=true，并接受「任一完成即全员收工」这个语义。
+- 被误杀的残任务重派时，给一个独立的 blackboard_task_id（脱离原批作用域），
+  必要时配合 stop_scope="delegation"，避免被旧标记再秒杀一次。
+
 分队（squad）可以随时调整，不需要重建 Worker：
 - 同一 squad 才能看到同一块黑板；跨队写入会被直接拒绝。
 - team_add_worker 传 squad 就直接建在该队；不传则是独立 worker：不属于任何小队、
