@@ -1,5 +1,6 @@
 """Jify 启动引导 —— 确保 ~/.jify 目录结构存在。"""
 
+import secrets
 from pathlib import Path
 
 JIFY_HOME = Path.home() / ".jify"
@@ -40,8 +41,9 @@ tool_delay: 0.0
 max_workers: 8
 tool_timeout: 20.0
 
-# 网关管理员 token
-admin_token: "jify-admin-2026"
+# 网关管理员 token（首次启动时随机生成，可在 Web 管理页或此处修改）
+# 留空则禁止管理员登录，需手动填写后才能进入管理界面
+admin_token: "__ADMIN_TOKEN__"
 
 # 插件系统
 plugins_dir: ~/.jify/plugins
@@ -216,22 +218,62 @@ def _write_default_plugins() -> None:
     (hd_dir / "hooks.py").write_text(HOOK_DEMO_HOOKS_PY, encoding="utf-8")
 
 
+def _restrict_permissions(path: Path, mode: int) -> None:
+    """把 path 的权限收紧为 mode；不支持 POSIX 权限的平台静默跳过。"""
+    try:
+        path.chmod(mode)
+    except (OSError, NotImplementedError):
+        pass
+
+
+def _generate_admin_token() -> str:
+    """生成管理员 token。每次安装只生成一次，写入 config.yaml。"""
+    return secrets.token_urlsafe(24)
+
+
+def _print_new_admin_token(token: str) -> None:
+    """首次生成管理员口令时提示用户。只在新建配置时调用，不重复打印。"""
+    print()
+    print("  已生成网关管理员口令（仅显示这一次，也保存在 ~/.jify/config.yaml）：")
+    print(f"    {token}")
+    print("  登录 http://localhost:9090 时使用；如需更换，编辑该文件的 admin_token 字段。")
+    print()
+
+
 def ensure_jify_home() -> None:
-    """确保 ~/.jify 目录及其基础文件结构存在。"""
-    if JIFY_HOME.exists():
-        return
+    """确保 ~/.jify 目录及其基础文件结构存在。
 
+    该目录下的 config.yaml / mcp_servers.json 存有 API Key 等明文凭据，
+    统一收紧为仅属主可读写（目录 0700、文件 0600）。对已存在的目录同样
+    执行收紧，覆盖旧版本创建的宽松权限。
+    """
     JIFY_HOME.mkdir(parents=True, exist_ok=True)
+    _restrict_permissions(JIFY_HOME, 0o700)
 
-    # 写入默认配置文件
-    (JIFY_HOME / "config.yaml").write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    config_path = JIFY_HOME / "config.yaml"
+    if not config_path.exists():
+        # 管理员 token 随机生成：硬编码默认值等于公开口令，
+        # 配合 --host 0.0.0.0 就是远程拿到网关管理权限。
+        token = _generate_admin_token()
+        config_path.write_text(
+            DEFAULT_CONFIG_YAML.replace("__ADMIN_TOKEN__", token),
+            encoding="utf-8",
+        )
+        _print_new_admin_token(token)
+    _restrict_permissions(config_path, 0o600)
 
-    # 写入默认 MCP 服务器配置
-    (JIFY_HOME / "mcp_servers.json").write_text(DEFAULT_MCP_SERVERS_JSON, encoding="utf-8")
+    mcp_path = JIFY_HOME / "mcp_servers.json"
+    if not mcp_path.exists():
+        mcp_path.write_text(DEFAULT_MCP_SERVERS_JSON, encoding="utf-8")
+    _restrict_permissions(mcp_path, 0o600)
 
     # 创建子目录
+    plugins_dir = JIFY_HOME / "plugins"
     for sub in ("plugins", "self_evolution", "skills"):
-        (JIFY_HOME / sub).mkdir(exist_ok=True)
+        sub_dir = JIFY_HOME / sub
+        sub_dir.mkdir(exist_ok=True)
+        _restrict_permissions(sub_dir, 0o700)
 
-    # 写入内置默认插件
-    _write_default_plugins()
+    # 写入内置默认插件：仅在插件目录首次创建时写，避免覆盖用户修改
+    if not any(plugins_dir.iterdir()):
+        _write_default_plugins()

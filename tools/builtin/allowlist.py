@@ -12,9 +12,7 @@ import os
 import re
 import shlex
 
-# ═══════════════════════════════════════════════════════════
 # 白名单命令集
-# ═══════════════════════════════════════════════════════════
 
 ALLOWED_READONLY_COMMANDS = {
     # 文件浏览与信息
@@ -57,9 +55,48 @@ REDIRECT_PATTERNS = [
     r'(?<!\\)`',          # 反引号命令替换
 ]
 
-# ═══════════════════════════════════════════════════════════════
+# 命令分隔符：出现在引号外即代表复合命令。正则无法区分引号内外的分号
+# （如 echo "a; b"），故用逐字符扫描判定，见 _find_unquoted_separator。
+COMMAND_SEPARATORS = {';', '&', '\n', '\r'}
+
+
+def _find_unquoted_separator(command: str) -> str:
+    """返回命令中第一个出现在引号外的分隔符，没有则返回空串。
+
+    shell 的分隔语义依赖引号状态，正则做不到：'ls; rm' 是两个命令，
+    而 echo "a; b" 是一个命令。这里按 shell 规则逐字符扫描，
+    跟踪单引号/双引号/反斜杠转义状态。
+
+    转义的分号（如 find -exec ... \\;）会被跳过，不算分隔符。
+    引号未闭合时返回特殊标记 "unterminated"：不同 shell 对未闭合引号的
+    处理不一致（bash 直接报错，某些 shell 会继续执行），不能当安全放行。
+    """
+    quote = ""       # 当前引号类型："" / "'" / '"'
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"' and ch == '\\':
+                i += 2          # 双引号内反斜杠仍可转义
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == '\\':
+            i += 2              # 引号外反斜杠转义下一个字符
+            continue
+        if ch in COMMAND_SEPARATORS:
+            return ch
+        i += 1
+    return "unterminated" if quote else ""
+
 # safe_exec 全局开关 — 由 CLI --safe-exec 参数控制
-# ═══════════════════════════════════════════════════════════════
 
 _safe_exec = False
 
@@ -98,6 +135,15 @@ def check_allowlist(command: str):
     for pattern in REDIRECT_PATTERNS:
         if re.search(pattern, cmd):
             return (True, True, f"命令包含重定向/管道/命令替换，可能修改文件", parsed)
+
+    # 检测复合命令：'ls; rm -rf ~' 这类首 token 在白名单里的写法必须拦下，
+    # 否则白名单形同虚设。命中分隔符即要求审批，不再继续按首命令放行。
+    sep = _find_unquoted_separator(cmd)
+    if sep == "unterminated":
+        return (True, True, "命令的引号未闭合，无法可靠解析，需要审批", parsed)
+    if sep:
+        shown = {"\n": "换行", "\r": "换行", ";": "分号", "&": "&"}[sep]
+        return (True, True, f"命令包含多个子命令（{shown}分隔），需要审批", parsed)
 
     # git 特殊处理
     if parsed == "git":

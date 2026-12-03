@@ -1,5 +1,6 @@
 """Auth / 用户管理 —— 从 gateway.py 提取。"""
 
+import logging
 import os
 import secrets
 import threading
@@ -9,6 +10,8 @@ from typing import Dict, Optional
 
 import yaml
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 # Token 状态
 
@@ -50,11 +53,24 @@ def _revoke_token(token: str) -> bool:
         return False
 
 
+# 历史版本硬编码的默认管理员口令。曾经安装过的用户 config.yaml 里仍是这个值，
+# 而它是公开可查的，等同于无认证。读取时一律视为「未配置」。
+_LEGACY_DEFAULT_TOKENS = {"jify-admin-2026"}
+
+
 def _get_admin_token() -> str:
     try:
         with open(os.path.expanduser("~/.jify/config.yaml")) as f:
             cfg = yaml.safe_load(f) or {}
-        return cfg.get("admin_token", "")
+        token = cfg.get("admin_token", "") or ""
+        if token in _LEGACY_DEFAULT_TOKENS:
+            logger.warning(
+                "admin_token 仍是历史版本硬编码的默认值，已拒绝使用。"
+                "请在 ~/.jify/config.yaml 中改为随机值（如 python -c "
+                "\"import secrets;print(secrets.token_urlsafe(24))\" 的输出）"
+            )
+            return ""
+        return token
     except Exception:
         return ""
 

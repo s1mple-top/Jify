@@ -27,10 +27,13 @@ Schema:
 """
 
 import sqlite3
+import logging
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 # FTS 索引内容上限（超长工具输出只索引前缀，存储仍保留全量）
 _FTS_INDEX_CAP = 32 * 1024
@@ -199,7 +202,7 @@ class StreamStore:
         if pending:
             conn.execute("INSERT INTO stream_fts_bi(stream_fts_bi) VALUES('rebuild')")
 
-    # ── 写入 ─────────────────────────────────────────────
+    # 写入
 
     def append(self, session_id: str, role: str, content: str,
                tool_name: str = "") -> Optional[int]:
@@ -241,9 +244,9 @@ class StreamStore:
                 )
                 conn.commit()
         except sqlite3.Error:
-            pass
+            logger.warning("mark_compacted failed for session %s", session_id, exc_info=True)
 
-    # ── 检索 ─────────────────────────────────────────────
+    # 检索
 
     @staticmethod
     def _make_snippet(content: str, words: List[str], width: int = 30) -> str:

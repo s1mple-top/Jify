@@ -42,15 +42,30 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Jify")
 
-static_dir = Path(__file__).parent.parent / "gateway_web"
-static_dir.mkdir(exist_ok=True)
+def _resolve_static_dir() -> Path:
+    """定位 gateway_web 静态资源目录。
+
+    pip 安装后 gateway_web 与 gateway 同级（都在 site-packages 下），
+    源码运行时同样同级，因此优先用相对路径；不可用时回退到包内路径。
+    """
+    candidate = Path(__file__).parent.parent / "gateway_web"
+    if candidate.is_dir():
+        return candidate
+    try:
+        from importlib.resources import files
+        return Path(str(files("gateway_web")))
+    except Exception:
+        return candidate
+
+
+static_dir = _resolve_static_dir()
 
 # 静态资源（如 vendored 的 marked.js）本地挂载，避免依赖外部 CDN 可达性
 try:
     from fastapi.staticfiles import StaticFiles
     _vendor_dir = static_dir / "vendor"
-    _vendor_dir.mkdir(exist_ok=True)
-    app.mount("/static/vendor", StaticFiles(directory=_vendor_dir), name="vendor")
+    if _vendor_dir.is_dir():
+        app.mount("/static/vendor", StaticFiles(directory=_vendor_dir), name="vendor")
 except Exception:
     pass
 
@@ -142,15 +157,19 @@ def _sweep_sessions_locked() -> list:
 
 
 def _flush_evicted(evicted: list) -> None:
-    """锁外把被淘汰的会话落库。会话数据在 SQLite 里，之后用户点回来会走 DB 恢复重建。
+    """锁外把被淘汰的会话落库并释放后台线程。会话数据在 SQLite 里，之后用户点回来会走 DB 恢复重建。
 
     落库失败不影响回收：会话本身已从内存移除，DB 里仍是上次保存的状态。
+    必须同时 shutdown ctx：每个会话的 ContextManager 都有一条常驻的后台压缩线程
+    （daemon，阻塞在 queue.get()），不投哨兵就永不退出，会话开得越多漏得越多。
     """
     for s in evicted:
         try:
             s.agent.save_conversation()
         except Exception:
-            logger.debug("evict save failed: %s", s.session_id, exc_info=True)
+            logger.warning("evict save failed: %s", s.session_id, exc_info=True)
+        # 放在保存之后：shutdown 只投哨兵不阻塞，但保存必须先生效
+        s.agent.ctx.shutdown()
 
 
 def _start_sweeper() -> None:
@@ -466,6 +485,11 @@ async def api_save_config(req: ConfigUpdateRequest, user_id: str = Depends(_requ
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         yaml.dump(current, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    # 配置含明文 API Key，收紧为仅属主可读写
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
 
     return {"ok": True, "message": "配置已保存，重启 Gateway 生效"}
 
@@ -577,13 +601,16 @@ async def api_delete_session(session_id: str, token: str = Query(...)):
         try:
             await asyncio.to_thread(session.agent.save_conversation)
         except Exception:
-            pass
+            logger.warning("delete-session save failed: %s", session_id, exc_info=True)
+        # 释放该会话常驻的后台压缩线程；不投哨兵则线程永不退出
+        session.agent.ctx.shutdown()
     # 持久会话同步清 DB（非 live 会话只有 DB 记录；live 会话已保存，一并删除）
     try:
         from storage.db import get_db
         await asyncio.to_thread(get_db().delete_session, session_id)
     except Exception:
-        pass
+        logger.warning("delete-session db removal failed: %s", session_id, exc_info=True)
+        raise HTTPException(status_code=500, detail="删除会话失败")
     return {"ok": True}
 
 
@@ -722,6 +749,13 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "interrupted"})
 
             elif msg_type == "clear":
+                # clear_history 会清空 messages 并重建 ctx，全程无锁。
+                # 若此时 agent 线程正在 _run_impl 里读写 self.messages，
+                # 消息序列会断裂、_turn_start_idx 失效。故与 switch_model 一致，
+                # 任务运行中拒绝清空。
+                if run_task and not run_task.done():
+                    await ws.send_json({"type": "error", "content": "任务运行中，无法清空会话"})
+                    continue
                 agent.clear_history()
                 await ws.send_json({"type": "cleared"})
                 await ws.send_json({"type": "status", "phase": "idle", "text": "就绪"})
@@ -749,9 +783,12 @@ async def websocket_endpoint(ws: WebSocket):
             try:
                 session_id = agent.save_conversation()
             except Exception:
+                logger.warning("shutdown save (sync fallback) failed: %s",
+                               session.session_id, exc_info=True)
                 session_id = None
         except Exception:
-            pass  # 静默忽略保存失败（ws 可能已断开）
+            # ws 已断开时后续 send 会失败，但保存失败必须留痕，否则是静默丢数据
+            logger.warning("disconnect save failed: %s", session.session_id, exc_info=True)
         if session_id:
             try:
                 await ws.send_json({
