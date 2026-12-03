@@ -208,6 +208,7 @@ _INFRA_TOOLS = {
     "team_add_worker", "team_remove_worker", "team_status", "team_collect",
     "team_message", "team_post", "team_wait",
     "team_delegate_async", "team_wait_any", "subagent_run",
+    "mcts_solve", "mcts_solve_batch", "mcts_status", "mcts_stop",
     "update_todos", "mcp_reload", "mcp_list",
     "load_skill", "skill_create",
 }
@@ -655,7 +656,7 @@ def _system_lang() -> str:
     return ""
 
 
-# ── /learn：学习当前会话，沉淀为 skill ──
+# /learn：学习当前会话，沉淀为 skill
 _LEARN_PROMPT = """请对下面的会话历史进行学习评估，把可复用的经验沉淀为 skill。
 
 ## 会话历史
@@ -707,7 +708,7 @@ def _extract_session_history(agent) -> str:
     return "\n\n".join(lines)
 
 
-# ── Skill 低使用率检测 ──
+# Skill 低使用率检测
 _LOW_USAGE_DAYS = 5
 _LOW_USAGE_THRESHOLD = 7
 _USAGE_FILE = Path(os.path.expanduser("~/.jify/skills/usage.json"))

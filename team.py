@@ -21,8 +21,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from event_bus import event_bus, UIEvent
 from rich.text import Text
-from subagent import SubagentRunner
-from context_shed import SUMMARY_HEADER, estimate_tokens, serialize_for_summary
+from subagent import ContextBudget, SubagentRunner
 from tools.registry import registry, _subagent_whitelist
 from tools.call_context import (
     CallContext, register_killer, set_call_context, reset_call_context,
@@ -465,6 +464,36 @@ class TeamMailbox:
             else:
                 self._stop_seen[key] = found.seq
             return found
+
+    def scope_records(self, task_id: Optional[str],
+                      squad: Optional[str] = None,
+                      kinds: Optional[set] = None,
+                      limit: int = 200) -> List[TeamMessage]:
+        """只读：列出属于某个作用域的记录，不推进任何游标。
+
+        给「组控制器」用，不是给 worker 用。worker 读黑板走 read_since，那是
+        逐人逐作用域的有状态游标，读一次就前进；控制器要的是「这一批人此刻在
+        黑板上留下了什么」，既不消费、也不能影响任何 worker 的下次游标，
+        所以必须是独立的只读入口。
+
+        没有这个口子时，队内共享黑板对控制器是黑盒：leader 的 _collect 只
+        返回 target='leader' 的记录，worker 写给同伴的 deadend 拿不到，
+        「队友踩过的坑影响整棵树」这条回流就断了。
+        """
+        with self._cond:
+            out: List[TeamMessage] = []
+            for msg in self._log:
+                if msg.seq <= self._floor:
+                    continue
+                if task_id is not None and msg.task_id != task_id:
+                    continue
+                # squad=None 视为 leader 通告，任何作用域查询都带上
+                if squad is not None and msg.squad is not None and msg.squad != squad:
+                    continue
+                if kinds is not None and msg.kind not in kinds:
+                    continue
+                out.append(msg)
+            return out[-limit:]
 
     def read_since(self, worker_id: str,
                    reader_squad: Optional[str] = None,
@@ -962,8 +991,18 @@ class TeamWorker:
         # 初始为构造时刻：新建的 Worker 也算从建时起空闲。
         self._last_active_at: float = time.monotonic()
         self._stats = {"tasks_completed": 0, "total_elapsed": 0.0}
+        # 状态栏用的出勤信息：这是该 worker 第几次出手、上一次的结果。
+        # 没有它时，状态栏只能显示「当前任务的耗时」，同一个 Worker 连续
+        # 接手两个任务会表现为计时从 0 开始，看起来像被重启了。
+        # 只在 _execute 的收尾处更新，不影响执行路径。
+        self._runs: int = 0
+        self._last_status: str = ""
         # 跨任务保留的对话上下文（不含 system），worker 线程串行读写，无需额外加锁
         self._history: List[Dict] = []
+        # 上下文预算状态跨任务共享：锚点与估算校准系数跟着 worker 走，
+        # 否则每个任务新建 runner 都从零估算，任务首轮在 _history 已很大时
+        # 判定会严重偏低（中文低估 25%-50%），可能第一发请求就撞窗口。
+        self._ctx_budget = ContextBudget(str(getattr(config, "model", "") or ""))
 
         # 预构建 tool schemas
         self._whitelist_schemas: List[Dict] = []
@@ -1370,6 +1409,8 @@ class TeamWorker:
             "_start": start,
             "tool_uses": 0,
             "status": "running",
+            "runs": self._runs + 1,
+            "last_status": self._last_status,
         })
         if engine:
             engine.set_team_worker(self.worker_id, {
@@ -1377,6 +1418,8 @@ class TeamWorker:
                 "_start": start,
                 "tool_uses": 0,
                 "status": "running",
+                "runs": self._runs + 1,
+                "last_status": self._last_status,
                 "stream": [],
                 "think": "",
                 "last_tool": "",
@@ -1401,6 +1444,8 @@ class TeamWorker:
                 interrupt_event=task.cancel_event,
                 history=self._history,
                 out_history=self._history,
+                # 上下文预算跨任务延续：锚点/校准系数跟着 worker 走
+                budget=self._ctx_budget,
                 # 黑板增量仅在 worker 有 mailbox 时接上；None 时 runner 行为不变
                 inbox=self._drain_blackboard if self.mailbox is not None else None,
                 has_inbox=self._has_blackboard_delta if self.mailbox is not None else None,
@@ -1450,6 +1495,10 @@ class TeamWorker:
             with self._lock:
                 self._stats["tasks_completed"] += 1
                 self._stats["total_elapsed"] += elapsed
+                # 出勤记录：本轮结束才 +1，且记下终态。
+                # 状态栏靠它区分「同一个 worker 换了个任务」与「worker 被重启」。
+                self._runs += 1
+                self._last_status = task.status
 
             if engine:
                 engine.set_team_worker(self.worker_id, {
@@ -1463,6 +1512,8 @@ class TeamWorker:
                     "sent_est": detail["sent_est"],
                     "recv_est": detail["recv_est"],
                     "inbox": self._inbox_count,
+                    "runs": self._runs,
+                    "last_status": self._last_status,
                 })
             _emit_team_update(self.worker_id, {
                 "task": task_snippet,
@@ -1475,10 +1526,12 @@ class TeamWorker:
                 "sent_est": detail["sent_est"],
                 "recv_est": detail["recv_est"],
                 "inbox": self._inbox_count,
+                "runs": self._runs,
+                "last_status": self._last_status,
             })
 
-        # 上下文记忆全量压缩：累积上下文长度达到阈值时同步压缩
-        self._maybe_compress_history()
+        # 任务结束后压缩跨任务历史：保留尾部往返，走与任务内同一套降级链
+        self._maybe_compress_history(runner)
 
         return json.dumps({
             "task_id": task.id,
@@ -1511,42 +1564,18 @@ class TeamWorker:
         with self._lock:
             return dict(self._stats)
 
-    def _maybe_compress_history(self) -> None:
-        """当累积上下文长度达到阈值时，同步做一次全量 LLM 压缩。
+    def _maybe_compress_history(self, runner: Optional[SubagentRunner] = None) -> None:
+        """任务结束后压缩跨任务历史（委托给 runner，与任务内同一套降级链）。
 
-        压缩把整个历史对话压成一段摘要文本，替换 self._history，后续任务
-        以摘要 + 新任务继续。采用全量（而非增量）压缩策略。
+        为什么不再全量压成一条：worker 会在同一队里连续接十几个任务，全量压缩
+        等于把之前所有任务的现场一次丢掉；而失败时旧实现静默保留原样，下一轮
+        继续超阈、继续撞。现在改为「保留尾部 8 个完整往返 + 摘要」，并复用
+        清工具结果重试 / 分块 / 规则截断这条链，保证压缩一定收敛。
         """
-        threshold = getattr(self.config, "context_compress_threshold_tokens", 900000)
-        if not self._history:
+        if runner is None or not self._history:
             return
-        # 两套度量并行：字节估算 / 字符÷2，任一超阈值即压缩（宁可早压）
-        legacy = sum(len(str(m)) for m in self._history) // 2
-        if estimate_tokens(self._history) < threshold and legacy < threshold:
-            return
-
-        full_text = serialize_for_summary(self._history)
-        prompt = (
-            "请对以下团队成员的过往任务对话进行压缩总结，保留用户意图、关键结果、"
-            "主要进展、已解决的问题，以及正在进行尚未完成的工作，压缩成模型可参考"
-            "的历史信息：\n\n" + full_text
-        )
-        try:
-            resp = self._resolve_model_client().chat(
-                messages=[{"role": "user", "content": prompt}],
-                tool_schemas=[],
-                model=self.config.model,
-                stream=False,
-                # 一次性压缩：prompt 每次唯一、永不命中缓存，
-                # 打 cache_control 只会多付写入费
-                disable_prompt_cache=True,
-            )
-            summary = (resp.content or "").strip()
-        except Exception:
-            summary = ""
-
-        if summary:
-            self._history = [{"role": "user", "content": SUMMARY_HEADER + "\n" + summary}]
+        runner.compact_history(self._history, "团队成员过往任务",
+                               self._effective_system_prompt())
 
 
 # TeamLeader — 编排器
@@ -1743,7 +1772,7 @@ class TeamLeader:
         if squad_gone:
             self.mailbox.purge_squad(squad)
 
-    # ---- 小队成员管理 ----
+    # 小队成员管理
     # squad 现在是可变的：独立 worker 可以加入小队，小队成员也可以退回独立。
     # 这三个操作只改 squad 归属，不重建 worker —— 它的 _history、线程、
     # 游标都保留，所以「老成员加入新队」时不会丢掉自己积累的上下文。
@@ -1999,7 +2028,7 @@ class TeamLeader:
             self.remove_worker(wid)
 
 
-    # ---- 入参校验 ----
+    # 入参校验
     # 模型的 arguments 是不可信输入。实测过的三种畸形值：
     #   tasks=[]            -> ThreadPoolExecutor(max_workers=0) 抛 ValueError 穿到工具层
     #   tasks="修复登录"     -> for 迭代成 4 个单字任务
@@ -2525,6 +2554,143 @@ class TeamLeader:
             event_bus.put(UIEvent("TEXT", summary))
 
         return json.dumps(parsed_results, ensure_ascii=False, indent=2)
+
+    def delegate_scope_batch(
+        self,
+        items: List[Dict[str, Any]],
+        scope_id: str,
+        timeout: float = 300,
+        stop_scope: str = "delegation",
+        on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> List[Dict[str, Any]]:
+        """一批任务共享指定黑板作用域，并行执行后返回结构化结果。
+
+        与 delegate_parallel 的差别只在「谁在用它」：
+        - 作用域由调用方给定（而不是内部随机 uuid），因为控制器要用同一个 id
+          回头查这批人写了什么（见 TeamMailbox.scope_records）。
+        - 不写任何对话输出、不动状态行。delegate_parallel 会打「任务全部完成」
+          这类给人看的汇总，调用方是代码驱动的控制器时那是噪音，
+          而且它 clear_team_workers() 会把并行中的其他 Worker 状态行一并清掉。
+        - 返回 list（与 items 同序），带 worker_id，便于调用方按人记战绩。
+        - on_result：每有一个任务完成就立刻回调（不等整批）。这是「一处达标、
+          立刻叫停其余在途分支」的唯一时机 —— 等整批收齐再判断，其余队友
+          早已各自跑满 max_iterations。
+
+        items: [{"content": str, "worker_id": str}, ...]
+        """
+        if not items:
+            return []
+        if not isinstance(scope_id, str) or not scope_id:
+            return [{"error": "scope_id 必须是非空字符串"}]
+        err = self._validate_stop_scope(stop_scope)
+        if err is not None:
+            return [{"error": err}]
+
+        baseline = self.mailbox.latest_seq()
+        team_tasks: List[Tuple[TeamTask, str]] = []
+        for it in items:
+            content = it.get("content")
+            err = self._validate_task_content(content)
+            if err is not None:
+                return [{"error": err}]
+            wid = it.get("worker_id")
+            with self._lock:
+                w = self._workers.get(wid) if wid else None
+            if w is None:
+                return [{"error": f"Worker '{wid}' 不存在"}]
+            team_tasks.append((TeamTask(
+                id=str(uuid.uuid4()),
+                content=content,
+                worker_id=wid,
+                stop_scope=stop_scope,
+                stop_seq_baseline=baseline,
+                blackboard_task_id=scope_id,
+            ), wid))
+
+        with self._lock:
+            for t, _ in team_tasks:
+                self._tasks[t.id] = t
+
+        # 在调用线程里逐个入队：Worker 已显式指定，按序 put 保证 K 个任务
+        # 真的分给 K 个人，不会出现「都堆给同一个 worker」。
+        pending: List[Tuple[TeamTask, str, Future]] = []
+        done: List[Dict[str, Any]] = []
+        for t, wid in team_tasks:
+            with self._lock:
+                w = self._workers.get(wid)
+            if w is None:
+                done.append({"task_id": t.id, "worker_id": wid,
+                             "status": "failed", "result": None,
+                             "error": "Worker 已移除"})
+                continue
+            pending.append((t, wid, w.submit(t)))
+            register_killer(
+                f"delegate_scope_batch({wid})",
+                lambda _t=t: _cancel_team_task(_t),
+            )
+
+        def _finish(t: TeamTask, wid: str, fut: Future) -> Dict[str, Any]:
+            """把一个已完成的 future 转成结果字典（不抛异常）。"""
+            try:
+                raw = fut.result()
+            except Exception as e:
+                t.status = "failed"
+                t.error = str(e)
+                return {"task_id": t.id, "worker_id": wid, "status": "failed",
+                        "result": None, "error": t.error}
+            return {"task_id": t.id, "worker_id": wid, "status": t.status,
+                    "result": raw, "error": t.error,
+                    "limit_hit": t.limit_hit, "iterations": t.iterations,
+                    "stopped": t.stopped,
+                    "stop_reason": t.stop_reason or None,
+                    "stopped_by": t.stopped_by or None}
+
+        try:
+            deadline = time.time() + timeout
+            while pending:
+                progressed = False
+                for item in list(pending):
+                    t, wid, fut = item
+                    if not fut.done():
+                        continue
+                    pending.remove(item)
+                    progressed = True
+                    rec = _finish(t, wid, fut)
+                    done.append(rec)
+                    if on_result is not None:
+                        # 回调异常不能中断整批：否则一个分支的回调 bug 会把
+                        # 其余在途任务全部变成未处理状态
+                        try:
+                            on_result(rec)
+                        except Exception:
+                            pass
+                if progressed:
+                    continue
+                if time.time() >= deadline:
+                    for t, wid, _fut in pending:
+                        # 与 submit_and_wait 同口径：超时只是本侧放弃，必须
+                        # 显式置取消信号，否则 Worker 会被占满 max_iterations
+                        _cancel_team_task(t)
+                        t.status = "failed"
+                        t.error = f"任务超时 ({timeout}s)"
+                        done.append({"task_id": t.id, "worker_id": wid,
+                                     "status": "failed", "result": None,
+                                     "error": t.error})
+                    pending.clear()
+                    break
+                time.sleep(0.05)
+        finally:
+            # 与 delegate() 同一套清理：终态任务从索引摘掉，结果已通过返回值交付。
+            # 同时清零 wait_any 的空转计数 —— 这批是实打实做成的事。
+            with self._lock:
+                for t, _ in team_tasks:
+                    self._tasks.pop(t.id, None)
+                self._idle_streak = 0
+
+        # 按 items 顺序返回，方便调用方按下标对应「哪一项是哪个分支的结果」
+        order = {t.id: i for i, (t, _) in enumerate(team_tasks)}
+        done.sort(key=lambda r: order.get(r.get("task_id"), 1 << 30))
+        return done
 
     def broadcast(
         self,
