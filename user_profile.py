@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 from datetime import datetime
 
+from json_store import atomic_write_json
+
 
 
 # 数据模型
@@ -87,8 +89,7 @@ class UserProfileExtractor:
 
     def save(self):
         self._ensure_dir()
-        with open(self._storage_path, "w", encoding="utf-8") as f:
-            json.dump(self.profile.to_dict(), f, ensure_ascii=False, indent=2)
+        atomic_write_json(self._storage_path, self.profile.to_dict())
 
 
     # 偏好提取

@@ -14,6 +14,8 @@ import json
 import os
 from typing import List, Dict
 
+from json_store import atomic_write_json
+
 
 class ExperienceExtractor:
     """从对话历史中提取可复用经验，管理持久化存储"""
@@ -49,9 +51,8 @@ class ExperienceExtractor:
         }
 
     def _save_json(self, data: Dict[str, List[str]]) -> None:
-        """落盘"""
-        with open(self._storage_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        """落盘（原子写，避免并发/中断留下半截 JSON）"""
+        atomic_write_json(self._storage_path, data)
 
     @staticmethod
     def _category_to_key(category: str) -> str:
