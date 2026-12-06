@@ -17,7 +17,7 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass, field
-from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple, Union
 
 from event_bus import event_bus, UIEvent
 from rich.text import Text
@@ -135,6 +135,17 @@ class TeamTask:
     # 与 id 分开是因为 id 必须唯一（用于 _tasks / futures / 结果归并），
     # 而「同一次委派」需要多个任务共享一个可见性标识。
     blackboard_task_id: Optional[str] = None
+    # 开了攻击树的那个小队名。None（默认）= 这条任务完全不碰树，
+    # 与普通 team 协作一模一样。非空表示：派发时树已渲染进 content，
+    # 回收结果时要 settle 回同一棵树。
+    #
+    # 判定只看调用方显式传的 tree=True，**不按 worker 所属 squad 自动推断** ——
+    # 否则主 Agent 以为没用树、树却悄悄长了，行为不可控。
+    tree_squad: Optional[str] = None
+    # 派发时刻，作为证据文件「是否本批产生」的基准。
+    # 必须在派发时取，不能等到结算：结算发生在 worker 返回之后，
+    # 那时再取 now 会把 worker 刚写的证据文件判成「早于本次任务」。
+    tree_since: float = 0.0
 
     @property
     def is_terminal(self) -> bool:
@@ -937,6 +948,8 @@ class TeamWorker:
         whitelist: Set[str],
         max_iterations: int = 100,
         squad: Optional[str] = None,
+        wrapup_hint: Union[str, Callable[[int], str]] = "",
+        wrapup_margin: int = 10,
     ):
         self.worker_id = worker_id
         # model_client 可以是实例，也可以是返回实例的 callable（延迟解析），
@@ -946,6 +959,10 @@ class TeamWorker:
         self.system_prompt = system_prompt
         self.whitelist = whitelist
         self.max_iterations = max_iterations
+        # 轮次将尽时反复注入的提醒（空串=不启用，普通 worker 行为不变）。
+        # 可以是 str，也可以是 callable(n) -> str（n 为第几次注入，便于逐次加重）。
+        self.wrapup_hint = wrapup_hint
+        self.wrapup_margin = wrapup_margin
         # 小队名。None = 独立 worker（不属于任何队、没有可共享的黑板）；
         # 非 None 时只能与本队成员互通，名单也只列本队。独立 worker 与各小队
         # 可以自由混用，记录可见性按 squad 逐条判定，不需要全队统一模式。
@@ -1390,7 +1407,17 @@ class TeamWorker:
                                         global_only=True))
         self._mailbox_phase = "current"
 
+        # labels 已停用：无任何工具读 call_ctx.labels（原计划的攻击图定位/
+        # 评分留痕消费方未落地，属死接线）。恢复时改回下方注释的调用。
         call_ctx = CallContext(cancel_event=task.cancel_event)
+        # call_ctx = CallContext(cancel_event=task.cancel_event, labels={
+        #     # 工具侧据此知道「是谁在调、属于哪次委派」：攻击图定位、评分留痕
+        #     # 都需要它。不放在工具参数里，是因为 worker 无可信方式自报身份。
+        #     "worker_id": self.worker_id,
+        #     "worker_squad": self.squad or "",
+        #     "task_scope": task.blackboard_task_id or "",
+        #     "team_task_id": task.id,
+        # })
         task.call_ctx = call_ctx
         ctx_token = set_call_context(call_ctx)
 
@@ -1440,6 +1467,8 @@ class TeamWorker:
                 whitelist_schemas=self._whitelist_schemas,
                 whitelist_names=self.whitelist,
                 max_iterations=self.max_iterations,
+                wrapup_hint=self.wrapup_hint,
+                wrapup_margin=self.wrapup_margin,
                 on_progress=on_progress, # 状态栏同步进展
                 interrupt_event=task.cancel_event,
                 history=self._history,
@@ -1602,6 +1631,14 @@ class TeamLeader:
         self._idle_streak = 0
         # 全队共享的消息日志，所有 worker 共用同一实例
         self.mailbox = TeamMailbox()
+        # 按小队挂的攻击树。与黑板同一层维度：都是 squad 级隔离，都只在
+        # 需要时才有内容。空 Dict 表示没人开树，普通多 agent 协作完全不受影响。
+        #
+        # 为什么不按 (squad, task_id) 挂：黑板那层细分是为了防止「同队两人
+        # 被派不同任务时互相读到对方进展」，而树本身就是跨批累积的交接载体 ——
+        # 按批切分会让它退化成一次性日志，失去价值。节点的 worker_id 字段
+        # 已经能追溯到是谁做的。
+        self.trees: Dict[str, Any] = {}
 
     def interrupt(self) -> None:
         """中断所有 Worker 当前正在执行的任务。不关闭 Worker 线程与团队结构，中断后团队仍可继续委派。"""
@@ -1620,6 +1657,33 @@ class TeamLeader:
                 _cancel_team_task(active)
 
 
+    # 攻击树（按小队挂，与黑板同层）
+    def get_tree(self, squad: str):
+        """取该小队的树；没有就建一棵。squad 为空返回 None。"""
+        if not squad:
+            return None
+        from attack_tree import Tree          # 延迟导入：不开树的启动路径不受影响
+        with self._lock:
+            tree = self.trees.get(squad)
+            if tree is None:
+                tree = Tree(squad)
+                self.trees[squad] = tree
+            return tree
+
+    def peek_tree(self, squad: str):
+        """只看不建。用于渲染时判断「这队到底有没有开树」。"""
+        with self._lock:
+            return self.trees.get(squad)
+
+    def drop_tree(self, squad: str) -> bool:
+        """丢掉该小队的树，返回是否真的丢了。
+
+        与黑板 purge_squad 同一个时机调用：小队没人了，树也没有读者与
+        写者，留着只会在同名小队重建时把上一轮的攻击记录当成本轮情报。
+        """
+        with self._lock:
+            return self.trees.pop(squad, None) is not None
+
     # Worker 管理
     def add_worker(
         self,
@@ -1628,6 +1692,9 @@ class TeamLeader:
         whitelist: Set[str],
         max_iterations: int = 100,
         squad: Optional[str] = None,
+        wrapup_hint: Union[str, Callable[[int], str]] = "",
+        wrapup_margin: int = 10,
+        tree: bool = False,
     ) -> TeamWorker:
         """
         添加一个 Worker 并启动。
@@ -1641,8 +1708,30 @@ class TeamLeader:
             也只列本队。不传则是「独立 worker」：不属于任何小队，也没有可共享
             的黑板 —— 它只能收到 leader 的通告，写的记录也只有 leader 能看到。
             独立 worker 与各小队可以自由混用。
+
+        wrapup_hint: 轮次将尽时反复注入的提醒。空串=不启用。
+            目的不是叫停，而是让模型在还剩几轮时先把已确认的成果交出来，
+            而不是憋到打满上限、返回一个空串。传可调用对象时按注入次数
+            生成文本，便于逐次加重语气。
+
+        tree: 为 True 时把这个 worker 当作「攻击树执行者」：
+            自动在 system_prompt 后附加攻击树说明（节点/权重/attempts 输出格式），
+            并默认启用轮次收尾提醒。调用方不需要自己写这些约定 —— 少了任何
+            一条，worker 交回的 JSON 就对不上，整批结果都会因为解析失败而丢弃。
+            普通协作用 False（默认），行为与之前完全一致。
         """
         squad = squad or None
+        if tree:
+            import squad_tree
+            system_prompt = (system_prompt.rstrip()
+                             + "\n\n" + squad_tree.ATTACK_WORKER_PROMPT)
+            if not wrapup_hint:
+                # 交卷时把当前树再摊一次：worker 跑到第 90 轮时记的 node_id
+                # 是本批开始那份，可能已经对不上了。让它现场抄。
+                wrapup_hint = squad_tree.make_wrapup_hint(
+                    lambda _s=squad: self.peek_tree(_s) if _s else None)
+            if not whitelist:
+                whitelist = set(squad_tree.ATTACK_EXECUTOR_WHITELIST)
         if worker_id == LEADER_ID:
             # "leader" 是 leader 的固定身份（_current_sender / collect_reports /
             # team_wait 都按这个字符串判定写着）。允许重名 worker 会让
@@ -1702,6 +1791,8 @@ class TeamLeader:
                 whitelist=whitelist,
                 max_iterations=max_iterations,
                 squad=squad,
+                wrapup_hint=wrapup_hint,
+                wrapup_margin=wrapup_margin,
             )
             worker.mailbox = self.mailbox
             worker._roster_provider = self._roster
@@ -1771,6 +1862,7 @@ class TeamLeader:
         # 当成本任务的情报读进来（实测旧 flag 会被新任务吞掉）。
         if squad_gone:
             self.mailbox.purge_squad(squad)
+            self.drop_tree(squad)
 
     # 小队成员管理
     # squad 现在是可变的：独立 worker 可以加入小队，小队成员也可以退回独立。
@@ -1866,10 +1958,12 @@ class TeamLeader:
                         "available": sorted({w.squad for w in self._workers.values()
                                              if w.squad is not None})}
         purged = self.mailbox.purge_squad(squad)
+        tree_dropped = self.drop_tree(squad)
         return {
             "ok": True, "squad": squad, "members": members,
             "purged_records": purged,
-            "note": "成员已变为独立 worker，队内黑板记录已清空",
+            "tree_dropped": tree_dropped,
+            "note": "成员已变为独立 worker，队内黑板记录与攻击树已清空",
         }
 
     # 黑板写入
@@ -2100,6 +2194,7 @@ class TeamLeader:
         worker_id: Optional[str] = None,
         stop_scope: str = "global",
         blackboard_task_id: Optional[str] = None,
+        tree: bool = False,
     ) -> str:
         """提交任务后立刻返回，不等待 worker 跑完。
 
@@ -2114,6 +2209,13 @@ class TeamLeader:
         Args:
             blackboard_task_id: 黑板作用域 id。多任务传同一个值即可让它们
                 互相看到彼此的黑板记录（用于「全队一起攻克」）。None = 用自己的 id，彼此隔离。
+            tree: 是否启用该 worker 所属小队的攻击树。默认 False ——
+                普通 team 协作完全不受影响，本参数不传时下面一行树代码都不会走。
+                True 时：把整棵树渲染进任务文本（worker 自己挑节点），
+                结果由 wait_any() 回收时挂成子节点。
+                **要求 worker 属于某个小队**；独立 worker（squad=None）没有树
+                可挂，直接拒绝而不静默降级 —— 静默降级会让主 Agent 以为树在长，
+                实际没长。
 
         Returns:
             JSON: {"ok": true, "task_id": ..., "worker_id": ..., "worker_busy": ...}
@@ -2126,13 +2228,43 @@ class TeamLeader:
         if err is not None:
             return err
         tid = str(uuid.uuid4())
+
+        # 攻击树：只有显式 tree=True 才走，且必须在建 task 之前决定 content
+        content = task_content
+        tree_squad: Optional[str] = None
+        tree_since = 0.0
+        if tree:
+            with self._lock:
+                w_probe = self._workers.get(worker_id) if worker_id else None
+            if w_probe is None:
+                return json.dumps(
+                    {"error": f"tree=true 需要指定存在的 worker，收到 {worker_id!r}"},
+                    ensure_ascii=False)
+            tree_squad = w_probe.squad
+            if not tree_squad:
+                return json.dumps({
+                    "error": (
+                        f"tree=true 要求 worker '{worker_id}' 属于某个小队"
+                        "（独立 worker 没有可挂的树）。"
+                        "用 attack_squad 建队，或 team_add_worker(squad=..., tree=True)。"
+                    ),
+                }, ensure_ascii=False)
+            import squad_tree
+            tree_obj = self.get_tree(tree_squad)
+            tree_obj.set_squad_size(
+                max(1, sum(1 for x in self._workers.values() if x.squad == tree_squad)))
+            content = squad_tree.task_text(tree_obj, goal=task_content)
+            tree_since = time.time()
+
         task = TeamTask(
             id=tid,
-            content=task_content,
+            content=content,
             worker_id=worker_id,
             stop_scope=stop_scope,
             stop_seq_baseline=self.mailbox.latest_seq(),
             blackboard_task_id=blackboard_task_id or tid,
+            tree_squad=tree_squad,
+            tree_since=tree_since,
         )
         # 打上异步标记：wait_any 只收集本轮异步提交的任务，避免把同步
         # delegate / delegate_parallel 的残留条目误报给主 Agent。
@@ -2168,6 +2300,55 @@ class TeamLeader:
             "worker_id": task.worker_id,
             "worker_busy": worker_busy,
         }, ensure_ascii=False)
+
+    def _settle_async_tree(self, task: "TeamTask") -> Dict[str, Any]:
+        """把一条异步任务的结果挂回它所属小队的攻击树。
+
+        只在 `task.tree_squad` 非空时被调用 —— 普通 team 协作不会走到这里。
+
+        与 `_broadcast_with_tree` 结算的差别：那边是整批一次结算、手上有
+        `settle()` 需要的原始文本；这里任务已经结束，`task.result` 是 delegate
+        包装后的 JSON 字符串，要先拆出 worker 原文再交给 squad_tree.settle()。
+
+        任何异常都吞掉并转成 `{"error": ...}`：一条结果挂不上树，不该让主 Agent
+        的整轮 team_wait_any 失败 —— 它还要拿其余任务的返回。
+        """
+        import squad_tree
+
+        squad = task.tree_squad or ""
+        out: Dict[str, Any] = {"squad": squad}
+        try:
+            text = ""
+            raw = task.result
+            if isinstance(raw, str):
+                try:
+                    wrapper = json.loads(raw)
+                    if isinstance(wrapper, dict) and "task_id" in wrapper:
+                        text = str(wrapper.get("result") or "")
+                    else:
+                        text = raw
+                except Exception:
+                    text = raw
+
+            tree_obj = self.peek_tree(squad)
+            if tree_obj is None:
+                out["error"] = f"小队 '{squad}' 的树已不存在（可能已被销毁）"
+                return out
+
+            res = squad_tree.settle(tree_obj, text, task.worker_id or "",
+                                    task.tree_since or 0.0)
+            out.update(res)
+            out["limit_hit"] = bool(task.limit_hit)
+            out["tree_file"] = squad_tree.write_tree_file(tree_obj, squad)
+            out["marks"] = {
+                "required": tree_obj.marks_required,
+                "got": len(tree_obj.marks),
+                "items": list(tree_obj.marks.values()),
+                "done": tree_obj.marks_done(),
+            }
+        except Exception as e:                      # noqa: BLE001
+            out["error"] = f"{type(e).__name__}: {e}"
+        return out
 
     def wait_any(
         self,
@@ -2241,7 +2422,7 @@ class TeamLeader:
 
         completed = []
         for t in candidates:
-            completed.append({
+            rec = {
                 "task_id": t.id,
                 "worker_id": t.worker_id,
                 "status": t.status,
@@ -2253,7 +2434,12 @@ class TeamLeader:
                 "elapsed": round((t.finished_at or time.time()) - t.created_at, 1),
                 "result": t.result,
                 "error": t.error,
-            })
+            }
+            # 开了攻击树的任务：把结果挂回该队的树。tree_squad 为 None 时
+            # （普通 team 协作的绝大多数情况）这段一行都不执行。
+            if t.tree_squad:
+                rec["tree"] = self._settle_async_tree(t)
+            completed.append(rec)
 
         now = time.time()
         running_out = []
@@ -2697,6 +2883,7 @@ class TeamLeader:
         task_content: str,
         timeout: float = 300,
         squad: Optional[str] = None,
+        tree: bool = False,
     ) -> str:
         """
         把同一任务广播给某个小队的全部成员, 等待全部完成后返回汇总。
@@ -2713,9 +2900,13 @@ class TeamLeader:
 
         Args:
             squad: 目标小队名。必填；不存在或无成员时报错并给出可用小队。
+            tree: 为 True 时启用该小队的攻击树。任务文本会附上整棵树（让它自己
+                挑节点往下打），结果回来后逐条挂成子节点。树按 squad 累积，
+                跨批可见 —— 上一批试过什么、为什么不行，下一批看得到。
+                默认 False，行为与不开树时完全一致。
 
         Returns:
-            {"worker_id": "result", ...}
+            {"worker_id": "result", ...}；开树时额外带 tree/tree_file 字段。
         """
         if not squad:
             with self._lock:
@@ -2742,6 +2933,13 @@ class TeamLeader:
             }, ensure_ascii=False)
 
         tasks = [task_content for _ in worker_ids]
+
+        # 开树：任务文本附上整棵树（按 squad 累积），结果回来后逐条挂成子节点。
+        # 走 delegate_scope_batch 而不是 delegate_parallel，因为它能拿到结构化
+        # 结果（worker_id / limit_hit / iterations），这正是结算需要的。
+        if tree:
+            return self._broadcast_with_tree(task_content, worker_ids, squad, timeout)
+
         # 广播 = 同一件事派给一批人一起做，因此全批共享黑板作用域，让参与者
         # 互相可见、同批 stop 互相生效。squad 隔离是另一层判定，不受影响。
         # stop_scope 用 delegation：只认本次提交后写入的 stop，避免历史遗留
@@ -2750,6 +2948,71 @@ class TeamLeader:
             tasks, worker_ids, timeout,
             share_task_id=True, stop_scope="delegation",
         )
+
+    def _broadcast_with_tree(self, task_content: str, worker_ids: List[str],
+                             squad: str, timeout: float) -> str:
+        """开树的广播：渲染树 → 派发 → 结算挂节点 → 落盘。
+
+        黑板作用域直接用 squad：树是与黑板同层的 squad 级载体，两者用同一个
+        名字，概念上就不必再记一个 id。跨批的黑板记录不会重复投递（游标已
+        推进），但树是独立累积的 —— 每批都把完整树重新渲染进任务文本。
+        """
+        import squad_tree
+
+        tree_obj = self.get_tree(squad)
+        # 降档分母 = 本批实际派出去的 worker 数：3 个人的队里一次失败降 1/3，
+        # 「归零」才等价于「全队都试过且都不行」，而不是「某个人试了两次」。
+        tree_obj.set_squad_size(len(worker_ids))
+        since = time.time()
+        content = squad_tree.task_text(tree_obj, goal=task_content)
+        items = [{"content": content, "worker_id": wid} for wid in worker_ids]
+
+        records = self.delegate_scope_batch(
+            items, squad, timeout=float(timeout), stop_scope="delegation",
+        )
+
+        settled: List[Dict] = []
+        for rec in records:
+            if not isinstance(rec, dict) or rec.get("error"):
+                settled.append({
+                    "worker": rec.get("worker_id") if isinstance(rec, dict) else "?",
+                    "skipped": True,
+                    "reason": "exec_error",
+                    "error": str(rec.get("error"))[:200] if isinstance(rec, dict) else "",
+                })
+                continue
+            raw = rec.get("result")
+            # result 是 delegate 的 JSON 包装，拆出 worker 原文
+            text = ""
+            if isinstance(raw, str):
+                try:
+                    wrapper = json.loads(raw)
+                    if isinstance(wrapper, dict) and "task_id" in wrapper:
+                        text = str(wrapper.get("result") or "")
+                    else:
+                        text = raw
+                except Exception:
+                    text = raw
+            out = squad_tree.settle(tree_obj, text, str(rec.get("worker_id") or ""), since)
+            out["limit_hit"] = bool(rec.get("limit_hit"))
+            out["iterations"] = rec.get("iterations")
+            settled.append(out)
+
+        tree_file = squad_tree.write_tree_file(tree_obj, squad)
+        done = tree_obj.marks_done()
+        return json.dumps({
+            "squad": squad,
+            "tree": True,
+            "tree_file": tree_file,
+            "records": settled,
+            "marks": {
+                "required": tree_obj.marks_required,
+                "got": len(tree_obj.marks),
+                "items": list(tree_obj.marks.values()),
+                "done": done,
+            },
+            "nodes": tree_obj.stats()["total_nodes"],
+        }, ensure_ascii=False, indent=2)
 
     # 状态查询
     def status(self) -> str:

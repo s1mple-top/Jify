@@ -28,7 +28,7 @@ jify = "cli.app:main"
 py-modules = [
     "agent_loop", "agent_p2p", "context_manager", "context_shed",
     "event_bus", "experience_extractor",
-    "jify_tool", "json_store", "logging_setup", "long_term_memory", "mcts", "model_client",
+    "jify_tool", "json_store", "logging_setup", "long_term_memory", "attack_tree", "squad_tree", "model_client",
     "output_engine", "self_evolution", "skill_detector",
     "stream_consumer", "subagent", "team", "term_state", "theme", "user_profile",
     "version_check",

@@ -239,6 +239,11 @@ class OutputEngine:
 
         self._md_cache: Dict[str, Markdown] = {}
 
+        # 工具调用行渲染完置位，下次正文输出前补一个空行。
+        # 不这么做的话「⎿ "命令"」和紧随其后的正文会贴在一起 —— rich 只在
+        # 每个 print 末尾换行，不会自己插图与段之间的空行。
+        self._tool_gap_pending: bool = False
+
         self._input_active = threading.Event()  # 初始 cleared = 非活跃
         self._pending_output: list = []
 
@@ -1009,8 +1014,19 @@ class OutputEngine:
             self._md_cache[text] = Markdown(text, code_theme=JifyTheme.CodeMonokai)
         return self._md_cache[text]
 
+    def mark_tool_output(self) -> None:
+        """标记「刚渲染完工具调用行」，下次正文前补一个空行。
+
+        由渲染层在工具调用（含 ⎿ 详情行）输出完后调用。只置位不输出 ——
+        真正的空行等正文要出来时才补，避免「有工具但没后续正文」也空一行。
+        """
+        self._tool_gap_pending = True
+
     def output_markdown(self, text: str) -> None:
         text = _strip_ansi(text)
+        if text.strip() and self._tool_gap_pending:
+            self._tool_gap_pending = False
+            self.queue_output(Text(""))
         if self._has_table(text):
             for renderable in self._render_table_segments(text):
                 self.queue_output(renderable)
@@ -1335,6 +1351,9 @@ class OutputEngine:
     def flush_stream_buffer(self, is_final: bool = False) -> None:
         if self._stream_buffer.strip():
             if is_final:
+                # 这里已经会插一个空行；顺手消费掉工具后的待补空行，
+                # 否则最终回答前会出现「空行 + --- + 空行」两段留白。
+                self._tool_gap_pending = False
                 self.queue_output(Text(""))
                 # 固定长度分隔线：用 Text 直出，避免交给 Markdown 解析成整行 hr
                 self.queue_output(Text(self.SEPARATOR, style="white"))

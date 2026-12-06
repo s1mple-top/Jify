@@ -4,7 +4,7 @@
 import json
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from tools.registry import registry, _subagent_whitelist
 from tools.call_context import is_cancelled
@@ -27,6 +27,11 @@ _STOPPED_RESULT = (
 
 _SKIPPED_TOOL_RESULT = "[Skipped — task interrupted before this tool ran]"
 
+# 收尾提醒消息的内容前缀。用不可见控制字符做标记，模型看不到、也不会被它
+# 误认为内容；注入前先按它删掉旧的那条，保证上下文里始终只有一条最新提醒
+# （不是累积十条），任务结束时也按它清掉，避免污染下一个任务的 _history。
+_WRAPUP_MARK = "\x00wrapup\x00"
+
 
 # 任务内保留的最近完整往返数（一轮 = 一条 assistant 及其后的工具结果）。
 # 按往返而非消息条数：一次并行调用 k 个工具就是 1 + k 条消息，按条数切会
@@ -45,6 +50,11 @@ _SUMMARY_COOLDOWN_STEPS = (2.0, 8.0, 30.0, 60.0)
 # 失败还有规则兜底，快速失败优于长重试阻塞。熔断保证同一窗口内只付一次这个代价。
 _SUMMARY_TIMEOUT = 150.0
 _SUMMARY_ATTEMPTS = 2
+
+# 反应式重试次数上限：服务端已明确报超窗、本地强制压缩后重发。
+# 与主 agent 的 emergency_compress_limit 同义，但按「一次任务」计而非「一轮对话」——
+# worker 是短命任务，压三次还不收敛说明这题的历史已经压不动了，继续只是空烧。
+_OVERFLOW_RETRY_LIMIT = 3
 
 # 摘要调用的角色约束。没有它时，模型会把「待压缩的历史」当成待办任务接着做
 # （输出有结论、有时甚至带工具调用），下游却把它当摘要写回，历史就此清零。
@@ -173,6 +183,20 @@ def reset_subagent_stats() -> None:
     调用本函数统一收敛。
     """
     _subagent_stats.clear()
+
+
+def _is_context_overflow(error: Exception) -> bool:
+    """判断异常是否由上下文超窗导致。
+
+    复用主 Agent 的判定表（关键词见 AgentLoop._looks_like_context_overflow），
+    避免两处各维护一份、改一边漏一边。延迟 import：agent_loop 会拉进整条
+    CLI 依赖链，放在模块顶层会让 subagent 的导入成本凭空变大。
+    """
+    try:
+        from agent_loop import AgentLoop
+        return AgentLoop._looks_like_context_overflow(error)
+    except Exception:                                  # noqa: BLE001
+        return False
 
 
 class SubagentRunner:
@@ -428,7 +452,8 @@ class SubagentRunner:
         return 0
 
     def _compact_context(self, messages: List[Dict], task: str,
-                         keep_rounds: int = DEFAULT_KEEP_ROUNDS) -> bool:
+                         keep_rounds: int = DEFAULT_KEEP_ROUNDS,
+                         force: bool = False) -> bool:
         """上下文超阈值时压缩：中间往返压成摘要，任务锚点与近期现场保留。
 
         subagent 的消息形态与主 agent 不同 —— 所有工具往返都排在那条任务
@@ -443,11 +468,14 @@ class SubagentRunner:
             messages: 就地修改的消息列表
             task: 本条任务原文，仅用于给压缩模型交代目标
             keep_rounds: 保留的最近完整往返数（工作现场）
+            force: True 时跳过阈值判定，强制压缩。用于「预防式估算没抓住、
+                   服务端已经报超窗」的反应式重试 —— 此时本地估算必然低估了，
+                   再拿它当门就是死循环。
 
         Returns:
             True 表示已生成摘要并替换上下文。
         """
-        if not self._over_threshold(messages):
+        if not force and not self._over_threshold(messages):
             return False
 
         # 任务锚点：第一条 user。之前只可能是 system。
@@ -585,6 +613,8 @@ class SubagentRunner:
         should_stop: Optional[Callable[[], bool]] = None,
         out_meta: Optional[Dict] = None,
         budget: Optional[ContextBudget] = None,
+        wrapup_hint: Union[str, Callable[[int], str]] = "",
+        wrapup_margin: int = 10,
     ) -> str:
         """
         执行 subagent 任务并返回最终文本结果。
@@ -612,6 +642,14 @@ class SubagentRunner:
                 让锚点与校准系数跨任务延续（长驻 worker 的 _history 逐任务累积，
                 每次从零估算会让任务首轮的判定严重偏低）。None 时用本 runner
                 自建的一份，任务结束即丢。
+            wrapup_hint: 轮次将尽时反复注入的提醒。空串表示不启用（普通 subagent
+                完全不受影响）。可以是固定文本，也可以是 callable(n) -> str：
+                n 是「第几次注入」（从 1 开始），调用方据此逐次加重语气。
+                注入时机是「剩余轮次 <= wrapup_margin」，此后每轮都注入一次
+                （模型无视后会被再提醒一次，一轮比一轮重）。
+                上下文里始终只保留最新一条（旧的按内部标记删掉），任务结束时
+                全部清除，不会污染下一个任务的历史。
+            wrapup_margin: 提前多少轮开始提醒。
 
         Returns:
             最终回复文本；若达到最大迭代次数，返回带提示的文本。
@@ -650,6 +688,9 @@ class SubagentRunner:
                 on_progress("token_update", {"sent": sent_est, "recv": recv_est})
 
             last_content = ""
+            # 反应式压缩计数：服务端已明确报超窗时累计，一次任务内上限
+            # _OVERFLOW_RETRY_LIMIT。与预防式的 _compact_context 互不影响。
+            overflow_retries = 0
 
             def _record_stats() -> None:
                 _subagent_stats[threading.get_ident()] = {
@@ -686,6 +727,11 @@ class SubagentRunner:
             # 连续被打断时退化回普通排队（等到下一轮迭代开头再插入）。
             max_preempts = 3
             preempt_count = 0
+            # 收尾提醒：剩余轮次进入窗口后每轮注入一次，模型无视就再提醒。
+            # 提前量不能超过总轮数的 1/4：max_iterations=4 时若按固定 10 轮算，
+            # 第一轮就满足「剩余 <= 10」，模型会立刻交卷而不干活。
+            wrapup_count = 0
+            wrapup_after = min(wrapup_margin, max(1, max_iterations // 4))
 
             for _ in range(max_iterations):
                 # 迭代轮数由循环内累加（iterations_done 已在 try 之前初始化）
@@ -717,12 +763,60 @@ class SubagentRunner:
                         messages.extend(incoming)
                         sent_est += sum(len(m.get("content") or "") for m in incoming)
 
-                raw_response = self.model_client.chat(
-                    messages=messages,
-                    tool_schemas=whitelist_schemas,
-                    model=self.config.model,
-                    stream=True,
-                )
+                # 轮次将尽的收尾提醒：进入窗口后每轮注入一次。
+                # 目的不是叫停，而是让模型把已确认的成果交出来 —— 打满上限
+                # 被动退出时返回体是空的，整轮尝试会全部丢失。模型无视提醒
+                # 继续干活，下一轮会被再提醒一次（文本可逐次加重）。
+                #
+                # 覆盖式而非累积：上下文里只留最新一条，否则剩余 10 轮会堆成
+                # 10 条相似消息，既撑上下文又让模型分不清哪条有效。
+                if (wrapup_hint
+                        and max_iterations - iterations_done <= wrapup_after):
+                    wrapup_count += 1
+                    text = (wrapup_hint(wrapup_count)
+                            if callable(wrapup_hint) else wrapup_hint)
+                    messages[:] = [m for m in messages
+                                   if _WRAPUP_MARK not in (m.get("content") or "")]
+                    messages.append({"role": "user",
+                                     "content": _WRAPUP_MARK + text})
+                    sent_est += len(text)
+
+                # 发请求。超窗错误在这里反应式兜底 —— 预防式压缩靠本地估算，
+                # 估算低估时会漏判（中文偏低估，第二轮的锚点又常常还没建立），
+                # 结果就是请求照发、服务端打回来、异常一路冒到 TeamWorker
+                # 变成 status=failed，整轮 100 轮的成果全部作废。
+                #
+                # 与主 agent 的分工差异：主 agent 有旁路摘要（零成本档）+ 两条
+                # 压缩阶梯；worker 没有旁路摘要，_compact_context 内部那条
+                # 「整段摘要 → 清工具结果重试 → 分块 → 规则截断」降级链等价于
+                # 主 agent 的阶梯 1+2 合并，所以这里只需 force 压一次再重试。
+                while True:
+                    try:
+                        raw_response = self.model_client.chat(
+                            messages=messages,
+                            tool_schemas=whitelist_schemas,
+                            model=self.config.model,
+                            stream=True,
+                        )
+                        break
+                    except Exception as e:              # noqa: BLE001
+                        # 中断 / 队友喊停时不压缩：两者都会让这一轮被丢弃，
+                        # 白做一次压缩要吃几十秒摘要调用，还污染上下文。
+                        if (is_cancelled(interrupt_event)
+                                or (should_stop is not None and should_stop())):
+                            raise
+                        if (overflow_retries >= _OVERFLOW_RETRY_LIMIT
+                                or not _is_context_overflow(e)):
+                            raise
+                        # 服务端已明确说超窗 —— 本地估算必然低估，不能再拿
+                        # _over_threshold 当门，必须 force。
+                        if not self._compact_context(messages, task, force=True):
+                            raise       # 压完还是没法收敛（无可压的中间段）
+                        overflow_retries += 1
+                        if on_progress:
+                            on_progress("text", {
+                                "text": f"[上下文超窗] 已强制压缩后重试"
+                                        f"（{overflow_retries}/{_OVERFLOW_RETRY_LIMIT}）\n"})
 
                 # 本次请求实际发送的消息条数：usage 锚点的游标。其后的新增
                 # 内容（本轮 assistant + tool 结果）由本地估算补齐。
@@ -843,6 +937,15 @@ class SubagentRunner:
                 ]
 
                 if not tool_calls:
+                    # 模型已经给出最终答复，但队友可能刚好在这一刻宣告目标达成。
+                    # stop 的语义是「别再交了」，所以在交付前再确认一次 ——
+                    # 只在迭代开头检查时，「刚跑完」的分支永远收不到这个信号，
+                    # 它的成果会照常交上去，与早停的意图相反。
+                    if should_stop is not None and should_stop():
+                        _record_stats()
+                        if out_meta is not None:
+                            out_meta["stopped"] = True
+                        return _STOPPED_RESULT
                     _record_stats()
                     return content
 
@@ -945,5 +1048,10 @@ class SubagentRunner:
                 out_meta.setdefault("stopped", False)
                 out_meta["iterations"] = iterations_done
             if out_history is not None:
-                out_history[:] = [m for m in messages if m.get("role") != "system"]
+                # 收尾提醒是「对本次任务的一次性施压」，不是这段对话的内容。
+                # 留进历史会让下一个任务开场就看到「你的运行将毫无意义」，
+                # 属于跨任务污染，必须在这里剔除。
+                out_history[:] = [m for m in messages
+                                  if m.get("role") != "system"
+                                  and _WRAPUP_MARK not in (m.get("content") or "")]
             _subagent_whitelist.reset(token)

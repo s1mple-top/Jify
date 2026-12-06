@@ -348,6 +348,10 @@ class CLIConsole(BaseStreamConsumer):
             self._output.queue_output(Text(""))
             self._output.queue_output(Text(f"• {name}", style="bold white"))
 
+        # 工具调用行（含 ⎿ 详情）已渲染完：下一次正文输出前补一个空行，
+        # 否则正文会紧贴着 ⎿ 那一行，看起来像同一段落。
+        self._output.mark_tool_output()
+
         def _exec(tid, tname, targs):
             try:
                 return registry.dispatch(tname, targs)

@@ -208,7 +208,10 @@ _INFRA_TOOLS = {
     "team_add_worker", "team_remove_worker", "team_status", "team_collect",
     "team_message", "team_post", "team_wait",
     "team_delegate_async", "team_wait_any", "subagent_run",
-    "mcts_solve", "mcts_solve_batch", "mcts_status", "mcts_stop",
+    # 攻击树推进工具暂时注销（见 tools/builtin/__init__.py）
+    # "attack_solve", "attack_solve_batch", "attack_status", "attack_stop",
+    # "attack_graph",
+    "attack_squad", "attack_squad_destroy",
     "update_todos", "mcp_reload", "mcp_list",
     "load_skill", "skill_create",
 }

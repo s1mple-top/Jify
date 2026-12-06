@@ -26,7 +26,12 @@ class CallContext:
     线程安全：工具线程登记、watchdog 线程执行清理，两边并发访问。
     """
 
-    def __init__(self, cancel_event: Optional[threading.Event] = None) -> None:
+    def __init__(self, cancel_event: Optional[threading.Event] = None,
+                 # labels 已停用：无任何工具读取 call_ctx.labels（原计划的
+                 # 攻击图定位/评分留痕消费方未落地，属死接线）。
+                 # 恢复时加回形参、下方属性，并在 typing 导入里补 Dict。
+                 # labels: Optional[Dict[str, str]] = None,
+                 ) -> None:
         self._killers: List[Tuple[str, Callable[[], Any]]] = []
         self._lock = threading.Lock()
         self._killed = False
@@ -36,6 +41,11 @@ class CallContext:
         # 与 killer 分开：killer 杀资源（强制、立即），cancel_event 通知线程（协作、下一个检查点生效）。
         # 允许外部注入：跨线程场景（team worker）需要与调用方共用同一个 Event。
         self.cancel_event = cancel_event or threading.Event()
+        # 调用方身份标签（worker_id / task_scope 等）。工具无法从 arguments
+        # 可靠得知「是谁在调用」，而有些工具（如攻击图定位、评分留痕）必须知道。
+        # 由执行层在创建上下文时写入，工具只读。
+        # 已停用：无任何工具读取（死接线），恢复时与签名里的形参一起打开。
+        # self.labels: Dict[str, str] = dict(labels or {})
 
     def register_killer(self, name: str, killer: Callable[[], Any]) -> None:
         """登记外部资源的终止函数。

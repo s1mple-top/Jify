@@ -115,6 +115,16 @@ def team_delegate(task: str, worker_id: str = None, timeout: float = 300,
                     "不传 = 独立作用域"
                 ),
             },
+            "tree": {
+                "type": "boolean",
+                "description": (
+                    "为该 worker 所属小队的攻击树启用注入与回填（渗透场景用）。"
+                    "true 时任务文本会附上整棵树，结果在 team_wait_any 回收时"
+                    "挂成子节点。要求 worker 属于某个小队（用 attack_squad 建的）。"
+                    "默认 false —— 普通 team 协作完全不受影响。"
+                ),
+                "default": False,
+            },
         },
         "required": ["task"],
     },
@@ -124,13 +134,15 @@ def team_delegate(task: str, worker_id: str = None, timeout: float = 300,
 )
 def team_delegate_async(task: str, worker_id: str = None,
                         stop_scope: str = "global",
-                        blackboard_task_id: str = None) -> str:
+                        blackboard_task_id: str = None,
+                        tree: bool = False) -> str:
     leader = get_leader()
     if leader is None:
         return json.dumps({"error": "Team 模式未启动, 请先初始化 TeamOrchestrator"})
     return leader.delegate_async(task_content=task, worker_id=worker_id,
                                  stop_scope=stop_scope,
-                                 blackboard_task_id=blackboard_task_id)
+                                 blackboard_task_id=blackboard_task_id,
+                                 tree=tree)
 
 
 # team_wait_any — 阻塞到任一异步任务完成（first-completed）
@@ -216,19 +228,32 @@ def team_wait_any(timeout: float = 300, task_ids: list = None) -> str:
                 "description": "超时秒数, 默认 300",
                 "default": 300,
             },
+            "tree": {
+                "type": "boolean",
+                "description": (
+                    "为 true 时启用该小队的攻击树（渗透场景用）。任务文本会附上"
+                    "整棵树，每个 worker 自己挑一个节点往下打；结果逐条挂成子节点。"
+                    "树按小队累积，跨批可见 —— 上一批试过什么、为什么不行，"
+                    "下一批看得到。默认 false，普通协作行为完全不变。"
+                ),
+                "default": False,
+            },
         },
         "required": ["task", "squad"],
     },
     parallel_safe=True,
     # requires_approval=False,
-    # 外层超时须覆盖内部默认 300s 等待；留余量避免外层先于内层超时
-    timeout=360,
+    # 外层超时须覆盖内部等待。开树时一批是「每人 max_iterations 轮」，
+    # 墙钟上可能远超 300s，所以给足余量；不开树的普通广播只是等得久一点。
+    timeout=7200,
 )
-def team_broadcast(task: str, squad: str = None, timeout: float = 300) -> str:
+def team_broadcast(task: str, squad: str = None, timeout: float = 300,
+                   tree: bool = False) -> str:
     leader = get_leader()
     if leader is None:
         return json.dumps({"error": "Team 模式未启动, 请先初始化 TeamOrchestrator"})
-    return leader.broadcast(task_content=task, timeout=timeout, squad=squad)
+    return leader.broadcast(task_content=task, timeout=timeout, squad=squad,
+                            tree=tree)
 
 
 
@@ -389,6 +414,16 @@ def team_collect() -> str:
                     "队名可以与已有小队同名（加入该队），也可以是新名字（建新队）。"
                 ),
             },
+            "tree": {
+                "type": "boolean",
+                "description": (
+                    "为 true 时把它当攻击树执行者（渗透场景用）：自动附加攻击树"
+                    "说明（节点/权重/attempts 输出格式）并启用轮次收尾提醒，"
+                    "whitelist 传空数组时用渗透默认工具集。"
+                    "配合 team_broadcast(tree=true) 使用。默认 false。"
+                ),
+                "default": False,
+            },
         },
         "required": ["worker_id", "system_prompt", "whitelist"],
     },
@@ -401,6 +436,7 @@ def team_add_worker(
     whitelist: list,
     max_iterations: int = 100,
     squad: str = None,
+    tree: bool = False,
 ) -> str:
     leader = get_leader()
     if leader is None:
@@ -412,6 +448,7 @@ def team_add_worker(
             whitelist=set(whitelist),
             max_iterations=max_iterations,
             squad=squad,
+            tree=tree,
         )
         where = f"（{squad} 小队）" if squad else ""
         return json.dumps({"ok": f"Worker '{worker_id}' 已添加{where}，空闲待命中（需 team_delegate 下发才开始执行）"})
