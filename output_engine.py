@@ -22,6 +22,11 @@ from rich import box as rich_box
 from rich.markup import escape, MarkupError
 from rich.text import Text
 from rich.cells import cell_len
+from rich.markdown import Heading
+
+# rich 上游把 H1 硬编码为居中（LEVEL_ALIGN h1=center，h2-h6 全左对齐）。CLI 对话
+# 输出里正文全左对齐，唯独 H1 居中会打断视觉动线，这里统一改为左对齐。
+Heading.LEVEL_ALIGN["h1"] = "left"
 
 # Team 状态栏框线：仅保留列间竖线（│），无顶部/底部横线、无左右边框，
 # 用于把多个 worker 的实时细节在状态栏里竖线分割并列展示。
