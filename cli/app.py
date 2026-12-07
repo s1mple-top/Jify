@@ -1148,7 +1148,7 @@ def _flush_bg_chat_prints(agent_cli: "JifyCLI") -> bool:
         engine.print_answer(ev.get("answer") or "")
         if ev.get("error") and ev.get("answer"):
             console.print(Text(f"⚠ {ev['error']}", style=JifyTheme.RED))
-        meta(f"  ✓ {ev.get('iterations', 0)} 轮迭代 · "
+        meta(f"✓ {ev.get('iterations', 0)} 轮迭代 · "
              f"{ev.get('elapsed', 0.0):.1f}s · ≈{ev.get('tokens', 0)} tokens")
         # 与正常轮一致：一轮回答结束后打一条全宽分隔线收尾。
         # 每个事件各打一条，多条同时完成时不会糊成一段。
