@@ -44,6 +44,20 @@ def _validate_token(token: str) -> Optional[str]:
         return entry["user_id"]
 
 
+def register_token(token: str, username: str, user_id: str) -> None:
+    """登记一个外部已持有的 token（桌面端主进程生成，经环境变量注入）。
+
+    与 _create_token 的区别只在于 token 值由调用方给定：桌面端不用走浏览器
+    登录页，但仍复用同一套 token 存储与过期校验。
+    """
+    with _tokens_lock:
+        _tokens[token] = {
+            "user_id": user_id,
+            "username": username,
+            "created_at": time.time(),
+        }
+
+
 def _revoke_token(token: str) -> bool:
     """删除指定 token，用于主动退出登录。返回是否成功删除。"""
     with _tokens_lock:

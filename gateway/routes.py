@@ -26,6 +26,7 @@ from .auth import (
     _validate_token,
     _revoke_token,
     _get_admin_token,
+    register_token,
     AdminLoginRequest,
     is_login_rate_limited,
     record_login_failure,
@@ -72,6 +73,13 @@ except Exception:
 # Web 审批桥（gateway 单人模式，进程级全局单例）：工具审批改走浏览器弹窗，而非进程 stdin
 _approval_bridge = ApprovalBridge()
 set_web_bridge(_approval_bridge)
+
+# 桌面端：Electron 主进程启动 gateway 时生成随机 token 经环境变量传入，桌面壳
+# 直接带上该 token 连 WS / REST，不必走浏览器登录页。服务仍只监听回环地址，
+# token 只存在于本进程内存与 Electron 内存中。
+_desktop_token = os.environ.get("JIFY_DESKTOP_TOKEN", "").strip()
+if _desktop_token:
+    register_token(_desktop_token, username="admin", user_id="admin")
 
 # 插件加载（启动时一次性加载，注册到全局 registry）
 try:
@@ -730,6 +738,11 @@ async def websocket_endpoint(ws: WebSocket):
                 aid = data.get("id", "")
                 approved = bool(data.get("approved", False))
                 break_loop = bool(data.get("break", False))
+                # 本轮全放行：本会话本轮后续审批直接通过，不再逐个弹窗。
+                # 显式传会话 id，避免多会话互相影响。
+                if data.get("auto"):
+                    from tools.approval import set_auto_approve
+                    set_auto_approve(True, owner=session.session_id)
                 _approval_bridge.respond(aid, approved, break_loop)
 
             elif msg_type == "switch_model":

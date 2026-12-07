@@ -43,28 +43,43 @@ _approval_queue: queue.Queue = queue.Queue()
 _consumer_started = False
 _consumer_lock = threading.Lock()
 _no_approve = False  # 免审批开关：True 时 request_approval 直接放行（--no-approve 启动）
-_auto_approve = False  # 轮次级免审批：审批时按 s(shift) 开启，本轮后续审批直接放行
+# 轮次级免审批：审批时选「本轮全放行」后，本会话本轮后续审批直接放行。
+# 按会话归属存：gateway 多标签页时，一个会话放行不应波及其他会话。
+# 键为会话 id，无归属（CLI）用空串。
+_auto_approve_owners: set = set()
+_auto_approve_lock = threading.Lock()
 
 def set_approval_engine(engine: "OutputEngine") -> None:
     global _engine
     _engine = engine
 
 
-def set_auto_approve(enabled: bool) -> None:
-    """开启/关闭轮次级免审批（审批时按 s/shift 触发）。"""
-    global _auto_approve
-    _auto_approve = enabled
+def _auto_owner(owner: Optional[str]) -> str:
+    return owner or ""
 
 
-def is_auto_approve() -> bool:
-    """查询当前轮次是否已开启免审批。"""
-    return _auto_approve
+def set_auto_approve(enabled: bool, owner: Optional[str] = None) -> None:
+    """开启/关闭轮次级免审批，默认作用于当前上下文的会话。"""
+    key = _auto_owner(owner if owner is not None else get_approval_owner())
+    with _auto_approve_lock:
+        if enabled:
+            _auto_approve_owners.add(key)
+        else:
+            _auto_approve_owners.discard(key)
 
 
-def clear_auto_approve() -> None:
-    """轮次起点重置轮次级免审批。"""
-    global _auto_approve
-    _auto_approve = False
+def is_auto_approve(owner: Optional[str] = None) -> bool:
+    """查询当前会话本轮是否已开启免审批。"""
+    key = _auto_owner(owner if owner is not None else get_approval_owner())
+    with _auto_approve_lock:
+        return key in _auto_approve_owners
+
+
+def clear_auto_approve(owner: Optional[str] = None) -> None:
+    """轮次起点重置本会话的轮次级免审批。"""
+    key = _auto_owner(owner if owner is not None else get_approval_owner())
+    with _auto_approve_lock:
+        _auto_approve_owners.discard(key)
 
 
 def set_no_approve(enabled: bool) -> None:
@@ -497,16 +512,23 @@ def request_approval(tool_name: str, args: dict, preview: Optional[str] = None,
     except Exception:
         pass
 
+    # 轮次级免审批（本会话本轮已放行）：必须早于 web 桥，
+    # 否则桌面端开启后仍会被逐个弹窗，等于没生效。
+    if is_auto_approve():
+        return True
+
     # Web 审批桥存在时改走浏览器弹窗（gateway），CLI 仍走终端 consumer
     if _web_bridge is not None:
         return _web_bridge.request(tool_name, args, preview, timeout)
 
     # 免审批模式：直接放行，不打断长程任务
+    #
+    # 注意顺序依赖：本分支排在 web 桥之后，因此在 gateway/桌面端进程内不可达
+    # （桥在启动时必然设置，上面的 return 先返回了）。当前这是有意的 —— 桌面端
+    # 不提供全局免批，只提供 shift 轮次免批（走上面的 is_auto_approve）。
+    # 若将来要让桌面端支持全局免批，仅仅给 gw_parser 加 --no-approve 是不够的，
+    # 必须同时把本分支挪到 web 桥之前，否则开关会静默失效且无任何提示。
     if _no_approve:
-        return True
-
-    # 轮次级免审批（shift）：本轮内已由用户一次性授权
-    if _auto_approve:
         return True
 
     # queue串行，防止多个线程同时调用 input() 抢 stdin 导致竞态

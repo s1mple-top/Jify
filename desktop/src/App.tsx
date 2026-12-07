@@ -1,0 +1,674 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Api, type ApprovalRequest, type Part, type SessionMeta, type TodoItem, type Turn } from './lib/api'
+import { PROMPT_COMMANDS, SLASH_COMMANDS } from './lib/commands'
+import { detectLang, saveLang, translate, LANGS, type Lang } from './lib/i18n'
+import { I18nContext } from './lib/i18nContext'
+import Sidebar from './components/Sidebar'
+import TurnView from './components/TurnView'
+import Composer from './components/Composer'
+import ApprovalSeal from './components/ApprovalSeal'
+
+const uid = () => Math.random().toString(36).slice(2, 10)
+
+const EXAMPLES = ['empty.ex1', 'empty.ex2', 'empty.ex3']
+
+export default function App() {
+  const [boot, setBoot] = useState<JifyBootstrap | null>(null)
+  const [fatal, setFatal] = useState<string | null>(null)
+  const [sessions, setSessions] = useState<SessionMeta[]>([])
+  const [sessionId, setSessionId] = useState('')
+  const [title, setTitle] = useState('')
+  const [turns, setTurns] = useState<Turn[]>([])
+  const [todos, setTodos] = useState<TodoItem[]>([])
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  const [models, setModels] = useState<string[]>([])
+  const [model, setModel] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [lang, setLang] = useState<Lang>(detectLang)
+  // 状态存文案键 + 变量而不是成品字符串，切语言时已有状态也要跟着变
+  const [status, setStatus] = useState<{ key: string; vars?: Record<string, string | number> }>({
+    key: 'status.idle',
+  })
+  // 后端上报的执行阶段：idle / executing / compressing。
+  // 压缩是同步阻塞的摘要调用，可能长达数十秒，界面上必须有痕迹。
+  const [phase, setPhase] = useState('idle')
+
+  const wsRef = useRef<WebSocket | null>(null)
+  const apiRef = useRef<Api | null>(null)
+  const streamRef = useRef<HTMLDivElement | null>(null)
+  // 是否由程序接管滚动：用户一动就置 false，下次发送重新接管
+  const pinnedRef = useRef(true)
+  // 程序上一次写入的滚动位置，用于区分用户手动滚动
+  const lastSetRef = useRef(0)
+
+  const t = useCallback(
+    (key: string, vars?: Record<string, string | number>) => translate(lang, key, vars),
+    [lang],
+  )
+
+  const changeLang = useCallback((next: Lang) => {
+    setLang(next)
+    saveLang(next)
+  }, [])
+
+  // 消息落位：把流式片段写进最后一个 assistant turn
+
+  const updateLastAssistant = useCallback((fn: (turn: Turn) => Turn) => {
+    setTurns((prev) => {
+      const next = [...prev]
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i].role === 'assistant') {
+          next[i] = fn(next[i])
+          return next
+        }
+      }
+      next.push(fn({ id: uid(), role: 'assistant', parts: [] }))
+      return next
+    })
+  }, [])
+
+  const appendText = useCallback(
+    (kind: 'text' | 'thinking' | 'note' | 'diff', text: string) => {
+      updateLastAssistant((turn) => {
+        const parts = [...turn.parts]
+        const last = parts[parts.length - 1]
+        if (last && last.kind === kind) {
+          parts[parts.length - 1] = { ...last, text: last.text + text } as Part
+        } else {
+          parts.push({ kind, text } as Part)
+        }
+        return { ...turn, parts }
+      })
+    },
+    [updateLastAssistant],
+  )
+
+  const upsertTool = useCallback(
+    (id: string, patch: Partial<Extract<Part, { kind: 'tool' }>> & { name?: string }) => {
+      updateLastAssistant((turn) => {
+        const parts = [...turn.parts]
+        const idx = parts.findIndex((p) => p.kind === 'tool' && p.id === id)
+        if (idx >= 0) {
+          parts[idx] = { ...(parts[idx] as Extract<Part, { kind: 'tool' }>), ...patch } as Part
+        } else {
+          parts.push({ kind: 'tool', id, name: patch.name || 'tool', status: 'running' } as Part)
+        }
+        return { ...turn, parts }
+      })
+    },
+    [updateLastAssistant],
+  )
+
+  // 一条 API 错误会同时以 error 事件与最终文本两种形态到达，这里只留一份
+  const appendNote = useCallback(
+    (text: string, error = false) => {
+      updateLastAssistant((turn) => {
+        const parts = [...turn.parts]
+        const tail = parts[parts.length - 1]
+        if (tail && tail.kind === 'note' && tail.text.trim() === text.trim()) return turn
+        if (tail && tail.kind === 'text' && tail.text.trim() === text.trim()) parts.pop()
+        parts.push({ kind: 'note', text, error })
+        return { ...turn, parts }
+      })
+    },
+    [updateLastAssistant],
+  )
+
+  // 滚动跟随
+  // 目标：有正文时把正文首行顶到窗口最上方，输出再长视线起点也停在开头。
+  // 思考 / 工具这些段落没有锚点，跟随逻辑对它们贴底，边吐边往下滚；
+  // 一段还没占满一屏时，目标位置会被 clamp 到最大滚动量，自然退化为贴底，
+  // 因此从短回答过渡到长回答是连续的，不会跳变。
+
+  const ANSWER_HEAD_INSET = 14 // 首行与窗口顶边留一点呼吸，贴边太挤
+
+  const pinToAnswerHead = useCallback((el: HTMLDivElement) => {
+    const head = el.querySelector<HTMLElement>('[data-anchor="1"]')
+    const max = el.scrollHeight - el.clientHeight
+    if (!head) {
+      el.scrollTop = max
+      return
+    }
+    const headTop = el.scrollTop + head.getBoundingClientRect().top - el.getBoundingClientRect().top
+    el.scrollTop = Math.max(0, Math.min(headTop - ANSWER_HEAD_INSET, max))
+  }, [])
+
+  useEffect(() => {
+    const el = streamRef.current
+    if (!el) return
+    // 用户一旦滚动就交还控制权：滚轮、翻页键、拖滚动条都算，直到下次发送才重新接管
+    const release = () => {
+      pinnedRef.current = false
+    }
+    const onScroll = () => {
+      if (Math.abs(el.scrollTop - lastSetRef.current) > 6) release()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) release()
+    }
+    el.addEventListener('scroll', onScroll, { passive: true })
+    el.addEventListener('wheel', release, { passive: true })
+    el.addEventListener('keydown', onKey)
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      el.removeEventListener('wheel', release)
+      el.removeEventListener('keydown', onKey)
+    }
+  }, [boot])
+
+  // 流式期间逐帧跟随：文本几十毫秒一批到达，靠 React 渲染时机去定位会漏帧，
+  // 每帧同步一次位置最稳（一帧几次布局读取，可忽略）。
+  useEffect(() => {
+    const el = streamRef.current
+    if (!el || !busy) return
+    let raf = 0
+    const tick = () => {
+      if (pinnedRef.current) pinToAnswerHead(el)
+      lastSetRef.current = el.scrollTop
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [busy, boot, pinToAnswerHead])
+
+  // 非流式的内容变化（发送瞬间、审批面板收起、历史回填）也定位一次
+  useLayoutEffect(() => {
+    const el = streamRef.current
+    if (!el || !pinnedRef.current) return
+    pinToAnswerHead(el)
+    lastSetRef.current = el.scrollTop
+  }, [turns, approvals.length, pinToAnswerHead])
+
+  // 会话列表
+
+  const refreshSessions = useCallback(async () => {
+    const api = apiRef.current
+    if (!api) return
+    try {
+      const { sessions: list } = await api.listSessions()
+      setSessions(list)
+    } catch {
+      /* 列表刷新失败不影响对话本身 */
+    }
+  }, [])
+
+  // WebSocket 生命周期
+
+  const connect = useCallback(
+    (sid?: string) => {
+      const api = apiRef.current
+      if (!api) return
+      wsRef.current?.close()
+      setApprovals([])
+      setBusy(false)
+      // 换会话是全新上下文，跟随状态一并重置
+      pinnedRef.current = true
+
+      const ws = new WebSocket(api.wsUrl(sid))
+      wsRef.current = ws
+
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data as string) as Record<string, any>
+        switch (msg.type) {
+          case 'session_ready':
+            setSessionId(msg.session_id)
+            setTitle(msg.title || '')
+            setModels(msg.models || [])
+            setModel(msg.active_model || '')
+            refreshSessions()
+            break
+          case 'session_title':
+            setTitle(msg.title)
+            refreshSessions()
+            break
+          case 'text_chunk':
+            setBusy(true)
+            // 提示行反映真实阶段：开始吐字即算输出中，不再一直显示思考中
+            setStatus((s) => (s.key === 'status.outputting' ? s : { key: 'status.outputting' }))
+            appendText('text', msg.content)
+            break
+          case 'thinking':
+            appendText('thinking', msg.content)
+            break
+          case 'tool_start':
+            setBusy(true)
+            upsertTool(msg.tool_id, { name: msg.tool_name, status: 'running' })
+            setStatus({ key: 'status.tool', vars: { name: String(msg.tool_name) } })
+            break
+          case 'tool_result':
+            upsertTool(msg.tool_id, { status: 'ok', result: String(msg.result ?? '') })
+            break
+          case 'tool_error':
+            upsertTool(msg.tool_id, { status: 'error', result: String(msg.error ?? '') })
+            break
+          case 'approval_request':
+            setApprovals((prev) => [...prev, msg as ApprovalRequest])
+            break
+          case 'todo_update':
+            // 任务清单只更新侧栏底部那份概览，对话流里不重复渲染
+            setTodos((msg.todos as TodoItem[]) || [])
+            break
+          case 'diff':
+            appendText('diff', String(msg.content ?? ''))
+            break
+          case 'text':
+            appendNote(String(msg.content ?? ''))
+            break
+          case 'status':
+            if (msg.phase === 'idle') setStatus({ key: 'status.idle' })
+            break
+          case 'phase':
+            setPhase(String(msg.phase ?? 'idle'))
+            break
+          case 'done':
+            if (msg.content) {
+              // 流式已经落屏时不再追加 done 里的最终文本，否则整段回答会重复一遍
+              updateLastAssistant((turn) => {
+                const text = String(msg.content)
+                const seen = turn.parts.some(
+                  (p) => (p.kind === 'text' || p.kind === 'note') && p.text.trim() === text.trim(),
+                )
+                if (seen) return turn
+                return { ...turn, parts: [...turn.parts, { kind: 'text', text }] }
+              })
+            }
+            setBusy(false)
+            setStatus({ key: 'status.idle' })
+            setApprovals([])
+            refreshSessions()
+            break
+          case 'error':
+            appendNote(String(msg.content ?? ''), true)
+            setBusy(false)
+            setStatus({ key: 'status.idle' })
+            break
+          case 'interrupted':
+            setBusy(false)
+            setStatus({ key: 'status.interrupted' })
+            break
+          case 'model_switched':
+            setModel(msg.name)
+            break
+          case 'session_saved':
+            refreshSessions()
+            break
+          default:
+            break
+        }
+      }
+
+      ws.onopen = async () => {
+        if (!sid) return
+        // 切回历史会话：把已落库的对话铺回屏幕
+        try {
+          const { messages } = await api.loadMessages(sid)
+          const restored: Turn[] = []
+          for (const m of messages) {
+            if (m.role !== 'user' && m.role !== 'assistant') continue
+            const text = (m.content || '').trim()
+            if (!text) continue
+            restored.push({ id: uid(), role: m.role, parts: [{ kind: 'text', text }] })
+          }
+          setTurns(restored)
+        } catch {
+          setTurns([])
+        }
+      }
+
+      ws.onclose = (event) => {
+        // 主动切换会话时旧连接会先关，此时 wsRef 已指向新连接，不该提示断线
+        if (wsRef.current !== ws) return
+        setBusy(false)
+        setStatus({ key: 'status.disconnected' })
+        appendNote(t(event.code === 4001 ? 'msg.tokenExpired' : 'msg.wsClosed'), true)
+      }
+    },
+    [appendNote, appendText, refreshSessions, t, updateLastAssistant, upsertTool],
+  )
+
+  // 启动：取后端地址并建立第一个会话
+
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        if (!window.jify) throw new Error(t('boot.noPreload'))
+        const info = await window.jify.bootstrap()
+        if (cancelled) return
+        apiRef.current = new Api(info.baseUrl, info.token)
+        setBoot(info)
+        document.body.classList.toggle('is-darwin', info.platform === 'darwin')
+        await refreshSessions()
+        connect()
+      } catch (err) {
+        setFatal(err instanceof Error ? err.message : String(err))
+      }
+    })()
+    return () => {
+      cancelled = true
+      wsRef.current?.close()
+    }
+    // 只在首次挂载时跑一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 用户动作
+
+  /** 命令回执：落在对话流里的一条窄行，不参与模型上下文 */
+  const showNotice = useCallback((text: string, error = false) => {
+    setTurns((prev) => [
+      ...prev,
+      { id: uid(), role: 'system', parts: [{ kind: 'note', text, error }] },
+    ])
+  }, [])
+
+  /** 真正发一轮提问给模型 */
+  const sendToModel = useCallback(
+    (content: string) => {
+      const ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN || busy) return
+      // 主动提问一定回到跟随状态：哪怕刚才正在翻历史，也要看到新回答
+      pinnedRef.current = true
+      setTurns((prev) => [
+        ...prev,
+        { id: uid(), role: 'user', parts: [{ kind: 'text', text: content }] },
+        { id: uid(), role: 'assistant', parts: [] },
+      ])
+      setBusy(true)
+      setStatus({ key: 'status.thinking' })
+      ws.send(JSON.stringify({ type: 'chat', content }))
+    },
+    [busy],
+  )
+
+  const respondApproval = (approved: boolean, breakLoop = false, allowAll = false) => {
+    if (!approvals.length) return
+    const ws = wsRef.current
+    // 全放行时把已弹出的这一批一并结清：后端这些请求已在等 respond，
+    // 只回当前一条会让其余请求超时被判中断。
+    const batch = allowAll ? approvals : approvals.slice(0, 1)
+    batch.forEach((req, i) => {
+      ws?.send(
+        JSON.stringify({
+          type: 'approval_response',
+          id: req.id,
+          approved,
+          break: breakLoop,
+          auto: allowAll && i === 0,
+        }),
+      )
+    })
+    setApprovals((prev) => (allowAll ? [] : prev.slice(1)))
+  }
+
+  const newChat = () => {
+    // 运行中切走会让后端的输出流没有接收方，先让当前轮跑完
+    if (busy) return
+    setTurns([])
+    setTodos([])
+    setTitle('')
+    connect()
+  }
+
+  const openSession = (id: string) => {
+    if (id === sessionId || busy) return
+    setTurns([])
+    setTodos([])
+    connect(id)
+  }
+
+  const deleteSession = async (id: string) => {
+    await apiRef.current?.deleteSession(id)
+    if (id === sessionId) newChat()
+    refreshSessions()
+  }
+
+  const switchModel = (name: string) => {
+    wsRef.current?.send(JSON.stringify({ type: 'switch_model', name }))
+  }
+
+  const interrupt = () => wsRef.current?.send(JSON.stringify({ type: 'interrupt' }))
+
+  /** 斜杠命令分发。命令一律不经模型，避免 "/clear" 被当成提问发出去 */
+  const runCommand = useCallback(
+    async (raw: string) => {
+      const [head, ...rest] = raw.trim().split(/\s+/)
+      const name = head.slice(1)
+      const arg = rest.join(' ')
+      const spec = SLASH_COMMANDS.find((c) => c.name === name)
+      const ws = wsRef.current
+
+      if (!spec) {
+        showNotice(t('msg.unknownCommand', { name }), true)
+        return
+      }
+
+      switch (spec.run) {
+        case 'help':
+          showNotice(SLASH_COMMANDS.map((c) => `/${c.name} — ${t(`cmd.${c.name}.label`)}`).join('\n'))
+          break
+
+        case 'clear':
+          if (busy) return showNotice(t('msg.busyClear'), true)
+          if (!ws || ws.readyState !== WebSocket.OPEN) return showNotice(t('msg.disconnected'), true)
+          ws.send(JSON.stringify({ type: 'clear' }))
+          setTurns([])
+          setTodos([])
+          showNotice(t('msg.cleared'))
+          break
+
+        case 'new':
+          if (busy) return showNotice(t('msg.busyNew'), true)
+          newChat()
+          break
+
+        case 'model':
+          if (!arg) {
+            const lines = models.map((m) => `${m === model ? '· ' : '  '}${m}`)
+            showNotice(`${t('msg.currentModel', { name: model || t('msg.noModel') })}\n${lines.join('\n')}`)
+            break
+          }
+          if (busy) return showNotice(t('msg.busyModel'), true)
+          if (!ws || ws.readyState !== WebSocket.OPEN) return showNotice(t('msg.disconnected'), true)
+          ws.send(JSON.stringify({ type: 'switch_model', name: arg }))
+          break
+
+        case 'sessions':
+          showNotice(
+            sessions.length === 0
+              ? t('msg.noSessions')
+              : sessions.map((s) => `${s.id}  ${s.title}`).join('\n'),
+          )
+          break
+
+        case 'resume':
+          if (!arg) return showNotice(t('msg.resumeUsage'), true)
+          if (busy) return showNotice(t('msg.busySwitch'), true)
+          if (!sessions.some((s) => s.id === arg)) return showNotice(t('msg.sessionNotFound', { id: arg }), true)
+          openSession(arg)
+          break
+
+        case 'skill': {
+          const api = apiRef.current
+          if (!api) return
+          try {
+            const { skills } = await api.listSkills()
+            showNotice(
+              skills.length === 0
+                ? t('msg.noSkills')
+                : skills
+                    .map((s) => `${s.name} — ${s.description || t('msg.skillNoDesc')}`)
+                    .join('\n'),
+            )
+          } catch (err) {
+            showNotice(t('msg.skillFailed', { err: err instanceof Error ? err.message : String(err) }), true)
+          }
+          break
+        }
+
+        case 'prompt': {
+          const prompt = PROMPT_COMMANDS[name]
+          if (!prompt) return showNotice(t('msg.noPrompt', { name }), true)
+          sendToModel(prompt)
+          break
+        }
+
+        default:
+          break
+      }
+    },
+    [busy, model, models, newChat, openSession, sessions, sendToModel, showNotice, t],
+  )
+
+  const send = (content: string) => {
+    if (content.startsWith('/')) {
+      runCommand(content)
+      return
+    }
+    sendToModel(content)
+  }
+
+  // 审批在前台时，Enter 放行 / Shift+Enter 本轮全放行 / Esc 拒绝
+  // （输入框有焦点时也生效，与终端快捷键对齐）
+  useEffect(() => {
+    if (!approvals.length) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && e.shiftKey) {
+        e.preventDefault()
+        respondApproval(true, false, true)
+      } else if (e.key === 'Enter') {
+        e.preventDefault()
+        respondApproval(true)
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        respondApproval(false)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  if (fatal) {
+    return (
+      <div className="boot-error">
+        <h1>{t('boot.errorTitle')}</h1>
+        <pre>{fatal}</pre>
+      </div>
+    )
+  }
+
+  if (!boot) {
+    return (
+      <div className="boot">
+        <span className="boot-mark">Jify</span>
+        <span className="boot-note">{t('boot.starting')}</span>
+      </div>
+    )
+  }
+
+  // 提示行文案：压缩阶段优先展示，否则用当前状态
+  const runLabel = phase === 'compressing' ? t('status.compressing') : t(status.key, status.vars)
+  const running = busy || phase !== 'idle'
+
+  // 滚动锚点挂在最新一条回答上，它的首行就是窗口顶部要停的位置
+  const lastAssistantId = turns.reduceRight(
+    (found, t) => (found || t.role !== 'assistant' ? found : t.id),
+    '',
+  )
+
+  return (
+    <I18nContext.Provider value={{ lang, t }}>
+      <div className="app">
+        <Sidebar
+        sessions={sessions}
+        activeId={sessionId}
+        todos={todos}
+        onNew={newChat}
+        onOpen={openSession}
+        onDelete={deleteSession}
+      />
+      <main className="main">
+        <header className="topbar">
+          <div className="topbar-title">
+            <span className="topbar-session">{title || t('app.sessionUntitled')}</span>
+            <span className="topbar-dot" data-busy={busy} />
+          </div>
+          <div className="topbar-right">
+            <select
+              className="lang-select"
+              value={lang}
+              title={t('lang.name')}
+              onChange={(e) => changeLang(e.target.value as Lang)}
+            >
+              {LANGS.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
+            {models.length > 0 && (
+              <select
+                className="model-select"
+                value={model}
+                disabled={busy}
+                onChange={(e) => switchModel(e.target.value)}
+              >
+                {models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        </header>
+
+        <div className="stream" ref={streamRef}>
+          <div className="stream-inner">
+            {turns.length === 0 ? (
+              <div className="empty">
+                <p className="empty-line">{t('empty.line')}</p>
+                <div className="empty-examples">
+                  {EXAMPLES.map((key) => (
+                    <button key={key} className="example" onClick={() => send(t(key))}>
+                      {t(key)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              turns.map((turn, i) => (
+                <TurnView
+                  key={turn.id}
+                  turn={turn}
+                  streaming={busy && i === turns.length - 1}
+                  anchorLast={turn.id === lastAssistantId}
+                />
+              ))
+            )}
+          </div>
+        </div>
+
+        {approvals.length > 0 && (
+          <ApprovalSeal
+            request={approvals[0]}
+            queued={approvals.length - 1}
+            onApprove={() => respondApproval(true)}
+            onApproveAll={() => respondApproval(true, false, true)}
+            onReject={() => respondApproval(false)}
+            onBreak={() => respondApproval(false, true)}
+          />
+        )}
+
+        <Composer
+          busy={busy}
+          running={running}
+          status={runLabel}
+          onSend={send}
+          onInterrupt={interrupt}
+        />
+        </main>
+      </div>
+    </I18nContext.Provider>
+  )
+}

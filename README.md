@@ -83,9 +83,29 @@ source .venv/bin/activate
 jify
 ```
 
-依赖 Python >= 3.11。
+依赖 Python >= 3.11（推荐 3.12 或 3.14）。
 
-Requires Python >= 3.11.
+Requires Python >= 3.11 (3.12 or 3.14 recommended).
+
+## 桌面端 / Desktop App
+
+桌面端是独立的 Nodejs 工程（`desktop/`）：
+
+The desktop app is a separate Nodejs project under `desktop/`
+
+```bash
+uv sync                      # Python 侧 / Python side
+cd desktop
+npm install
+npm start
+```
+
+环境要求 / Requirements：
+
+- **Node 18 / 20 / 22+**（vite 6 不支持 19 与 21；`desktop/.npmrc` 已开 `engine-strict`，版本不符时 `npm install` 会直接报 EBADENGINE 而不是装到一半才失败）
+- Node 18 / 20 / 22+ (vite 6 excludes 19 and 21; `desktop/.npmrc` sets `engine-strict`, so a wrong version fails at `npm install` with EBADENGINE instead of midway)
+- Python 解释器会被自动定位到仓库根的 `.venv/bin/python`（`uv sync` 生成的位置），找不到时回退 `python3`
+- The Python interpreter is auto-resolved to `<repo>/.venv/bin/python` (where `uv sync` puts it), falling back to `python3`
 
 ## 快速开始 / Quick Start
 

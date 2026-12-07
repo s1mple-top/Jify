@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="core" x1="0.25" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#bd5138" />
+      <stop offset="0.5" stop-color="#a83f2f" />
+      <stop offset="1" stop-color="#8e3123" />
+    </linearGradient>
+  </defs>
+
+  <!-- 只有三条轨道、一个核、一个在轨节点，透明底，没有底板。
+       三条椭圆同为 700x252，旋转角彼此差 60° → 整体六重对称，包围盒天然居中。
+       短轴半径 126 > 核半径 62，轨道不穿过核，无需垫圈截断。
+       节点落在朱砂轨道的椭圆参数点上（t=24°），是「正在推进」的那一点；
+       只放一颗，多了就散。 -->
+  <g fill="none">
+    <ellipse cx="512" cy="512" rx="350" ry="126" stroke="#b04a33" stroke-width="26"
+             transform="rotate(-58 512 512)" />
+    <ellipse cx="512" cy="512" rx="350" ry="126" stroke="#6b6354" stroke-width="22"
+             transform="rotate(2 512 512)" opacity="0.92" />
+    <ellipse cx="512" cy="512" rx="350" ry="126" stroke="#3f6289" stroke-width="22"
+             transform="rotate(62 512 512)" opacity="0.96" />
+  </g>
+
+  <circle cx="512" cy="512" r="62" fill="url(#core)" />
+  <circle cx="725" cy="268" r="21" fill="#b04a33" />
+</svg>

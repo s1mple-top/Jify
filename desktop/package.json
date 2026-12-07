@@ -1,0 +1,33 @@
+{
+  "name": "jify-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Jify desktop shell — Electron frontend over the local gateway",
+  "main": "electron/main.js",
+  "engines": {
+    "node": "^18.0.0 || ^20.0.0 || >=22.0.0"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "postinstall": "node scripts/fix-electron-name.mjs",
+    "build": "vite build",
+    "start": "npm run build && electron .",
+    "smoke": "node scripts/smoke.mjs",
+    "typecheck": "tsc --noEmit",
+    "smoke:tools": "JIFY_SMOKE_TOOLS=1 node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.7",
+    "marked": "^4.3.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.5.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

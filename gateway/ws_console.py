@@ -31,9 +31,26 @@ class WebSocketConsole(BaseStreamConsumer):
         self.total_tokens_sent = 0
         self.total_tokens_recv = 0
         self._stream_buffer = ""
-        self._model_phase = "idle"
+        # 队列必须先于 phase 建好：phase 的 setter 会往里投消息
         self._outgoing: queue.Queue = queue.Queue()
+        self.__phase = "idle"
         self.event_bus = event_bus
+
+    @property
+    def _model_phase(self) -> str:
+        return self.__phase
+
+    @_model_phase.setter
+    def _model_phase(self, value: str):
+        """AgentLoop._set_phase 的落点。
+
+        CLI 那边它流向 OutputEngine 的动画线程；这里推一条 ws 消息给前端，
+        否则压缩这种会阻塞数十秒的动作在界面上毫无痕迹，看起来像卡死。
+        """
+        if value == self.__phase:
+            return
+        self.__phase = value
+        self._send({"type": "phase", "phase": value})
 
     # AgentLoop.run() 要求的接口
 
