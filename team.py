@@ -36,6 +36,14 @@ def set_output_engine(engine: Any) -> None:
 
 
 def get_output_engine() -> Any:
+    # 后台对话（/back）里返回 None：subagent / team 的进度行、汇总行都直接写
+    # 全局 OutputEngine，不挡就会插进前台正在渲染的流里。
+    try:
+        from bg_scope import in_bg
+        if in_bg():
+            return None
+    except Exception:
+        pass
     return _output_engine
 
 

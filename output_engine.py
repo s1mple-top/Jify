@@ -22,11 +22,30 @@ from rich import box as rich_box
 from rich.markup import escape, MarkupError
 from rich.text import Text
 from rich.cells import cell_len
-from rich.markdown import Heading
+from rich.markdown import Heading, HorizontalRule
 
 # rich 上游把 H1 硬编码为居中（LEVEL_ALIGN h1=center，h2-h6 全左对齐）。CLI 对话
 # 输出里正文全左对齐，唯独 H1 居中会打断视觉动线，这里统一改为左对齐。
 Heading.LEVEL_ALIGN["h1"] = "left"
+
+
+class _SilentRule(HorizontalRule):
+    """把 Markdown 的 --- 渲染成空。
+
+    rich 的 hr 会按终端宽度铺满一整行横线，回答正文里出现裸 --- 时
+    视觉上像一条噪点分隔带。代码块内的 --- 由 fence token 掌管、setext
+    标题的 --- 被解析成 h2，都不经过这里，所以替换渲染元素不会误伤。
+    """
+
+    def __rich_console__(self, console, options):
+        return
+        yield
+
+
+class _AnswerMarkdown(Markdown):
+    """正文用 Markdown：仅替换 hr 元素，其余解析行为与 upstream 一致。"""
+
+    elements = {**Markdown.elements, "hr": _SilentRule}
 
 # Team 状态栏框线：仅保留列间竖线（│），无顶部/底部横线、无左右边框，
 # 用于把多个 worker 的实时细节在状态栏里竖线分割并列展示。
@@ -1016,7 +1035,7 @@ class OutputEngine:
         if text not in self._md_cache:
             if len(self._md_cache) >= self._MD_CACHE_MAX:
                 self._md_cache.pop(next(iter(self._md_cache)))
-            self._md_cache[text] = Markdown(text, code_theme=JifyTheme.CodeMonokai)
+            self._md_cache[text] = _AnswerMarkdown(text, code_theme=JifyTheme.CodeMonokai)
         return self._md_cache[text]
 
     def mark_tool_output(self) -> None:
@@ -1352,6 +1371,24 @@ class OutputEngine:
                         renderables.append(table)
 
         return renderables
+
+    def print_answer(self, text: str) -> None:
+        """按「最终回答」的管线输出一段完整文本。
+
+        与正常回复收尾走同一条路（flush_stream_buffer(is_final=True)）：
+        分隔线、表格分段渲染、ANSI 清理全部一致。供 /back 这类
+        「不在流式轮内、但要按正常回答排版」的输出使用 —— 直接
+        console.print(Markdown(text)) 会漏掉分隔线与表格处理。
+        """
+        if not text.strip():
+            return
+        saved = self._stream_buffer
+        self._stream_buffer = text
+        try:
+            self.flush_stream_buffer(is_final=True)
+        finally:
+            self._stream_buffer = saved
+        self._flush_pending()
 
     def flush_stream_buffer(self, is_final: bool = False) -> None:
         if self._stream_buffer.strip():

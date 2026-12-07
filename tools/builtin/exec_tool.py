@@ -112,7 +112,13 @@ def _schedule_hard_kill(proc: subprocess.Popen, kill_fn, delay: float,
     必须是 daemon 线程：进程退出时不该被它 join 住。
     退出时注销 _live_background，让该日志重新可被 prune；
     同时登记完成事件，由主 loop 注入上下文（见 drain_background_events）。
+
+    归属者在调用线程取（watchdog 是裸 Thread，不继承 contextvars），
+    事件带上它，只有发起这次命令的那一轮才会注入。
     """
+    from bg_scope import bg_owner
+    owner = bg_owner()
+
     def _watch() -> None:
         hard_killed = False
         try:
@@ -133,18 +139,30 @@ def _schedule_hard_kill(proc: subprocess.Popen, kill_fn, delay: float,
                     "exit_code": proc.returncode,
                     "hard_killed": hard_killed,
                     "finished_at": time.time(),
+                    "owner": owner,
                 })
                 del _bg_events[:-_EVENTS_KEEP]
 
     threading.Thread(target=_watch, name=f"exec-hardkill-{proc.pid}", daemon=True).start()
 
 
-def drain_background_events() -> list:
-    """取走全部未消费的后台完成事件（读走即弃）。无事件返回空列表。"""
+def drain_background_events(owner: Optional[str] = None) -> list:
+    """取走未消费的后台完成事件（读走即弃）。无事件返回空列表。
+
+    owner 给定时只取走该归属者的事件，其余原样留在队列里：前台与后台对话
+    可能同时在 drain，若一方把另一方的事件取走再过滤丢弃，那条通知就永久
+    丢了。按 owner 只摘自己那部分，两边互不干扰。
+    """
     with _live_lock:
-        events = list(_bg_events)
-        _bg_events.clear()
-    return events
+        if owner is None:
+            events = list(_bg_events)
+            _bg_events.clear()
+            return events
+        mine = [e for e in _bg_events if e.get("owner", "") == owner]
+        if not mine:
+            return []
+        _bg_events[:] = [e for e in _bg_events if e.get("owner", "") != owner]
+        return mine
 
 
 def background_snapshot() -> list:

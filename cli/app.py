@@ -32,7 +32,6 @@ from prompt_toolkit.layout.containers import HSplit, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.styles import Style as PTStyle
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.rule import Rule
 from rich.text import Text
@@ -66,6 +65,7 @@ SLASH_COMMANDS: Dict[str, str] = {
     "resume": "加载历史对话 (load session)  —  /resume <session_id>",
     "sessions": "列出最近对话会话 (list sessions)  —  /sessions",
     "clear": "清除对话历史 (clear history)  —  /clear",
+    "back": "后台执行一条提问，完成后结果并入对话 (run in background)  —  /back <prompt>",
     "help": "显示帮助信息 (show help)  —  /help",
     "hook": "显示hook信息 (show hooks)  —  /hook",
     "skill": "列出所有可用 skill (list skills)  —  /skill | /skill remove <name>",
@@ -936,8 +936,9 @@ def _fmt_elapsed(sec: float) -> str:
 
 
 def _bg_toolbar():
-    """输入态 bottom_toolbar：上方一条隔离横线，下方显示后台 exec 任务状态。
+    """输入态 bottom_toolbar：上方一条隔离横线，下方显示后台任务状态。
 
+    两类后台任务共用这块区域：exec 转后台的命令、/back 转入后台的对话。
     无后台任务且无待取事件时返回 None（整块不渲染，输入体验与原先一致）。
     两行内容都必须按终端宽度裁剪：横线多一列就会折行，状态行超宽同样折行，
     都会撑高输入区。
@@ -946,10 +947,19 @@ def _bg_toolbar():
         from tools.builtin.exec_tool import background_snapshot, _bg_events, _live_lock
         tasks = background_snapshot()
         with _live_lock:
-            n_done = len(_bg_events)
+            # 只数前台（owner 为空）的命令：后台对话名下的命令若比对话本身
+            # 跑得久，它的完成事件不会有人回注，提示会永远挂着清不掉。
+            n_done = len([e for e in _bg_events if not e.get("owner")])
     except Exception:
         return None
-    if not tasks and not n_done:
+    chats, n_chat_done = [], 0
+    try:
+        from background_chat import chat_snapshot, pending_print_count
+        chats = chat_snapshot()
+        n_chat_done = pending_print_count()
+    except Exception:
+        pass
+    if not tasks and not n_done and not chats and not n_chat_done:
         return None
     parts = []
     if tasks:
@@ -958,6 +968,14 @@ def _bg_toolbar():
         parts.append(f"⧗ bash: {cmd} · {_fmt_elapsed(t['elapsed'])}")
         if len(tasks) > 1:
             parts.append(f"(共{len(tasks)}个)")
+    if chats:
+        c = chats[0]
+        task = " ".join(c["prompt"].split())
+        parts.append(f"⧗ back: {task} · {_fmt_elapsed(c['elapsed'])}")
+        if len(chats) > 1:
+            parts.append(f"(共{len(chats)}个)")
+    if n_chat_done:
+        parts.append(f"✓ {n_chat_done} 个后台对话已完成")
     if n_done:
         parts.append(f"✓ {n_done} 个后台命令已完成，发送任意消息后查看结果")
     width = max(shutil.get_terminal_size().columns - 1, 10)
@@ -994,10 +1012,22 @@ _BG_WAKE_PROMPT = (
 
 
 def _has_bg_events() -> bool:
+    """是否有待消费的后台完成物（前台的 exec 事件 / 待打印的后台对话）。
+
+    只看 owner 为空的 exec 事件：后台对话名下的命令完成事件由那一轮自己
+    回注，前台既不展示也不处理；若把它算进来，唤醒后无事可做会立刻再唤醒，
+    形成空转。
+    """
     try:
         from tools.builtin.exec_tool import _bg_events, _live_lock
         with _live_lock:
-            return bool(_bg_events)
+            if any(not e.get("owner") for e in _bg_events):
+                return True
+    except Exception:
+        pass
+    try:
+        from background_chat import has_pending_prints
+        return has_pending_prints()
     except Exception:
         return False
 
@@ -1077,6 +1107,53 @@ def read_input(prompt: str = "> "):
         return ""
     finally:
         buf.on_text_changed -= _on_text_changed
+
+
+def _start_back_chat(agent_cli: JifyCLI, prompt: str) -> None:
+    """把一条提问转入后台执行（/back）。
+
+    历史快照在这里同步取：只是传列表引用，deepcopy 在 start_background_chat
+    里做，保证后台线程拿到的是「此刻」的上下文。
+    """
+    from background_chat import start_background_chat, chat_snapshot
+    try:
+        tid = start_background_chat(
+            prompt=prompt,
+            history=agent_cli.agent.messages,
+            config=agent_cli.config,
+            system_prompt=agent_cli.system_prompt,
+            tool_schemas=agent_cli.tools,
+        )
+    except Exception as e:
+        meta(f"  ⚠ 启动后台对话失败: {e}")
+        return
+    meta(f"  ⧗ 已转入后台 [{tid}] · {prompt}")
+    n = len(chat_snapshot())
+    meta(f"    后台对话 {n} 个在跑；完成后结果会自动带到对话里，现在可以继续提问")
+
+
+def _flush_bg_chat_prints(agent_cli: "JifyCLI") -> bool:
+    """打印已完成的后台对话结果（读走即弃）。返回是否打印了内容。"""
+    from background_chat import take_pending_prints
+    items = take_pending_prints()
+    if not items:
+        return False
+    engine = agent_cli.cli_console._output
+    for ev in items:
+        meta(f"Jify · {datetime.now().strftime('%H:%M')} · 后台对话 [{ev['id']}]")
+        console.print(Text(f"> {ev['prompt']}", style=JifyTheme.SUBTLE))
+        if ev.get("error") and not ev.get("answer"):
+            console.print(Text(f"⚠ {ev['error']}", style=JifyTheme.RED))
+        # 走 OutputEngine 的最终回答管线：分隔线/表格/ANSI 与正常回复一致
+        engine.print_answer(ev.get("answer") or "")
+        if ev.get("error") and ev.get("answer"):
+            console.print(Text(f"⚠ {ev['error']}", style=JifyTheme.RED))
+        meta(f"  ✓ {ev.get('iterations', 0)} 轮迭代 · "
+             f"{ev.get('elapsed', 0.0):.1f}s · ≈{ev.get('tokens', 0)} tokens")
+        # 与正常轮一致：一轮回答结束后打一条全宽分隔线收尾。
+        # 每个事件各打一条，多条同时完成时不会糊成一段。
+        divider()
+    return True
 
 
 def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
@@ -1335,11 +1412,16 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
 
     # REPL
     _conversation_saved = False  # 防止 finally 重复保存
+    _back_pending = False  # /back 已输入、等待下一条 prompt
     try:
         while True:
             # console.print()
             sys.stdout.flush()
             time.sleep(0.1)
+
+            # 后台对话（/back）结果：在上一次 round 进行期间完成的，在进入
+            # 输入框前先展示（prompt_toolkit 运行中 print 会打乱输入区渲染）。
+            _flush_bg_chat_prints(agent_cli)
 
             # 自进化 Skill 审批弹窗
             pending = agent_cli.evolution.get_pending_skills()
@@ -1385,6 +1467,13 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
             # 只发起一轮事件驱动的 chat，用户看到的是模型回复多了一段。
             if user_input is _BG_WAKE:
                 console.print()
+                # 打字期间完成的后台对话：先展示结果，再看是否还有需要模型
+                # 接着处理的 exec 事件
+                _flush_bg_chat_prints(agent_cli)
+                if not _has_bg_events():
+                    # 只有后台对话完成（结果已打印，分隔线也已由 flush 打掉），
+                    # 没有需要模型接着处理的 exec 事件：不唤起一轮模型调用。
+                    continue
                 meta(f"Jify · {datetime.now().strftime('%H:%M')} · 后台任务完成")
                 _chat_with_interrupt(agent_cli, _BG_WAKE_PROMPT)
                 divider()
@@ -1392,6 +1481,16 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
 
             if not user_input.strip():
                 continue
+
+            # /back 无参数时挂起，下一条输入作为后台 prompt；若下一条是斜杠
+            # 命令则视为取消，按原命令继续处理
+            if _back_pending:
+                _back_pending = False
+                if not user_input.strip().startswith("/"):
+                    console.print()
+                    _start_back_chat(agent_cli, user_input.strip())
+                    divider()
+                    continue
 
             # Slash 命令处理
             if user_input.strip().startswith("/"):
@@ -1413,6 +1512,14 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                     console.clear()
                     agent_cli.agent.clear_history()
                     meta("  对话历史已清除")
+                    divider()
+                    continue
+                elif cmd == "back":
+                    if arg.strip():
+                        _start_back_chat(agent_cli, arg.strip())
+                    else:
+                        _back_pending = True
+                        meta("  下一条输入将转入后台执行（输入 / 开头的命令可取消）")
                     divider()
                     continue
                 elif cmd == "help":

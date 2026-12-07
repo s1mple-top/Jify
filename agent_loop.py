@@ -615,6 +615,13 @@ class AgentLoop:
         self._summary_cooldown_until: float = 0.0
         self._console: Any = None  # 本轮 console 引用（压缩进度实时回报用）
 
+        # 后台对话（/back）标记：True 时本实例的消息不进 stream 表 / 会话汇总，
+        # 避免与主会话抢同一个 session_id 互相覆盖。见 background_chat.py。
+        self._quiet: bool = False
+        # 本实例在后台作用域里的归属 id（空串 = 前台）。后台 exec 完成事件
+        # 只回注给发起它的那一轮，见 _inject_background_events。
+        self._bg_owner: str = ""
+
         # 活跃流引用：ESC 中断时关闭底层 HTTP 连接
         self._active_stream: Any = None
 
@@ -736,6 +743,10 @@ class AgentLoop:
         _session_messages 只用于 dirty 判定——决定要不要写，不决定写什么。
         压缩折叠后的原文由 append-only 的 stream 表保全，messages 表存活上下文快照。
         """
+        if self._quiet:
+            # 后台对话轮：不落库。两个 AgentLoop 写同一个 session 会互相覆盖，
+            # 而后台轮的原文并不属于前台会话的对话记录。
+            return None
         from storage.db import get_db
 
         with self._session_messages_lock:
@@ -792,6 +803,9 @@ class AgentLoop:
         落库失败静默（检索是旁路能力，不阻塞主流程）。返回的 stream id 挂在
         Message._stream_id 上，供折叠时精确打 compacted 标记。
         """
+        if self._quiet:
+            # 后台对话轮不写 stream 表（见 save_conversation 的同款理由）
+            return None
         try:
             from storage.stream import get_stream_store
             # 首次真正写消息时才建 sessions 行：stream 表没有外键约束，
@@ -844,6 +858,10 @@ class AgentLoop:
         无法生成 /resume 会话，整轮对话丢失。
         """
         if self._turn_archived:
+            return
+        if self._quiet:
+            # 后台对话轮的 transcript 只留在本地实例里，不并入前台会话归档
+            self._turn_archived = True
             return
         self._turn_archived = True
         with self._session_messages_lock:
@@ -2050,40 +2068,60 @@ class AgentLoop:
     _BG_EVENT_TAIL_CHARS = 1500
 
     def _inject_background_events(self) -> None:
-        """drain exec 后台完成事件，包成 system-reminder 的 user 消息注入。
+        """drain 后台完成事件，包成一条 system-reminder 的 user 消息注入。
 
-        只在迭代开头调用（tool_calls 已全部配对），协议安全。
+        两类事件共用同一个注入点（都在迭代开头，tool_calls 已全部配对，协议安全）：
+          - exec 软超时转后台的命令
+          - /back 转入后台的对话
+        合并成**一条** user 消息而不是各发一条：连续两条 user 消息在部分网关
+        上会被当作非法序列或合并成一条，语义反而更模糊。
+
         无事件时 no-op，不产生任何消息。
         """
         from tools.builtin.exec_tool import drain_background_events
-        events = drain_background_events()
-        if not events:
+        from background_chat import drain_completed_chats, injection_text
+
+        # 只取自己发起的那部分：后台对话里转后台的 exec 属于那一轮，若它比
+        # 对话本身跑得久（硬超时才收尾），事件不能落到前台会话里，否则模型
+        # 会看到一条自己没执行过的命令结果。按 owner 摘取而非全量取走再过滤，
+        # 避免两边互相吞掉对方的通知。
+        events = drain_background_events(self._bg_owner)
+        # 后台对话（本实例）不接收别的 /back 的结果：那些属于前台会话。
+        chats = [] if self._quiet else drain_completed_chats()
+        if not events and not chats:
             return
-        lines = []
-        for ev in events:
-            status = ("被硬超时强制终止" if ev.get("hard_killed")
-                      else f"已退出（exit {ev.get('exit_code')}）")
-            tail = ""
-            try:
-                with open(ev["log_path"], "r", errors="replace") as f:
-                    content = f.read()
-                tail = content[-self._BG_EVENT_TAIL_CHARS:].strip()
-            except Exception:
-                tail = "(日志读取失败)"
-            lines.append(
-                f"- 命令: {ev.get('command', '')}\n"
-                f"  状态: {status}，pid={ev.get('pid')}\n"
-                f"  完整输出: {ev.get('log_path')}\n"
-                f"  输出尾部:\n{tail}"
+
+        blocks: List[str] = []
+        if events:
+            lines = []
+            for ev in events:
+                status = ("被硬超时强制终止" if ev.get("hard_killed")
+                          else f"已退出（exit {ev.get('exit_code')}）")
+                tail = ""
+                try:
+                    with open(ev["log_path"], "r", errors="replace") as f:
+                        content = f.read()
+                    tail = content[-self._BG_EVENT_TAIL_CHARS:].strip()
+                except Exception:
+                    tail = "(日志读取失败)"
+                lines.append(
+                    f"- 命令: {ev.get('command', '')}\n"
+                    f"  状态: {status}，pid={ev.get('pid')}\n"
+                    f"  完整输出: {ev.get('log_path')}\n"
+                    f"  输出尾部:\n{tail}"
+                )
+            blocks.append(
+                "<system-reminder>\n"
+                "以下后台 exec 命令已完成（此前因软超时转入后台）。这是系统事件通知，"
+                "不是用户的新指令。请结合你转后台时的意图继续推进任务；"
+                "输出尾部仅供参考，需要全文时读取日志文件。\n"
+                + "\n".join(lines) +
+                "\n</system-reminder>"
             )
-        text = (
-            "<system-reminder>\n"
-            "以下后台 exec 命令已完成（此前因软超时转入后台）。这是系统事件通知，"
-            "不是用户的新指令。请结合你转后台时的意图继续推进任务；"
-            "输出尾部仅供参考，需要全文时读取日志文件。\n"
-            + "\n".join(lines) +
-            "\n</system-reminder>"
-        )
+        if chats:
+            blocks.append(injection_text(chats))
+
+        text = "\n".join(blocks)
         self.messages.append(Message(role="user", content=text))
         self.messages[-1]._stream_id = self._persist_stream("user", text)
         event_bus.put(UIEvent("Token_Send", len(text)))

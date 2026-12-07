@@ -487,6 +487,16 @@ def request_approval(tool_name: str, args: dict, preview: Optional[str] = None,
     Raises:
         ApprovalBreak → 用户在任意审批中选择中断 或 审批超时
     """
+    # 后台对话（/back）：无人值守，等审批只会空转到超时被判 break，直接放行。
+    # 放在最前面（含 web bridge 之前）：后台轮的审批本来就没有对应的终端/浏览器
+    # 窗口，交给任何人处理都只会阻塞该轮。
+    try:
+        from bg_scope import in_bg
+        if in_bg():
+            return True
+    except Exception:
+        pass
+
     # Web 审批桥存在时改走浏览器弹窗（gateway），CLI 仍走终端 consumer
     if _web_bridge is not None:
         return _web_bridge.request(tool_name, args, preview, timeout)
