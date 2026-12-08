@@ -43,9 +43,9 @@ const zh: Dict = {
   'boot.noPreload': 'preload 未注入：请通过 Electron 启动桌面端',
 
   'empty.line': '本地内核已就绪，工具调用要你签字。',
-  'empty.ex1': '看一下 tools/approval.py 的审批流程，说说有没有遗漏的分支',
-  'empty.ex2': '把 README 里的能力概览整理成一张表',
-  'empty.ex3': '在这个仓库里扫一遍明显的命令注入风险',
+  'empty.ex1': 'Jify，告诉我你都会什么',
+  'empty.ex2': 'Jify，帮我分析一份代码吧，帮我梳理下架构',
+  'empty.ex3': 'Jify，帮我审计一个系统吧，然后挖掘漏洞',
 
   'tool.running': '执行中',
   'tool.ok': '完成',
@@ -128,9 +128,9 @@ const en: Dict = {
   'boot.noPreload': 'preload missing: launch the desktop app through Electron',
 
   'empty.line': 'The local engine is ready. Tool calls wait for your sign-off.',
-  'empty.ex1': 'Walk through the approval flow in tools/approval.py and tell me what branches are missing',
-  'empty.ex2': 'Turn the capability overview in the README into a table',
-  'empty.ex3': 'Scan this repo for obvious command injection risks',
+  'empty.ex1': 'Jify, tell me what you can do',
+  'empty.ex2': "Jify, help me analyze a codebase and map out its architecture",
+  'empty.ex3': 'Jify, help me audit a system and hunt for vulnerabilities',
 
   'tool.running': 'running',
   'tool.ok': 'done',
@@ -213,9 +213,9 @@ const ja: Dict = {
   'boot.noPreload': 'preload が見つかりません。Electron から起動してください',
 
   'empty.line': 'ローカルエンジンの準備ができました。ツール実行には承認が必要です。',
-  'empty.ex1': 'tools/approval.py の承認フローを確認し、欠けている分岐を教えて',
-  'empty.ex2': 'README の機能概要を表にまとめて',
-  'empty.ex3': 'このリポジトリで明らかなコマンドインジェクションのリスクを洗い出して',
+  'empty.ex1': 'Jify、あなたは何ができるの？',
+  'empty.ex2': 'Jify、コードを分析してアーキテクチャを整理してほしい',
+  'empty.ex3': 'Jify、あるシステムを監査して脆弱性を探してほしい',
 
   'tool.running': '実行中',
   'tool.ok': '完了',
@@ -298,9 +298,9 @@ const ko: Dict = {
   'boot.noPreload': 'preload 가 없습니다. Electron 으로 실행하세요',
 
   'empty.line': '로컬 엔진이 준비되었습니다. 도구 실행에는 승인이 필요합니다.',
-  'empty.ex1': 'tools/approval.py 의 승인 흐름을 보고 빠진 분기가 있는지 알려줘',
-  'empty.ex2': 'README 의 기능 개요를 표로 정리해줘',
-  'empty.ex3': '이 저장소에서 명백한 명령 주입 위험을 훑어줘',
+  'empty.ex1': 'Jify, 너는 어떤 걸 할 수 있어?',
+  'empty.ex2': 'Jify, 코드를 분석하고 아키텍처를 정리해줘',
+  'empty.ex3': 'Jify, 어떤 시스템을 감사하고 취약점을 찾아줘',
 
   'tool.running': '실행 중',
   'tool.ok': '완료',
@@ -383,9 +383,9 @@ const ru: Dict = {
   'boot.noPreload': 'preload не внедрён: запускайте через Electron',
 
   'empty.line': 'Локальное ядро готово. Вызовы инструментов ждут вашего подтверждения.',
-  'empty.ex1': 'Разбери поток подтверждений в tools/approval.py и скажи, каких веток не хватает',
-  'empty.ex2': 'Собери обзор возможностей из README в таблицу',
-  'empty.ex3': 'Просмотри этот репозиторий на явные риски инъекции команд',
+  'empty.ex1': 'Jify, расскажи, что ты умеешь',
+  'empty.ex2': 'Jify, помоги разобрать код и описать архитектуру',
+  'empty.ex3': 'Jify, помоги провести аудит системы и найти уязвимости',
 
   'tool.running': 'выполняется',
   'tool.ok': 'готово',
