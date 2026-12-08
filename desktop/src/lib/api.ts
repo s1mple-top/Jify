@@ -19,6 +19,25 @@ export interface ApprovalRequest {
   preview?: string | null
 }
 
+/** 一个 Worker 的实时状态。字段与 team.py 的 _emit_team_update 一一对应，
+ *  缺失项（如刚预注册时的 elapsed）由渲染侧兜底。 */
+export interface TeamWorker {
+  task?: string
+  status?: string
+  tool_uses?: number
+  last_tool?: string
+  think?: string
+  inbox?: number
+  runs?: number
+  /** 上一次出手的终态：completed / failed / limit_hit / interrupted / stopped */
+  last_status?: string
+  /** 起始时间戳（秒）。有它才算得出实时耗时，否则用 elapsed。 */
+  _start?: number
+  elapsed?: number
+  sent_est?: number
+  recv_est?: number
+}
+
 export type Part =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }

@@ -666,6 +666,9 @@ async def websocket_endpoint(ws: WebSocket):
     _drain_stop = threading.Event()
 
     async def _drain_loop():
+        # (ContextManager 实例, (版本号, 长度))：带实例本身是为了 /clear 重建 ctx
+        # 后必推一次，不靠 id() 复用与否来判定。
+        last_summary_mark = None
         while not _drain_stop.is_set():
             # 轮询 Web 审批桥：只取本会话的请求，避免多标签页/多会话时弹窗串台
             req = _approval_bridge.poll(session.session_id)
@@ -673,6 +676,17 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "approval_request", **req})
                 req = _approval_bridge.poll(session.session_id)
             await console.drain_outgoing()
+            # 旁路摘要同步：后台压缩线程随时可能改写 session_summary，
+            # 右栏要跟着变。先比指纹再取正文 —— 摘要可能上十万字符，
+            # 每 50ms 无脑拷贝一遍没有必要。
+            ctx = session.agent.ctx
+            mark = (ctx, ctx.summary_revision())
+            if mark != last_summary_mark:
+                last_summary_mark = mark
+                await ws.send_json({
+                    "type": "summary",
+                    "content": ctx.get_session_summary(),
+                })
             await asyncio.sleep(0.05)
 
     drain_task = asyncio.create_task(_drain_loop())

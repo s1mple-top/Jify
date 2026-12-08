@@ -18,12 +18,17 @@ type Dict = Record<string, string>
 
 const zh: Dict = {
   'lang.name': '语言',
-  'app.brandNote': 'local harness',
+  'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': '新建会话',
   'app.noSessions': '还没有会话',
   'app.sessionUntitled': '新会话',
   'app.deleteSession': '删除会话',
   'app.todosHeading': '本轮任务',
+  'app.teamHeading': '协作状态',
+  'app.teamEmpty': '当前没有 worker 在跑。',
+  'app.teamTools': '次工具',
+  'app.summaryHeading': '旁路摘要',
+  'app.summaryEmpty': '还没有摘要。每 4 轮对话会把旧轮次折叠进来。',
 
   'composer.placeholder': '说点什么，或贴一段代码；输入 / 查看命令',
   'composer.send': '发送',
@@ -103,12 +108,17 @@ const zh: Dict = {
 
 const en: Dict = {
   'lang.name': 'Language',
-  'app.brandNote': 'local harness',
+  'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': 'New chat',
   'app.noSessions': 'No conversations yet',
   'app.sessionUntitled': 'New chat',
   'app.deleteSession': 'Delete conversation',
   'app.todosHeading': 'This task',
+  'app.teamHeading': 'Team',
+  'app.teamEmpty': 'No workers running.',
+  'app.teamTools': 'tools',
+  'app.summaryHeading': 'Side summary',
+  'app.summaryEmpty': 'No summary yet. Old turns get folded in every 4 rounds.',
 
   'composer.placeholder': 'Type a message, or paste some code; use / for commands',
   'composer.send': 'Send',
@@ -188,12 +198,17 @@ const en: Dict = {
 
 const ja: Dict = {
   'lang.name': '言語',
-  'app.brandNote': 'local harness',
+  'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': '新しい会話',
   'app.noSessions': '会話はまだありません',
   'app.sessionUntitled': '新しい会話',
   'app.deleteSession': '会話を削除',
   'app.todosHeading': '今回のタスク',
+  'app.teamHeading': '協調状態',
+  'app.teamEmpty': '稼働中の worker はありません。',
+  'app.teamTools': 'ツール',
+  'app.summaryHeading': 'サイド要約',
+  'app.summaryEmpty': 'まだ要約はありません。4 往復ごとに古いターンが畳み込まれます。',
 
   'composer.placeholder': 'メッセージを入力、またはコードを貼り付け（/ でコマンド）',
   'composer.send': '送信',
@@ -273,12 +288,17 @@ const ja: Dict = {
 
 const ko: Dict = {
   'lang.name': '언어',
-  'app.brandNote': 'local harness',
+  'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': '새 대화',
   'app.noSessions': '아직 대화가 없습니다',
   'app.sessionUntitled': '새 대화',
   'app.deleteSession': '대화 삭제',
   'app.todosHeading': '이번 작업',
+  'app.teamHeading': '협업 상태',
+  'app.teamEmpty': '실행 중인 worker가 없습니다.',
+  'app.teamTools': '회 도구',
+  'app.summaryHeading': '사이드 요약',
+  'app.summaryEmpty': '아직 요약이 없습니다. 4회 대화마다 이전 턴이 접혀 들어갑니다.',
 
   'composer.placeholder': '메시지를 입력하거나 코드를 붙여넣으세요 (/ 로 명령)',
   'composer.send': '보내기',
@@ -358,12 +378,17 @@ const ko: Dict = {
 
 const ru: Dict = {
   'lang.name': 'Язык',
-  'app.brandNote': 'local harness',
+  'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': 'Новый диалог',
   'app.noSessions': 'Диалогов пока нет',
   'app.sessionUntitled': 'Новый диалог',
   'app.deleteSession': 'Удалить диалог',
   'app.todosHeading': 'Текущая задача',
+  'app.teamHeading': 'Команда',
+  'app.teamEmpty': 'Нет запущенных worker.',
+  'app.teamTools': 'инстр.',
+  'app.summaryHeading': 'Боковое резюме',
+  'app.summaryEmpty': 'Резюме пока нет. Каждые 4 раунда старые реплики сворачиваются в него.',
 
   'composer.placeholder': 'Введите сообщение или вставьте код; / — команды',
   'composer.send': 'Отправить',

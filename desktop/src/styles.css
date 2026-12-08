@@ -110,6 +110,172 @@ button {
   padding-top: 44px;
 }
 
+/* 右栏：上半协作状态，下半旁路摘要 */
+
+.inspector {
+  width: 252px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(180deg, #f8f2e7 0%, #f3ebdd 100%);
+  border-left: 1px solid var(--rule);
+  padding: 0 12px 12px;
+  overflow: hidden;
+}
+
+.is-darwin .inspector {
+  padding-top: 44px;
+}
+
+.team-block,
+.summary-block {
+  flex: 1 1 50%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.summary-block {
+  border-top: 1px solid var(--rule-soft);
+}
+
+/* 两块共用的标题行，46px 与中栏 topbar 对齐 */
+.pane-head {
+  height: 46px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  -webkit-app-region: drag;
+}
+
+.pane-title {
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: var(--ink-faint);
+  text-transform: uppercase;
+}
+
+.pane-count {
+  font-size: 10px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.pane-empty {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-faint);
+}
+
+/* 协作状态：每个 worker 一块，纵向堆叠 */
+
+.team-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 10px;
+}
+
+.worker {
+  padding: 7px 0;
+  border-bottom: 1px dotted var(--rule-soft);
+}
+
+.worker:last-child {
+  border-bottom: none;
+}
+
+.worker-head {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.worker-glyph {
+  color: var(--ink-faint);
+}
+
+.worker.is-running .worker-glyph {
+  color: var(--moss);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.worker.is-failed .worker-glyph {
+  color: var(--seal);
+}
+
+.worker-id {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-runs,
+.worker-inbox {
+  font-size: 10px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.worker-inbox {
+  color: var(--moss);
+}
+
+.worker-task {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.worker-meta {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.worker-tool {
+  font-family: var(--font-mono);
+  color: var(--moss);
+}
+
+/* 跑马灯：单行，超出时保留尾部（推理的最新一步比开头有用） */
+.worker-think {
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.summary-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 10px;
+}
+
+/* 摘要来自模型，按正文读：宋体、松行距，跟左侧会话标题的无衬线区分开 */
+.summary-text {
+  font-family: var(--font-prose);
+  font-size: 12.5px;
+  line-height: 1.85;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .brand {
   display: flex;
   align-items: baseline;

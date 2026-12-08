@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Api, type ApprovalRequest, type Part, type SessionMeta, type TodoItem, type Turn } from './lib/api'
+import { Api, type ApprovalRequest, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn } from './lib/api'
 import { PROMPT_COMMANDS, SLASH_COMMANDS } from './lib/commands'
 import { detectLang, saveLang, translate, LANGS, type Lang } from './lib/i18n'
 import { I18nContext } from './lib/i18nContext'
 import Sidebar from './components/Sidebar'
+import Inspector from './components/Inspector'
 import TurnView from './components/TurnView'
 import Composer from './components/Composer'
 import ApprovalSeal from './components/ApprovalSeal'
@@ -20,6 +21,10 @@ export default function App() {
   const [title, setTitle] = useState('')
   const [turns, setTurns] = useState<Turn[]>([])
   const [todos, setTodos] = useState<TodoItem[]>([])
+  // 旁路摘要：后端每轮 drain 会推当前 session_summary（是否已替换进上下文都推）
+  const [summary, setSummary] = useState('')
+  // team worker 实时状态：worker_id -> info。clear 事件按 id 或整体清空。
+  const [workers, setWorkers] = useState<Record<string, TeamWorker>>({})
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   const [models, setModels] = useState<string[]>([])
   const [model, setModel] = useState('')
@@ -201,7 +206,9 @@ export default function App() {
       wsRef.current?.close()
       setApprovals([])
       setBusy(false)
-      // 换会话是全新上下文，跟随状态一并重置
+      // 换会话是全新上下文，摘要、协作状态与跟随状态一并重置
+      setSummary('')
+      setWorkers({})
       pinnedRef.current = true
 
       const ws = new WebSocket(api.wsUrl(sid))
@@ -248,6 +255,25 @@ export default function App() {
             // 任务清单只更新侧栏底部那份概览，对话流里不重复渲染
             setTodos((msg.todos as TodoItem[]) || [])
             break
+          case 'summary':
+            setSummary(String(msg.content ?? ''))
+            break
+          case 'team_update': {
+            const wid = msg.worker_id as string | null
+            const info = msg.info as TeamWorker | null
+            if (msg.clear) {
+              // worker_id 为空表示清空全部（一轮 team 任务收尾），否则只清该成员
+              setWorkers((prev) => {
+                if (!wid) return {}
+                const next = { ...prev }
+                delete next[wid]
+                return next
+              })
+            } else if (wid && info) {
+              setWorkers((prev) => ({ ...prev, [wid]: info }))
+            }
+            break
+          }
           case 'diff':
             appendText('diff', String(msg.content ?? ''))
             break
@@ -668,6 +694,7 @@ export default function App() {
           onInterrupt={interrupt}
         />
         </main>
+        <Inspector summary={summary} workers={workers} />
       </div>
     </I18nContext.Provider>
   )

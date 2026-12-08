@@ -107,7 +107,12 @@ async function main() {
     return {
       viewport: [window.innerWidth, window.innerHeight],
       sidebar: pick('.sidebar'),
+      inspector: pick('.inspector'),
+      teamBlock: pick('.team-block'),
+      summaryBlock: pick('.summary-block'),
       brand: pick('.brand-name'),
+      brandNote: pick('.brand-note'),
+      brandNoteText: document.querySelector('.brand-note')?.textContent || '',
       sessionItem: pick('.session-title'),
       stream: pick('.stream-inner'),
       composer: pick('.composer'),
@@ -138,6 +143,16 @@ async function main() {
     String(layout.stream?.w),
   )
   check('模型下拉已填充', layout.modelOptions.length > 0, layout.modelOptions.join(','))
+
+  // 三栏骨架：右栏与左栏同宽，上下两块各占一半（等高）
+  check('右栏宽度与左栏一致', layout.inspector && layout.inspector.w === layout.sidebar.w,
+    `${layout.inspector?.w} vs ${layout.sidebar?.w}`)
+  const halfDiff = Math.abs((layout.teamBlock?.h || 0) - (layout.summaryBlock?.h || 0))
+  check('右栏上下两块等高', layout.teamBlock && layout.summaryBlock && halfDiff <= 2,
+    `${layout.teamBlock?.h} / ${layout.summaryBlock?.h}`)
+  check('品牌副标题为自进化 Harness',
+    /self-evolving harness/i.test(layout.brandNoteText || ''),
+    String(layout.brandNoteText))
 
   if (RUN_CHAT) {
     const prompt = process.env.JIFY_SMOKE_PROMPT || '只回一句话：桌面端已连通。不要调用任何工具。'

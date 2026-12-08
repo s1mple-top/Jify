@@ -136,6 +136,15 @@ class ContextManager:
         """返回旁路摘要文本（仅 session_summary 本身，不含未压缩轮次）。"""
         return self.session_summary
 
+    def summary_revision(self) -> tuple:
+        """摘要变更指纹 (版本号, 长度)，供外部轮询判断是否需要重新取正文。
+
+        版本号覆盖 LLM 压缩写回与主流程覆盖替换；长度覆盖无 summarizer 时的
+        同步拼接（那条路径不改版本号）。两者组合后不必每次比对全文。
+        """
+        with self._summary_lock:
+            return (self._summary_version, len(self.session_summary))
+
     def get_compress_boundary(self, default_idx: int) -> int:
         """返回 session_summary 已覆盖到的 messages 边界下标。
 
