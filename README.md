@@ -89,7 +89,8 @@ Requires Python >= 3.11 (3.12 or 3.14 recommended).
 
 ## 桌面端 / Desktop App
 
-<img width="1170" height="796" alt="Jify" src="https://github.com/user-attachments/assets/ce4a10ef-a575-441c-b124-16d6690c1887" />
+<img width="1173" height="796" alt="截屏2026-12-09 02 28 32" src="https://github.com/user-attachments/assets/f6c73dbc-de22-4022-b6a7-654571062b1e" />
+
 
 桌面端是独立的 Nodejs 工程（`desktop/`）：
 
