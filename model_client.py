@@ -11,10 +11,11 @@ import json
 import random
 import time
 import logging
+import threading
 
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Iterator
+from typing import Any, Callable, Dict, List, Optional, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,9 @@ class _RetryableStreamMixin:
             type(exc).__name__, self._attempt, self._max_attempts, wait,
         )
         time.sleep(wait)
+        # 退避期间可能收到用户中断（close 置 _closed）：重连会把刚停掉的流拉起来
+        if self._closed:
+            return False
         self._stream = self._reopen()
         return True
 
@@ -607,8 +611,47 @@ def format_api_error(exc: Exception) -> str:
     return f"API 调用失败：{hint}{suffix}"
 
 
+class RequestAborted(Exception):
+    """用户主动中断导致请求被放弃。
+
+    与 API 故障区分开：它表示「这次请求不要了」，上层应静默收尾，
+    不能当成 API 错误上报给用户。
+    """
+
+
+def _invoke_abortable(func, kwargs: Dict[str, Any],
+                      should_stop: Callable[[], bool]):
+    """发起一次请求，等待期间可被中断信号放弃。
+
+    请求本身（建连 / TLS 握手 / 等服务端首包）无法从中途掐断，一旦它卡在
+    一次阻塞读里，用户点停止也只会等到读超时才返回（实测 10s 级），上层
+    因此一直判「任务运行中」。这里把请求丢进后台线程，主线程只做可中断的
+    等待：命中中断就立刻丢弃这次请求，线程按自身超时收尾后自行消失。
+
+    丢弃的线程最多残留到本次请求的超时（10~15s），不累积、不阻塞调用方。
+    """
+    box: Dict[str, Any] = {}
+
+    def _call() -> None:
+        try:
+            box["result"] = func(**kwargs)
+        except BaseException as exc:  # noqa: BLE001 - 后台线程：异常必须回传给主线程
+            box["error"] = exc
+
+    worker = threading.Thread(target=_call, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        if should_stop():
+            raise RequestAborted("请求已被用户中断")
+        worker.join(0.1)
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
 def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
-           timeout_seq: Optional[List[float]] = None):
+           timeout_seq: Optional[List[float]] = None,
+           should_stop: Optional[Callable[[], bool]] = None):
     """对可调用对象 func 进行重试，指数退避。
 
     仅对瞬时错误重试（网络、超时、限流、服务端 5xx）。
@@ -622,16 +665,27 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
         timeout_seq: 每次尝试的 HTTP 超时（秒），长度应等于 max_attempts。
                      例如 [10,10,10,10,10,15,15,15,15,15] 表示前 5 次 10s 超时、
                      后 5 次 15s 超时。
+        should_stop: 返回 True 表示调用方已请求中断。每次尝试前与退避等待期间
+                     都会检查，命中即抛 RequestAborted，不再发起下一次请求。
 
     Raises:
-        最后一次尝试的异常
+        最后一次尝试的异常；should_stop 命中时抛 RequestAborted。
     """
+    def _check_stop() -> None:
+        if should_stop is not None and should_stop():
+            raise RequestAborted("请求已被用户中断")
+
     last_exc = None
     for attempt in range(1, max_attempts + 1):
+        _check_stop()
+        call_kwargs = {"timeout": timeout_seq[attempt - 1]} if timeout_seq else {}
         try:
-            if timeout_seq:
-                return func(timeout=timeout_seq[attempt - 1])
-            return func()
+            if should_stop is None:
+                return func(**call_kwargs) if call_kwargs else func()
+            # 有中断信号时走可放弃调用：阻塞中的请求不再把调用方挂在超时上
+            return _invoke_abortable(func, call_kwargs, should_stop)
+        except RequestAborted:
+            raise
         except Exception as exc:
             last_exc = exc
             if not _is_transient(exc):
@@ -646,7 +700,14 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
                 "Chat attempt %d/%d failed (transient): %s. Retrying in %.1fs...",
                 attempt, max_attempts, exc, wait,
             )
-            time.sleep(wait)
+            # 退避切片等待：用户点停止后 0.1s 内就能退出，不必等满退避窗口
+            deadline = time.time() + wait
+            while True:
+                _check_stop()
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
     raise last_exc  # type: ignore[misc]
 
 
@@ -720,6 +781,8 @@ class OpenAIClient:
         # 快速失败优于 10 次 × 10-15s 的长重试阻塞）
         _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [10.0] * 5 + [15.0] * 5
         _attempts = len(_timeout_seq)
+        # 调用方（AgentLoop）传入中断探针：用户点停止后不再发起下一次重试
+        _should_stop = kwargs.pop("should_stop", None)
 
         if self._legacy:
             import openai
@@ -731,6 +794,7 @@ class OpenAIClient:
                 lambda timeout: openai.ChatCompletion.create(**params, request_timeout=timeout),
                 max_attempts=_attempts,
                 timeout_seq=_timeout_seq,
+                should_stop=_should_stop,
             )
             if extra.get("stream"):
                 # 迭代中若在产出任何内容前中断，用同一组参数重开流
@@ -756,6 +820,7 @@ class OpenAIClient:
                 lambda timeout: self._client_v1.chat.completions.create(**chat_kwargs, timeout=timeout),
                 max_attempts=_attempts,
                 timeout_seq=_timeout_seq,
+                should_stop=_should_stop,
             )
             if extra.get("stream"):
                 # 迭代中若在产出任何内容前中断，用同一组参数重开流
@@ -951,10 +1016,12 @@ class AnthropicClient:
 
         # 摘要等辅助调用可通过 kwargs 传 retry_timeout_seq 收敛重试（理由同 OpenAIClient）
         _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [10.0] * 5 + [15.0] * 5
+        _should_stop = kwargs.pop("should_stop", None)
         raw = _retry(
             lambda timeout: self._client.messages.create(**create_kwargs, extra_body=extra_body, timeout=timeout),
             max_attempts=len(_timeout_seq),
             timeout_seq=_timeout_seq,
+            should_stop=_should_stop,
         )
 
         if is_stream:

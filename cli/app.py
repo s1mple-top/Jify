@@ -281,7 +281,10 @@ class JifyCLI:
 
 
         # AgentLoop
-        self.agent = AgentLoop(agent_config=self.config)
+        # 关闭「放弃等待」：CLI 的 run() 在主线程跑，Ctrl+C 能让 KeyboardInterrupt
+        # 直接从阻塞读里抛出，socket 当场断开。若改走后台线程，中断只会让主线程
+        # 撒手，连接要等自身超时才释放——CLI 没有必要付这个代价。
+        self.agent = AgentLoop(agent_config=self.config, abortable_request=False)
         # CLIConsole
         self.cli_console = CLIConsole(think_stream, show_think)
 

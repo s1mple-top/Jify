@@ -678,12 +678,32 @@ async def websocket_endpoint(ws: WebSocket):
     drain_task = asyncio.create_task(_drain_loop())
     run_task: Optional[asyncio.Task] = None
 
+    async def _settle_after_interrupt() -> None:
+        """用户刚点过停止时，给收尾中的任务一个短暂窗口再判定忙闲。
+
+        点停止只置中断标记，正在阻塞的那一次 HTTP 请求（连接超时）无法中途
+        掐断，run() 还要一点时间才返回。没有这个窗口，「刚停就切模型 / 清空」
+        会被误判成任务运行中而直接拒绝。
+        """
+        if not (run_task and not run_task.done() and agent.interrupt_requested):
+            return
+        try:
+            # shield：超时只放弃等待，绝不取消仍在自己收尾的任务
+            await asyncio.wait_for(asyncio.shield(run_task), timeout=3.0)
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            pass  # 任务自身异常与本次操作无关，下面按 run_task 状态判断
+
     try:
         while True:
             data = await ws.receive_json()
             msg_type = data.get("type", "")
 
             if msg_type == "chat":
+                # 刚点过停止时同样给收尾窗口：否则 run_task 尚未清空，
+                # 「停止 → 切模型 → 立刻发消息」会被误判成「已有任务运行中」
+                await _settle_after_interrupt()
                 if run_task and not run_task.done():
                     await ws.send_json({"type": "error", "content": "已有任务运行中"})
                     continue
@@ -748,6 +768,7 @@ async def websocket_endpoint(ws: WebSocket):
             elif msg_type == "switch_model":
                 # 运行时切换当前会话使用的模型配置（不写盘，仅影响本 AgentLoop 实例）
                 name = data.get("name", "")
+                await _settle_after_interrupt()
                 if run_task and not run_task.done():
                     await ws.send_json({"type": "error", "content": "任务运行中，无法切换模型"})
                     continue
@@ -765,7 +786,8 @@ async def websocket_endpoint(ws: WebSocket):
                 # clear_history 会清空 messages 并重建 ctx，全程无锁。
                 # 若此时 agent 线程正在 _run_impl 里读写 self.messages，
                 # 消息序列会断裂、_turn_start_idx 失效。故与 switch_model 一致，
-                # 任务运行中拒绝清空。
+                # 任务运行中拒绝清空；但用户刚点过停止时同样给收尾窗口。
+                await _settle_after_interrupt()
                 if run_task and not run_task.done():
                     await ws.send_json({"type": "error", "content": "任务运行中，无法清空会话"})
                     continue

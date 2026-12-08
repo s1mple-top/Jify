@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 from context_manager import ContextManager
 
-from model_client import get_model_client, format_api_error
+from model_client import get_model_client, format_api_error, RequestAborted
 from context_shed import (compress_with_shedding, estimate_tokens,
                           persist_large_result, serialize_for_summary,
                           shed_tool_results, SUMMARY_HEADER)
@@ -608,11 +608,18 @@ class AgentLoop:
     """
 
     def __init__(self, model_client: Optional[Any] = None,
-                 agent_config: Optional[AgentConfig] = None):
+                 agent_config: Optional[AgentConfig] = None,
+                 abortable_request: bool = True):
         self.messages: List[Message] = []
         self.iteration_count = 0
         self._interrupt_requested = False
         self._interrupt_event = threading.Event()  # 中断事件
+        # 发出请求后是否允许「放弃等待」。开启时请求丢进后台线程、主线程轮询中断
+        # 信号，点停止可立刻返回（代价：被丢弃的请求要等自身超时才释放连接）。
+        # 关闭时请求在主线程同步阻塞，只有 Ctrl+C 能打断——CLI 就靠这个让中断
+        # 直接把 socket 掐掉。跨线程的调用方（桌面端/WebUI/后台任务）没有信号
+        # 可用，必须开启，否则点停止只能干等超时。
+        self._abortable_request = abortable_request
         # 优先用外部注入的配置，否则从 config.yaml 加载，再否则用默认值
         self.config = agent_config or AgentConfig.load_from_yaml()
         self._injected_client = model_client
@@ -1159,6 +1166,15 @@ class AgentLoop:
             try:
                 response = self._call_model(self.messages, tool_schemas, console.last_reasoning_content)
             except Exception as e:
+                # 用户停止导致请求被放弃：不是 API 故障，静默收尾，
+                # 不弹错误提示（interrupt 已经把状态推给前端了）。
+                # 已中断时同样静默：中断瞬间那一次请求的失败与用户意图无关，
+                # 弹「API 调用失败」只会误导成模型不可用。
+                if isinstance(e, RequestAborted) or self._interrupt_requested:
+                    logger.debug("API request aborted by user interrupt: %s", e)
+                    tool_calls = []
+                    text_content = ""
+                    break
                 # 完整堆栈只在 debug 级别留档，默认只给一行友好提示
                 logger.debug("API call failed at iteration %d", self.iteration_count, exc_info=True)
                 # 紧急压缩：上下文溢出 → 阶梯压缩后重试。额度按轮累计（run() 开始复位），
@@ -1785,7 +1801,11 @@ class AgentLoop:
                 tool_schemas=tool_schemas,
                 model=self.config.model,
                 stream=True,
-                extra_body=extra_body
+                extra_body=extra_body,
+                # 用户点停止后重试/退避立即退出：否则线程会卡在 10 次重试里，
+                # 上层仍判「任务运行中」，切模型/新提问一律被拒。
+                # 关闭该能力时传 None，走同步调用，Ctrl+C 可直接掐断 socket。
+                should_stop=(lambda: self._interrupt_requested) if self._abortable_request else None,
             )
             # 本次请求实际发送的消息条数：usage 锚点的游标。其后新增的工具结果
             # 尚未被服务端计费，压缩判定时需对这部分做本地估算。
@@ -2890,6 +2910,11 @@ class AgentLoop:
             "context window",
         ]
         return any(kw in msg for kw in overflow_keywords)
+
+    @property
+    def interrupt_requested(self) -> bool:
+        """是否已收到用户中断请求（还没跑完的任务不再接受并发操作，但可短暂等待收尾）。"""
+        return self._interrupt_requested
 
     def interrupt(self) -> None:
         """请求中断当前循环，优雅打断"""
