@@ -449,6 +449,59 @@ def _submit_daemon(fn, *args):
     return fut, ctx
 
 
+# 用户中断时 _await_tool 的返回哨兵。不能用 None：工具 handler 本身可能返回 None
+# （表示"无输出"），二者混在一起会让正常空结果被误判成中断。
+_TOOL_INTERRUPTED = object()
+
+# 工具等待的轮询间隔：兼顾「中断后尽快退出」与「不空转 CPU」。
+# 0.2s 意味着用户点停止后最多 200ms 工具就会被 cancel，与 CLI 的
+# KeyboardInterrupt 即时性处于同一量级，肉眼看不出差别。
+_TOOL_POLL_INTERVAL = 0.2
+
+
+def _await_tool(future, call_ctx, interrupt_event, timeout: float):
+    """等待工具结果，期间可被用户中断。
+
+    future.result(timeout) 只在「工具自己返回」或「等满 timeout」时才醒，
+    用户点了停止它完全无感——工具子进程会一直跑到自己结束，这期间
+    AgentLoop.run 不返回，上层判「任务运行中」，新提问被拒。
+
+    改为短周期轮询 + 多信号检查（interrupt 事件 / 取消信号 / 审批 break）：
+    命中即 cancel() 终止已登记的子进程与容器，立刻返回哨兵，不再等工具跑完。
+    语义与 CLI 的 Ctrl+C 路径对齐（那里是 KeyboardInterrupt 从
+    future.result 抛出后 cancel）。
+
+    Returns:
+        工具结果；被中断时返回 _TOOL_INTERRUPTED。
+    Raises:
+        concurrent.futures.TimeoutError: 等满 timeout 仍未完成。
+        其他异常: 工具自身抛出的异常，原样上抛。
+    """
+    from tools.approval import break_requested
+
+    deadline = time.time() + timeout
+    while True:
+        # 先查信号再等：若在上一轮等待期间被中止，这里立刻退出。
+        # break_requested 是审批选「中断」的通道，与 interrupt() 并列。
+        if (interrupt_event.is_set() or call_ctx.cancel_event.is_set()
+                or break_requested.is_set()):
+            call_ctx.cancel()
+            return _TOOL_INTERRUPTED
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise concurrent.futures.TimeoutError()
+        # 用 wait() 而不是 future.result(timeout)：3.11+ 起
+        # concurrent.futures.TimeoutError 就是内置 TimeoutError，若靠 except 分支
+        # 区分「轮询没等到」和「工具自己抛了 TimeoutError」，后者会被当成轮询超时
+        # 吞掉——工具明明已经失败，这里却继续空等到 deadline，最终误报成工具超时。
+        # wait() 返回 done 集合，等待超时只是返回空集合，从不抛异常，两者可以干净区分。
+        done, _ = concurrent.futures.wait(
+            [future], timeout=min(_TOOL_POLL_INTERVAL, remaining))
+        if done:
+            # 已完成：result() 不会阻塞，工具自身的异常（含 TimeoutError）原样抛出
+            return future.result()
+
+
 def _tool_timeout_result(timeout: float, ctx: Optional[CallContext] = None) -> str:
     """构造超时结果。
 
@@ -624,6 +677,11 @@ class AgentLoop:
 
         # 活跃流引用：ESC 中断时关闭底层 HTTP 连接
         self._active_stream: Any = None
+
+        # 正在执行中的工具调用上下文。interrupt() 到这里发取消信号，
+        # 使工具登记的子进程 / 容器被真正终止（与 CLI 的 Ctrl+C 路径等价）。
+        self._active_call_ctxs: List[CallContext] = []
+        self._active_call_ctxs_lock = threading.Lock()
 
     @property
     def model_client(self):
@@ -1538,6 +1596,8 @@ class AgentLoop:
         ]
         futures = [f for f, _ in submitted]
         ctxs = [c for _, c in submitted]
+        for c in ctxs:
+            self._track_call_ctx(c)
 
         aborted = False
         try:
@@ -1564,6 +1624,8 @@ class AgentLoop:
                 if not f.done():
                     f.cancel()
                     ctxs[i].cancel()
+            for c in ctxs:
+                self._untrack_call_ctx(c)
             raise
 
         # 快照：此刻仍未完成的调用才是真正被放弃的（之后线程可能因资源被杀而返回）
@@ -1578,6 +1640,8 @@ class AgentLoop:
         # （subagent / team）在下个检查点自行返回——这类工具没有可杀的资源。
         for i in sorted(abandoned):
             ctxs[i].cancel()
+        for c in ctxs:
+            self._untrack_call_ctx(c)
 
         # 兜底：超时 / 被取消的调用统一填充，调用方绝不能拿到 None
         with state_lock:
@@ -1601,6 +1665,21 @@ class AgentLoop:
 
         return results
 
+    def _track_call_ctx(self, call_ctx) -> None:
+        """登记执行中的工具上下文，使 interrupt() 能终止其外部资源。
+
+        登记后必须配对 _untrack_call_ctx，否则列表会随轮次无限增长。
+        """
+        with self._active_call_ctxs_lock:
+            self._active_call_ctxs.append(call_ctx)
+
+    def _untrack_call_ctx(self, call_ctx) -> None:
+        with self._active_call_ctxs_lock:
+            try:
+                self._active_call_ctxs.remove(call_ctx)
+            except ValueError:
+                pass
+
     def _execute_sequential(self, tool_calls: List[ToolCall]) -> List[ToolCall]:
         """串行执行：每次用一个独立线程包装，支持超时 + interrupt + 审批 break"""
         from tools.approval import break_requested
@@ -1620,8 +1699,14 @@ class AgentLoop:
             # 用 daemon 线程而非 ThreadPoolExecutor：后者 worker 会被注册进 atexit，
             # 永久 hang 时进程退不出去（详见 _submit_daemon）
             future, call_ctx = _submit_daemon(self._dispatch_with_config, tc.name, tc.args)
+            self._track_call_ctx(call_ctx)
             try:
-                result = future.result(timeout=timeout)
+                result = _await_tool(future, call_ctx, self._interrupt_event, timeout)
+                if result is _TOOL_INTERRUPTED:
+                    # 用户中断：工具线程无法强杀，但已通过 cancel() 终止其登记的外部资源
+                    # （子进程 / 容器），线程随之自行返回，不能再等它跑完全程。
+                    result = "[Skipped — user interrupt]"
+                    tc.error = True
             except concurrent.futures.TimeoutError:
                 # 线程无法强杀，但可终止其登记的外部资源；kill 不掉的部分靠取消信号
                 call_ctx.cancel()
@@ -1641,6 +1726,7 @@ class AgentLoop:
                 tc.error = False
             finally:
                 future.cancel()
+                self._untrack_call_ctx(call_ctx)
             tc.result = result
             tc.duration = time.time() - start
             if not tc.error:
@@ -2813,6 +2899,17 @@ class AgentLoop:
         if self._active_stream is not None:
             try:
                 self._active_stream.close()
+            except Exception:
+                pass
+        # 终止正在执行的工具：置取消信号并杀掉其登记的外部资源（子进程 / 容器）。
+        # 只置 Event 不够——工具线程卡在 proc.wait 时看不到它，必须 cancel()
+        # 才会真正 kill。桌面端/WebUI 没有 KeyboardInterrupt 可用作打断，
+        # 这条是它们唯一能停住工具的通路（CLI 的 Ctrl+C 另有一层 raise 路径）。
+        with self._active_call_ctxs_lock:
+            ctxs = list(self._active_call_ctxs)
+        for ctx in ctxs:
+            try:
+                ctx.cancel()
             except Exception:
                 pass
         # 传播中断到 Team 模式：中断正在执行的 Worker 任务（不关闭团队结构）

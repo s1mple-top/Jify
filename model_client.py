@@ -97,6 +97,27 @@ class _RetryableStreamMixin:
         self._max_attempts = max(1, int(max_attempts or 1))
         self._attempt = 1
         self._emitted = False
+        # 用户主动中断（close）后不允许再重连：中断语义是「立刻停」，
+        # 重连会把刚停掉的流重新拉起来。
+        self._closed = False
+
+    def _shutdown_transport(self) -> None:
+        """强制掐断底层 socket，让阻塞中的读立即返回。
+
+        stream.close() 只是标记迭代器关闭，已经在 recv 里阻塞的那个读线程
+        要等 HTTP 读超时才会醒来（实测约 10s）。这期间 AgentLoop.run 尚未
+        返回，上层仍判「任务运行中」，用户停止后立刻追问会被拒绝。
+        """
+        resp = getattr(self._stream, "response", None)
+        ns = (getattr(resp, "extensions", None) or {}).get("network_stream")
+        sock = getattr(ns, "_sock", None) if ns is not None else None
+        if sock is None:
+            return
+        try:
+            import socket as _socket
+            sock.shutdown(_socket.SHUT_RDWR)
+        except Exception:
+            pass
 
     def _mark_emitted(self, sc: "StreamChunk") -> None:
         if not self._emitted and _chunk_has_payload(sc):
@@ -104,7 +125,7 @@ class _RetryableStreamMixin:
 
     def _reopen_stream(self, exc: Exception) -> bool:
         """判断并执行重连。返回 True 表示已换上新流，应继续迭代。"""
-        if self._reopen is None or self._emitted:
+        if self._reopen is None or self._emitted or self._closed:
             return False
         if self._attempt >= self._max_attempts:
             return False
@@ -139,6 +160,8 @@ class OpenAIStreamAdapter(_RetryableStreamMixin):
 
     def close(self) -> None:
         """关闭底层 HTTP 流，使阻塞的迭代立即退出（用于 ESC 中断）"""
+        self._closed = True
+        self._shutdown_transport()
         try:
             self._stream.close()
         except Exception:
@@ -266,6 +289,8 @@ class AnthropicStreamAdapter(_RetryableStreamMixin):
 
     def close(self) -> None:
         """关闭底层 HTTP 流，使阻塞的迭代立即退出（用于 ESC 中断）"""
+        self._closed = True
+        self._shutdown_transport()
         try:
             self._stream.close()
         except Exception:
