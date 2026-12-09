@@ -6,9 +6,14 @@
 
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 const { startGateway, stopGateway } = require('./gateway')
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || ''
+// 生产页面只允许停在打包产物目录内：放行任意 file:// 等于允许页面跳到磁盘上
+// 任何一份本地 HTML，没有任何必要留这个口子。
+const DIST_DIR = path.join(__dirname, '..', 'dist')
+const DIST_URL = pathToFileURL(DIST_DIR + path.sep).href
 
 // 从终端启动时（如 `npm start | head`），输出管道被截断会让写 stdout 抛 EPIPE，
 // 主进程随之退出，before-quit 不会执行，gateway 变成孤儿继续占用端口。
@@ -47,14 +52,14 @@ function createWindow() {
     return { action: 'deny' }
   })
   win.webContents.on('will-navigate', (event, url) => {
-    const allowed = DEV_SERVER_URL ? url.startsWith(DEV_SERVER_URL) : url.startsWith('file://')
+    const allowed = DEV_SERVER_URL ? url.startsWith(DEV_SERVER_URL) : url.startsWith(DIST_URL)
     if (!allowed) event.preventDefault()
   })
 
   if (DEV_SERVER_URL) {
     win.loadURL(DEV_SERVER_URL)
   } else {
-    win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'))
+    win.loadFile(path.join(DIST_DIR, 'index.html'))
   }
 
   mainWindow = win
