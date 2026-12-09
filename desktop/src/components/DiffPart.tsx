@@ -31,17 +31,15 @@ export function looksLikeUnifiedDiff(text: string): boolean {
 
 export default function DiffPart({
   text,
-  anchor,
   variant = 'card',
 }: {
   text: string
-  anchor?: boolean
   /** card：对话流里的独立卡片；embedded：塞进审批面板，去掉外框与底色 */
   variant?: 'card' | 'embedded'
 }) {
   const lines = text.replace(/\n+$/, '').split('\n')
   return (
-    <div className={`diff${variant === 'embedded' ? ' is-embedded' : ''}`} data-anchor={anchor ? '1' : undefined}>
+    <div className={`diff${variant === 'embedded' ? ' is-embedded' : ''}`}>
       {lines.map((line, i) => (
         <div key={i} className={`diff-line is-${classifyDiffLine(line)}`}>
           {/* 空行也要占一个行高，否则 hunk 里会被压扁 */}

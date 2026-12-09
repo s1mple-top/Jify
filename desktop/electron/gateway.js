@@ -45,7 +45,7 @@ function ping(url) {
 }
 
 /**
- * 启动 gateway，返回 { baseUrl, token, child, output() }。
+ * 启动 gateway，返回 { baseUrl, token, child }。
  * 端口随机、只监听回环地址；token 每次启动随机生成，经环境变量交给后端登记。
  */
 async function startGateway({ onExit, onSpawn } = {}) {
@@ -90,7 +90,7 @@ async function startGateway({ onExit, onSpawn } = {}) {
   while (Date.now() < deadline) {
     if (exited) throw new Error(`gateway 启动失败：\n${output.slice(-1200)}`)
     if ((await ping(`${baseUrl}/`)) === 200) {
-      return { baseUrl, token, child, output: () => output }
+      return { baseUrl, token, child }
     }
     await new Promise((r) => setTimeout(r, 300))
   }

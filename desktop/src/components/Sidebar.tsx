@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import type { SessionMeta, TodoItem } from '../lib/api'
 import { useI18n } from '../lib/i18nContext'
 
@@ -34,7 +33,6 @@ interface Props {
 
 export default function Sidebar({ sessions, activeId, todos, onNew, onOpen, onDelete }: Props) {
   const { t } = useI18n()
-  const [hovered, setHovered] = useState('')
 
   return (
     <aside className="sidebar">
@@ -53,8 +51,6 @@ export default function Sidebar({ sessions, activeId, todos, onNew, onOpen, onDe
           <div
             key={s.id}
             className={`session${s.id === activeId ? ' is-active' : ''}`}
-            onMouseEnter={() => setHovered(s.id)}
-            onMouseLeave={() => setHovered('')}
             onClick={() => onOpen(s.id)}
             role="button"
             tabIndex={0}
@@ -64,18 +60,16 @@ export default function Sidebar({ sessions, activeId, todos, onNew, onOpen, onDe
               <span className="session-title">{s.title || t('app.sessionUntitled')}</span>
               <span className="session-time">{stamp(s.created_at)}</span>
             </div>
-            {(hovered === s.id || s.id === activeId) && (
-              <button
-                className="session-del"
-                title={t('app.deleteSession')}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onDelete(s.id)
-                }}
-              >
-                ×
-              </button>
-            )}
+            <button
+              className="session-del"
+              title={t('app.deleteSession')}
+              onClick={(e) => {
+                e.stopPropagation()
+                onDelete(s.id)
+              }}
+            >
+              ×
+            </button>
           </div>
         ))}
       </nav>

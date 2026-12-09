@@ -376,7 +376,10 @@ button {
   flex-shrink: 0;
 }
 
+/* 删除按钮常驻 DOM，靠 CSS 控制显隐：用 React state 记录 hover 会让鼠标
+   每移过一个会话都重渲染整张列表。 */
 .session-del {
+  display: none;
   width: 18px;
   height: 18px;
   line-height: 16px;
@@ -384,6 +387,11 @@ button {
   color: var(--ink-faint);
   font-size: 14px;
   flex-shrink: 0;
+}
+
+.session:hover .session-del,
+.session.is-active .session-del {
+  display: block;
 }
 
 .session-del:hover {

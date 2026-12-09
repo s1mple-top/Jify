@@ -76,10 +76,6 @@ export class Api {
     return this.request<{ sessions: SessionMeta[] }>('/api/sessions')
   }
 
-  createSession() {
-    return this.request<{ id: string; title: string }>('/api/sessions', { method: 'POST' })
-  }
-
   deleteSession(id: string) {
     return this.request<{ ok: boolean }>(`/api/sessions/${id}`, { method: 'DELETE' })
   }

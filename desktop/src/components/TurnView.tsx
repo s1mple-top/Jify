@@ -32,20 +32,14 @@ function Prose({ text, anchor }: { text: string; anchor?: boolean }) {
   )
 }
 
-function ToolPart({
-  part,
-  anchor,
-}: {
-  part: Extract<Part, { kind: 'tool' }>
-  anchor?: boolean
-}) {
+function ToolPart({ part }: { part: Extract<Part, { kind: 'tool' }> }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const result = part.result || ''
   const clipped = result.length > 1200 && !open ? `${result.slice(0, 1200)}\n…` : result
 
   return (
-    <div className={`tool is-${part.status}`} data-anchor={anchor ? '1' : undefined}>
+    <div className={`tool is-${part.status}`}>
       <div className="tool-head">
         <span className="tool-node" aria-hidden />
         <span className="tool-name">{part.name}</span>
@@ -64,16 +58,14 @@ function ToolPart({
 function ThinkingPart({
   part,
   live,
-  anchor,
 }: {
   part: Extract<Part, { kind: 'thinking' }>
   live: boolean
-  anchor?: boolean
 }) {
   const { t } = useI18n()
   const chars = part.text.length
   return (
-    <details className="thinking" open={live} data-anchor={anchor ? '1' : undefined}>
+    <details className="thinking" open={live}>
       <summary>
         {t('thinking.summary')}
         <span className="thinking-meta">{t('thinking.chars', { n: chars })}</span>
@@ -132,25 +124,14 @@ export default function TurnView({
           case 'text':
             return <Prose key={i} text={part.text} anchor={anchor} />
           case 'thinking':
-            return (
-              <ThinkingPart
-                key={i}
-                part={part}
-                live={streaming && i === tail}
-                anchor={anchor}
-              />
-            )
+            return <ThinkingPart key={i} part={part} live={streaming && i === tail} />
           case 'tool':
-            return <ToolPart key={part.id || i} part={part} anchor={anchor} />
+            return <ToolPart key={part.id || i} part={part} />
           case 'diff':
-            return <DiffPart key={i} text={part.text} anchor={anchor} />
+            return <DiffPart key={i} text={part.text} />
           case 'note':
             return (
-              <p
-                key={i}
-                className={`note${part.error ? ' is-error' : ''}`}
-                data-anchor={anchor ? '1' : undefined}
-              >
+              <p key={i} className={`note${part.error ? ' is-error' : ''}`}>
                 {part.text}
               </p>
             )
