@@ -328,6 +328,9 @@ export default function App() {
         // 切回历史会话：把已落库的对话铺回屏幕
         try {
           const { messages } = await api.loadMessages(sid)
+          // 期间用户又切了会话：这条连接已被替换，丢弃结果，否则会把 A 的
+          // 历史写进 B 的画面。
+          if (wsRef.current !== ws) return
           const restored: Turn[] = []
           for (const m of messages) {
             if (m.role !== 'user' && m.role !== 'assistant') continue
@@ -335,9 +338,11 @@ export default function App() {
             if (!text) continue
             restored.push({ id: uid(), role: m.role, parts: [{ kind: 'text', text }] })
           }
-          setTurns(restored)
+          // 期间用户已经在本会话里发出消息：保留屏幕上已有内容。历史回填是
+          // 补历史，不能反过来覆盖刚发出的提问。
+          setTurns((prev) => (prev.length > 0 ? prev : restored))
         } catch {
-          setTurns([])
+          // 回填失败只是没历史铺开，不影响继续对话，保持当前画面
         }
       }
 
@@ -444,6 +449,12 @@ export default function App() {
   }
 
   const deleteSession = async (id: string) => {
+    // 运行中删当前会话会让后端摘掉 session 并 shutdown 掉它的上下文，而本端
+    // 因 busy 无法切走，agent 线程会在已关闭的上下文上继续跑。等本轮收尾再删。
+    if (id === sessionId && busy) {
+      showNotice(t('msg.busyDelete'), true)
+      return
+    }
     await apiRef.current?.deleteSession(id)
     if (id === sessionId) newChat()
     refreshSessions()
