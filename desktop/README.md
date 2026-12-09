@@ -12,6 +12,12 @@ Electron 主进程
 
 后端只监听回环地址，token 每次启动重新生成，只存在于这一个进程的内存里。
 
+渲染层的两道边界：生产页面只允许停在 `dist/` 目录内（`will-navigate` 按
+`file://…/dist/` 前缀放行，不再放行任意 `file://`）；生产构建的 CSP 由
+`vite.config.ts` 的 `jify-csp-prod` 插件写入，收紧为 `script-src 'self'`，
+不含 dev server 来源。开发态仍用 `index.html` 里那份宽松 CSP，因为 React
+Refresh 的 preamble 是内联脚本。
+
 ## 命令
 
 ```bash
@@ -40,7 +46,8 @@ Python 解释器默认取仓库根的 `.venv/bin/python`，可用 `JIFY_PYTHON` 
 
 ## 当前覆盖（M1）
 
-- 会话：列表 / 新建 / 切换（回填历史）/ 删除
+- 会话：列表 / 新建 / 切换（回填历史）/ 删除；当前会话在运行中拒绝删除并回执，
+  避免后端已 shutdown 上下文、本端却因忙无法切走
 - 流式：正文、思考折叠、工具卡片（结果可展开）、diff 逐行红绿
 - 任务清单：`update_todos` 的进度只显示在侧栏底部的「本轮任务」概览（●◐○×），
   对话流里不重复渲染
