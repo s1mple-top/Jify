@@ -18,6 +18,10 @@ Start experiencing Jify — you will love it.
 
 Capabilities: programming / code analysis / vulnerability discovery (black-box & white-box) / CTF / penetration testing — security verification relies on the Docker sandbox.
 
+欢迎全球开发者贡献 PR。
+
+Contributions from developers worldwide are welcome — PRs are always appreciated.
+
 [![Star](https://img.shields.io/github/stars/s1mple-top/Jify?style=social)](https://github.com/s1mple-top/Jify)
 
 
