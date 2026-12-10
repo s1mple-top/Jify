@@ -32,6 +32,10 @@ class ConversationDB:
     # 初始化
     def _init_tables(self) -> None:
         with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
+            # 与 stream 表同库，必须同为 WAL，否则两套连接会在默认的 delete 日志模式下
+            # 互相阻塞（stream 是逐条消息高频写入，db 保存是全量覆盖）。
+            # WAL 是持久在库文件里的属性，只需设置一次。
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     id            TEXT PRIMARY KEY,
@@ -174,11 +178,15 @@ class ConversationDB:
         now = datetime.now().isoformat()
         with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
             # 更新或创建 session
+            # 会话的身份与模型可能在中途变化（换模型、/clear 后重建），
+            # 落库时以本次调用的入参为准，否则 sessions 表会一直停留在首次写入的值。
             conn.execute(
                 "INSERT INTO sessions (id, created_at, ended_at, jify_name, model, message_count) "
                 "VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "ended_at = excluded.ended_at, "
+                "jify_name = excluded.jify_name, "
+                "model = excluded.model, "
                 "message_count = excluded.message_count",
                 (session_id, now, now, jify_name, model, len(messages)),
             )

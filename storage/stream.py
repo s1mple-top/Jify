@@ -26,6 +26,7 @@ Schema:
             created_at, active, compacted)
 """
 
+import contextvars
 import sqlite3
 import logging
 from contextlib import closing
@@ -246,6 +247,25 @@ class StreamStore:
         except sqlite3.Error:
             logger.warning("mark_compacted failed for session %s", session_id, exc_info=True)
 
+    def delete_session(self, session_id: str) -> int:
+        """物理删除某会话在历史流中的全部原文，返回删除行数。
+
+        与 mark_compacted 的区别在于语义：那是「压缩」，只改标记、原文留着备用；
+        这里是「用户主动删除会话」，意图就是彻底扔掉，必须真的删掉。
+        调用方（删除会话接口）负责保证 messages / sessions 同步删除。
+
+        FTS 索引由 stream_fts_ai / stream_fts_ad 等触发器自动同步，
+        无需手工维护索引表。
+        """
+        try:
+            with closing(self._connect()) as conn, conn:
+                cur = conn.execute("DELETE FROM stream WHERE session_id = ?", (session_id,))
+                conn.commit()
+                return cur.rowcount
+        except sqlite3.Error:
+            logger.warning("delete_session failed for session %s", session_id, exc_info=True)
+            return 0
+
     # 检索
 
     @staticmethod
@@ -444,16 +464,23 @@ class StreamStore:
 _stream_instance: Optional[StreamStore] = None
 
 # 当前活跃会话 id（agent_loop 写入，session_search 读取用于默认排除当前会话）
-_current_session: Optional[str] = None
+#
+# 必须是 contextvar 而不是模块级全局：写 stream 的每个会话都会覆盖同一个全局，
+# gateway 多标签页时 A 写完 B 再写，A 调 session_search 排除的就是 B —— 结果是
+# A 检索到自己正在聊的历史，而真正该排掉的 B 反而混进结果。CLI 单会话看不出问题。
+#
+# contextvar 由 _persist_stream 在 agent 线程里 set，工具执行走 _submit_daemon /
+# copy_context 时会一并复制过去，所以工具线程读到的是发起它的那个会话。
+# 未设置（后台任务、无归属调用）时为 None，等价于「不排除任何会话」。
+_current_session: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "jify_current_session", default=None)
 
 
 def set_current_session(session_id: Optional[str]) -> None:
-    global _current_session
-    _current_session = session_id
-
+    _current_session.set(session_id)
 
 def get_current_session() -> Optional[str]:
-    return _current_session
+    return _current_session.get()
 
 
 def get_stream_store(db_path: Optional[Path] = None) -> StreamStore:
