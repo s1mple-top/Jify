@@ -163,7 +163,9 @@ class ToolRegistry:
         else:
             # 审批检查
             if tool.requires_approval:
-                from tools.approval import request_approval, ApprovalBreak
+                from tools.approval import (
+                    request_approval, ApprovalBreak, ApprovalUnavailable,
+                )
                 preview = None
                 if tool.preview_handler:
                     try:
@@ -172,6 +174,15 @@ class ToolRegistry:
                         pass
                 try:
                     approved = request_approval(name, args, preview=preview)
+                except ApprovalUnavailable:
+                    # 后台/无人值守上下文：fail-closed。措辞要和「用户拒绝」区分开，
+                    # 否则模型会以为自己被否决而放弃整个方案。
+                    return json.dumps({
+                        "error": f"工具 '{name}' 需要用户审批，但当前处于后台上下文，"
+                                 f"没有人可以审批，已拒绝执行。请在前台会话中执行该操作，"
+                                 f"或改用不需要审批的工具。",
+                        "approval_unavailable": True,
+                    }, ensure_ascii=False)
                 except ApprovalBreak:
                     return json.dumps({
                         "error": f"Tool '{name}' 被用户中断 (break)。",

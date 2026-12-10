@@ -5,8 +5,9 @@
 
   - event_bus.put 丢弃：后台轮的 token 计数 / 错误提示不该混进前台的流式动画。
   - team.get_output_engine 返回 None：subagent / team 的进度行不渲染到前台。
-  - approval.request_approval 直接放行：后台线程没人读 stdin，等审批只会空转到
-    超时（120s）后被判 break，任务白跑。
+  - approval.request_approval 抛 ApprovalUnavailable：后台线程没有终端可以弹窗，
+    按 fail-closed 拒绝执行，而不是放行。需要审批的工具（patch_file / exec 等）
+    在后台轮里一律不可用，用户需回到前台执行。
 
 contextvars 会随 copy_context 传播进工具线程（_submit_daemon 与流式 fire 路径都
 是这么做的），所以工具内部发起的这些调用同样被收口，不需要逐个工具改。

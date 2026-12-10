@@ -289,7 +289,9 @@ def exec_tool(command: str, workdir: Optional[str] = None,
     # 审批流程
     approved = True
     if needs_approval or is_file_modifying(command):
-        from tools.approval import request_approval, ApprovalBreak
+        from tools.approval import (
+            request_approval, ApprovalBreak, ApprovalUnavailable,
+        )
         try:
             approved = request_approval("exec", {"command": command, "workdir": workdir})
         except ApprovalBreak:
@@ -297,6 +299,18 @@ def exec_tool(command: str, workdir: Optional[str] = None,
                 "error": "exec 被用户中断 (break)。",
                 "approval_break": True,
             })
+        except ApprovalUnavailable:
+            # 后台（/back）等无人值守上下文：没有终端可弹窗，approval.py 按
+            # fail-closed 抛本异常。必须在这里接住 —— 漏到 registry.dispatch 的
+            # 通用 except Exception 会被包成 "Tool 'exec' execution failed: ..."，
+            # 丢掉结构化标记，模型会误以为是命令本身执行失败而去重试。
+            # 文案与 registry 的同类分支保持一致。
+            return json.dumps({
+                "error": "工具 'exec' 需要用户审批，但当前处于后台上下文，"
+                         "没有人可以审批，已拒绝执行。请在前台会话中执行该操作，"
+                         "或改用不需要审批的工具。",
+                "approval_unavailable": True,
+            }, ensure_ascii=False)
         if not approved:
             return json.dumps({
                 "error": "exec 命令被用户拒绝执行，请调整方案。",
