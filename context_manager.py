@@ -30,7 +30,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import List, Optional, Callable
 
-from context_shed import format_tool_calls
+from context_shed import COMPACT_SECTION_SPEC, format_tool_calls
 
 
 @dataclass
@@ -61,11 +61,21 @@ class ContextManager:
 
     # 常量
     INCREMENTAL_COMPRESS_INTERVAL = 4  # 每 N 轮触发一次增量压缩
-    MAX_SESSION_SUMMARY_CHARS = 120000   # session_summary 最大字符数，超限触发 LLM 二次压缩
+    # 摘要总量上限的保守默认值（字符）。真实值由 AgentConfig 按模型窗口派生
+    # 后从构造函数传入；保留默认值是为了让脱离 config 的独立使用（测试、
+    # 脚本）仍能工作。写死在这里的历史原因正是本次修掉的问题：不随窗口缩放
+    # 时，小窗口下摘要自身会超过整个窗口，大窗口下又只占窗口的零头。
+    DEFAULT_MAX_SUMMARY_CHARS = 170000
 
-    def __init__(self, summarizer: Optional[Callable[[str], str]] = None):
+    # 已知限制：max_summary_chars 在构造时取值，之后固定不变。宿主运行时
+    # 切换模型（config.activate_model）不会回头更新它，因此切到窗口更小的
+    # 模型后，_do_compact 的触发判定仍按旧窗口的上限，可能偏大而不触发。
+    def __init__(self, summarizer: Optional[Callable[[str], str]] = None,
+                 max_summary_chars: Optional[int] = None):
         self.session_summary: str = ""
         self.summarizer = summarizer
+        self.max_summary_chars: int = int(
+            max_summary_chars or self.DEFAULT_MAX_SUMMARY_CHARS)
         self._pending_compress: List[TurnRecord] = []  # 尚未折叠进摘要的轮次
         self._skip_pending_once: bool = False  # 兜底整体压缩已含当前轮，下一轮 end_turn 跳过入 pending
         self._summary_lock = threading.Lock()
@@ -129,7 +139,7 @@ class ContextManager:
 
         # 安全兜底：session_summary 超长 → 入队触发二次压缩
         if (self.summarizer
-                and len(self.session_summary) > self.MAX_SESSION_SUMMARY_CHARS):
+                and len(self.session_summary) > self.max_summary_chars):
             self._compress_queue.put(("compact",))
 
     def get_session_summary(self) -> str:
@@ -275,18 +285,22 @@ class ContextManager:
 
         if current_summary:
             prompt = (
-                "以下是之前对话的摘要，请严格保留其全部内容，"
-                "只能追加、不能删除或修改已有摘要中的任何内容：\n\n"
-                f"{current_summary}\n\n"
-                "以下是新的对话轮次，请将其中的用户意图、关键结果、"
-                "主要进展、正在进行还未完成的工作追加整合到摘要末尾：\n\n"
-                f"{new_turns_text}"
+                "以下是之前对话的摘要。请把新轮次的信息并入其中，"
+                "输出一份完整的合并后摘要（不是往末尾追加）。\n"
+                "已有摘要里的关键信息不得丢失，但可以按下面的结构重新组织。\n"
+                "输出必须按下列 9 项结构，顺序不变；某项确实没有内容时写「无」，"
+                "但不得整项省略：\n\n"
+                f"{COMPACT_SECTION_SPEC}\n"
+                f"【已有摘要】\n{current_summary}\n\n"
+                f"【新的对话轮次，需并入上述摘要】\n{new_turns_text}"
             )
         else:
             prompt = (
-                "请总结以下对话轮次中的用户意图、关键结果和主要进展，"
-                "要求尽可能简洁但保留核心：\n\n"
-                f"{new_turns_text}"
+                "请把以下对话轮次压缩成摘要。\n"
+                "输出必须按下列 9 项结构，顺序不变；某项确实没有内容时写「无」，"
+                "但不得整项省略：\n\n"
+                f"{COMPACT_SECTION_SPEC}\n"
+                f"【对话轮次】\n{new_turns_text}"
             )
 
         try:
@@ -318,7 +332,7 @@ class ContextManager:
         with self._summary_lock:
             current = self.session_summary
             version = self._summary_version
-            if len(current) <= self.MAX_SESSION_SUMMARY_CHARS:
+            if len(current) <= self.max_summary_chars:
                 return  # 已被之前的 compact 任务处理过
 
         compressed = self._llm_compress(current)
@@ -353,15 +367,42 @@ class ContextManager:
             if clear_pending:
                 self._pending_compress.clear()
 
+    def adopt_resume(self, summary: str = "", pending: List[TurnRecord] = None) -> None:
+        """resume 后接管历史：回灌旁路摘要 + 登记未压缩轮次。
+
+        为什么需要：摘要正文只存在于消息序列里的那条合成消息中，而 resume 只
+        恢复消息、不恢复内存里的 session_summary。不接管的话，下次折叠会跳过
+        摘要消息（它被当成「压缩产物」而非正文）、同时又取不到 existing summary，
+        新摘要不含旧摘要内容，覆盖替换后旧历史永久丢失。
+
+        登记 pending 的作用：让 get_compress_boundary 指向「第一条未被摘要覆盖的
+        原文」，后续压缩因此走合并路径（旧摘要 + 未压缩原文）而不是零 LLM 的
+        前缀替换 —— 后者会把尚未进摘要的正文直接删掉。
+
+        幂等：已有摘要或已有 pending 时不覆盖，重复调用无害。
+
+        Args:
+            summary: 从序列摘要消息里剥出的纯摘要正文（可为空）
+            pending: 摘要消息之后的原始轮次记录，start_idx 为绝对下标
+        """
+        with self._summary_lock:
+            if summary and not self.session_summary:
+                self.session_summary = summary
+                self._summary_version += 1
+            if pending and not self._pending_compress:
+                self._pending_compress.extend(pending)
+
     def _llm_compress(self, prompt: str) -> str:
         """通过 summarizer 调用 LLM 压缩文本（全量二次压缩，安全兜底用）。"""
         if not self.summarizer:
             return prompt
         try:
             compress_prompt = (
-                "请对以下对话摘要进行二次压缩，去除冗余但保留所有关键信息"
-                "（用户意图、关键结果、主要进展、正在进行还未完成的工作）：\n\n"
-                f"{prompt}"
+                "请对以下对话摘要做二次压缩，去除冗余但保留全部关键信息。\n"
+                "输出必须保持原有 9 项结构，顺序不变；某项确实没有内容时写「无」，"
+                "但不得整项省略：\n\n"
+                f"{COMPACT_SECTION_SPEC}\n"
+                f"【待压缩的摘要】\n{prompt}"
             )
             result = self.summarizer(compress_prompt)
             return result if result else prompt

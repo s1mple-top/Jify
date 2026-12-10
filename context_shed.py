@@ -25,6 +25,29 @@ from datetime import datetime
 # 当成普通正文再次折叠。集中定义，杜绝各处字面量漂移。
 SUMMARY_HEADER = "=== 历史摘要 ==="
 
+# 摘要必须覆盖的维度，按 9 章清单，顺序即输出顺序。
+#
+# 集中定义的理由：主流程压缩、合并压缩、后台增量折叠、二次压缩四条路径都会
+# 产出/改写同一份 session_summary。任何一条不带这个结构，写回时就会把已有
+# 结构打散成流水账。放在这里让四边共用同一份定义，改一处即全局生效。
+#
+# 为什么要列死：不列死时模型会自行裁掉它认为不重要的维度，而被裁掉的恰恰是
+# 「失败过的方案」「用户的原话」「下一步」这三类 —— 它们对压缩当下看起来没
+# 信息量，却正是接手后最易重踩坑、最易跑偏的地方。
+COMPACT_SECTION_SPEC = (
+    "1. 用户的核心请求与意图：按时间顺序列出，含中途改变的要求\n"
+    "2. 关键技术与概念\n"
+    "3. 涉及的文件与代码：文件路径、函数签名、重要代码片段，"
+    "以及这个文件为什么重要\n"
+    "4. 遇到的错误与修复方式，尤其是用户指出做错了并要求改的地方\n"
+    "5. 已解决的问题、仍在排查的问题\n"
+    "6. 用户的所有发言（只列用户角色的轮次，不含工具结果）\n"
+    "7. 待办事项\n"
+    "8. 当前工作：紧接压缩前正在做什么，附文件名与代码片段\n"
+    "9. 下一步：只在确实属于用户最近要求时列出，"
+    "并从最近对话原文引用当时正在做的事，避免后续理解漂移\n"
+)
+
 # 落盘目录（与旧版本 tool_dumps 保持同一位置，便于统一清理）
 TOOL_DUMPS_DIR = os.path.expanduser("~/.jify/tool_dumps")
 
@@ -130,6 +153,37 @@ def _prune_dumps() -> None:
                 pass
     except Exception:
         pass
+
+
+def merge_adjacent_user_messages(api_messages):
+    """把相邻的 user 消息合并成一条，只作用于发往 API 的副本。
+
+    压缩后序列前端是「摘要(user) + 本轮提问(user)」，两条连续 user 在部分
+    网关会被当作非法序列直接 400。合并时补两个换行：两段文本若无分隔会粘成
+    一个词（如「2+2」和「3+3」拼成「2+23+3」）。
+    assistant / tool 消息原样保留，因此 assistant(tool_calls) 与 tool 的配对
+    不受影响。
+
+    返回新列表：调用方仍在用原始 messages 做索引与 usage 锚点统计。
+    """
+    out = []
+    for m in api_messages:
+        prev = out[-1] if out else None
+        if (prev is not None
+                and prev.get("role") == "user"
+                and m.get("role") == "user"
+                and "tool_calls" not in prev
+                and "tool_calls" not in m
+                and "tool_call_id" not in prev
+                and "tool_call_id" not in m):
+            prev["content"] = f"{prev.get('content') or ''}\n\n{m.get('content') or ''}"
+            # user 通常不带推理/思考块，但这层不该假定调用方一定干净
+            for key in ("reasoning_content", "thinking_blocks"):
+                if key in m and key not in prev:
+                    prev[key] = m[key]
+            continue
+        out.append(dict(m))
+    return out
 
 
 def _wrap(tool_name: str, original_len: int, path: str,
@@ -272,7 +326,10 @@ def serialize_for_summary(messages) -> str:
 
 
 def shed_tool_results(messages, start: int, end: int, ratio: float,
-                      session_id=None, notify=None) -> tuple:
+                      session_id=None, notify=None, keep_recent: int = 0,
+                      min_saved_ratio: float = 0.0,
+                      min_candidates: int = 0,
+                      min_saved_tokens: int = 0) -> tuple:
     """把 [start, end) 区间内的工具结果按体积降序清理指定比例（零 LLM 调用）。
 
     挑选策略按体积而非时间：同样清掉 50% 的条目，清最大的那批能腾出最多
@@ -288,6 +345,15 @@ def shed_tool_results(messages, start: int, end: int, ratio: float,
         ratio: 清理候选的比例。1.0 表示全清；0.5 表示按体积降序取一半
         session_id: 有值时把被清消息标记到 stream 表
         notify: 可选回调 (str) -> None
+        keep_recent: 按出现顺序保留最近 N 条候选不碰。它们构成模型当前的
+            工作现场，清掉会让下一步重复调用同一工具。0 表示不额外保护
+        min_saved_ratio: 收益门槛。节省量低于全量消息体积的该比例就整体
+            放弃 —— 清空会改写前缀、作废远端缓存，省得太少是净亏
+        min_candidates: 条数门槛。可清候选不足此数时不动手，避免每迭代
+            清一两条导致前缀被反复改写
+        min_saved_tokens: 绝对收益门槛（token）。节省量不足此数则整体放弃。
+            取代按比例/条数判定：贴近窗口上限时清一两条也是划算的，
+            而比例门槛在小候选集上会直接拒掉这类清理
 
     Returns:
         (changed, saved_chars)
@@ -324,15 +390,29 @@ def shed_tool_results(messages, start: int, end: int, ratio: float,
     if not candidates:
         return False, 0
 
-    candidates.sort(key=lambda x: -x[1])  # 体积降序：先清最大的
-    if ratio >= 1.0:
-        picked = candidates
-    else:
-        taken = max(1, math.ceil(len(candidates) * ratio))
-        picked = candidates[:taken]
+    # 条数门槛：攒够一批才动手，避免每迭代清一两条导致前缀被反复改写
+    if len(candidates) < min_candidates:
+        return False, 0
 
+    # 保留最近 N 条：candidates 是按消息顺序 append 的，尾部即最新的工作现场
+    pool = candidates
+    if keep_recent > 0:
+        keep_ids = {idx for idx, _ in candidates[-keep_recent:]}
+        pool = [(i, l) for i, l in candidates if i not in keep_ids]
+    if not pool:
+        return False, 0
+
+    pool.sort(key=lambda x: -x[1])  # 体积降序：先清最大的
+    if ratio >= 1.0:
+        picked = pool
+    else:
+        taken = max(1, math.ceil(len(pool) * ratio))
+        picked = pool[:taken]
+
+    # 先试算：占位符写入不可逆，收益不够门槛就一条都不改
+    plan = []
     saved = 0
-    shed_ids = []
+    saved_bytes = 0
     for idx, ln in picked:
         m = messages[idx]
         name = name_by_id.get(_get_tool_call_id(m), "tool")
@@ -340,14 +420,31 @@ def shed_tool_results(messages, start: int, end: int, ratio: float,
         gain = ln - len(placeholder)
         if gain <= 0:
             continue
-        _set_content(m, placeholder)
+        plan.append((idx, placeholder, gain))
         saved += gain
+        # token 门槛按字节换算（与 estimate_tokens 口径一致），
+        # 中文 1 字 3 字节，用字符数会把它低估到 1/3
+        raw = _get_content(m) or ""
+        gain_bytes = (len(raw.encode("utf-8"))
+                      - len(placeholder.encode("utf-8")))
+        saved_bytes += max(0, gain_bytes)
+
+    if not plan or saved <= 0:
+        return False, 0
+    if min_saved_tokens > 0 and (saved_bytes + 3) // 4 < min_saved_tokens:
+        return False, 0
+    if min_saved_ratio > 0:
+        total = sum(len(str(x)) for x in messages)
+        if total > 0 and saved < total * min_saved_ratio:
+            return False, 0
+
+    shed_ids = []
+    for idx, placeholder, _gain in plan:
+        m = messages[idx]
+        _set_content(m, placeholder)
         sid = getattr(m, "_stream_id", None)
         if sid:
             shed_ids.append(sid)
-
-    if saved <= 0:
-        return False, 0
 
     # 活上下文已无原文，标记 compacted=1（原文仍在 stream 表，可检索）
     if shed_ids and session_id:
@@ -359,7 +456,7 @@ def shed_tool_results(messages, start: int, end: int, ratio: float,
 
     if notify:
         notify(
-            f"[compact] 已清理 {len(picked)} 条工具结果（按体积降序），"
+            f"[compact] 已清理 {len(plan)} 条工具结果（按体积降序），"
             f"节省约 {saved} 字符（原文可 session_search 召回）"
         )
     return True, saved

@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Union
 from tools.registry import registry, _subagent_whitelist
 from tools.call_context import is_cancelled
 from context_shed import (compress_with_shedding, estimate_tokens,
+                          merge_adjacent_user_messages,
                           persist_large_result, serialize_for_summary,
                           SUMMARY_HEADER)
 
@@ -793,7 +794,7 @@ class SubagentRunner:
                 while True:
                     try:
                         raw_response = self.model_client.chat(
-                            messages=messages,
+                            messages=merge_adjacent_user_messages(messages),
                             tool_schemas=whitelist_schemas,
                             model=self.config.model,
                             stream=True,
