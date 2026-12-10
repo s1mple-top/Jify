@@ -17,6 +17,7 @@
 
 import contextvars
 import threading
+import time
 from typing import Any, Callable, List, Optional, Tuple
 
 
@@ -41,6 +42,20 @@ class CallContext:
         # 与 killer 分开：killer 杀资源（强制、立即），cancel_event 通知线程（协作、下一个检查点生效）。
         # 允许外部注入：跨线程场景（team worker）需要与调用方共用同一个 Event。
         self.cancel_event = cancel_event or threading.Event()
+        # 本次调用累计花在等人审批上的秒数。
+        #
+        # 外层 deadline 从提交时刻起算，而审批是「等人」不是「工具在跑」：
+        # 用户逐个确认多个工具时，排在后面的会白白消耗预算，明明仍处于合法
+        # 等待状态却被外层判成工具超时。外层据此把这段时间加回去。
+        #
+        # 只记录、不判断：审批自己另有预算（tools.approval 的 timeout），
+        # 这里纯粹是给外层超时做补偿，避免两层语义打架。
+        self.approval_wait = 0.0
+        self._approval_wait_lock = threading.Lock()
+        # 当前是否正卡在审批里（未返回）。排队等渲染时也算在途：
+        # 只靠返回后累计的话，在途期间 effective_deadline 看不到这段耗时，
+        # 外层仍会提前把它判超时。effective_deadline 会把这个在途时长算进去。
+        self._approval_pending_since: Optional[float] = None
         # 调用方身份标签（worker_id / task_scope 等）。工具无法从 arguments
         # 可靠得知「是谁在调用」，而有些工具（如攻击图定位、评分留痕）必须知道。
         # 由执行层在创建上下文时写入，工具只读。
@@ -94,6 +109,37 @@ class CallContext:
         """
         self.cancel_event.set()
         self.kill_all()
+
+    def begin_approval(self) -> None:
+        """标记「开始等审批」。嵌套调用只记最外层一次。"""
+        with self._approval_wait_lock:
+            if self._approval_pending_since is None:
+                self._approval_pending_since = time.monotonic()
+
+    def end_approval(self) -> None:
+        """标记「审批结束」，把这段耗时并入累计值。"""
+        with self._approval_wait_lock:
+            started = self._approval_pending_since
+            if started is not None:
+                self.approval_wait += max(0.0, time.monotonic() - started)
+                self._approval_pending_since = None
+
+    def effective_deadline(self, base_deadline: float) -> float:
+        """把审批等待时长补偿到 deadline 上。
+
+        外层超时的语义是「工具本身最多跑这么久」，等人审批不是工具在跑，
+        因此这段时间要加回去。未发生审批时返回值与入参相同。
+
+        在途审批（还在等渲染 / 等回填）也计入：否则排队中的工具在外层看来
+        一直没进展，会先被外层判超时，等不到自己的审批预算。
+        """
+        now = time.monotonic()
+        with self._approval_wait_lock:
+            waited = self.approval_wait
+            since = self._approval_pending_since
+        if since is not None:
+            waited += max(0.0, now - since)
+        return base_deadline + waited
 
     def summary(self) -> Optional[str]:
         """把清理结果压成一句给人/模型看的话；无登记资源时返回 None。"""
