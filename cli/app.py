@@ -993,6 +993,11 @@ def _bg_toolbar():
 # main_loop 据此发起事件驱动轮（不渲染用户气泡，只渲染模型回复）。
 _BG_WAKE = object()
 
+# 审批唤醒哨兵：prompt 存活期间出现待审批请求，需要主线程退出 prompt、
+# 独占终端渲染面板再回到输入框。与 _BG_WAKE 分开是因为处理方式不同 ——
+# 审批只渲染一次面板，不发起模型轮次。
+_APPROVAL_WAKE = object()
+
 # 唤醒宽限期：本次 prompt 期间 buffer 有过文字即视为「用户在组织输入」，
 # 删空后 _WAKE_GRACE 秒内仍不抢占；超过宽限期（人走开了）恢复可唤醒。
 _prompt_had_text = False
@@ -1055,6 +1060,11 @@ def _bg_wake_watcher(app) -> None:
         # 打过字且仍在宽限期内（含打字期间事件已到达的情形）：等用户提交
         if _prompt_had_text and time.monotonic() < _wake_after:
             return
+        # 审批优先于后台事件：它会阻塞工具线程，尽快让主线程接管终端处理
+        from tools.approval import has_pending_approval
+        if has_pending_approval():
+            app.exit(result=_APPROVAL_WAKE)
+            return
         if _has_bg_events():
             app.exit(result=_BG_WAKE)
     except Exception:
@@ -1099,6 +1109,14 @@ def read_input(prompt: str = "> "):
     # 进入 prompt 时状态不会中途「从无到有」，所以只需在进入前判断一次：
     # 有任务（运行中或待取事件）才挂 toolbar + 定时重绘，否则完全走原始布局。
     need_toolbar = _bg_toolbar() is not None
+    # 有待审批时也必须挂 toolbar：审批要靠 refresh_interval 驱动的
+    # _bg_wake_watcher 才能唤醒主线程退出 prompt 去渲染
+    if not need_toolbar:
+        try:
+            from tools.approval import has_pending_approval
+            need_toolbar = has_pending_approval()
+        except Exception:
+            need_toolbar = False
     try:
         if need_toolbar:
             return _cli_session.prompt(prompt, wrap_lines=True,
@@ -1157,6 +1175,50 @@ def _flush_bg_chat_prints(agent_cli: "JifyCLI") -> bool:
         # 每个事件各打一条，多条同时完成时不会糊成一段。
         divider()
     return True
+
+
+def _cli_approval_renderer(req: dict) -> str:
+    """主线程渲染一个审批请求并读取用户选择。
+
+    由 tools.approval.service_pending_approval 调用，调用时已保证：
+    当前是主线程，且它此刻独占终端（rich Live 已停或本就未启动、
+    prompt_toolkit 已退出）。工具线程永远不经过这里。
+
+    Returns:
+        "approve" / "reject" / "break"
+    """
+    from tools.approval import (
+        _render_approval_panel, _read_approval_choice,
+        ApprovalBreak, _engine, pending_approval_count,
+    )
+
+    engine = _engine
+    # 只在 Live 原本活跃时才恢复它：prompt 期间 Live 必然已停，
+    # 贸然 restart_live 会凭空在 prompt 之上开一个 Live，又把终端搞乱。
+    was_live = bool(getattr(engine, "_live_active", False)) if engine is not None else False
+    if was_live:
+        engine.stop_live()
+    try:
+        # 排除掉当前这一个，只报后面还在排队的人数（与原 consumer 的 qsize 语义一致）
+        _render_approval_panel(req, queue_len=pending_approval_count())
+        # 略短于工具线程的 f.result(timeout)：让渲染侧先超时返回，
+        # 避免工具线程已经放弃、主线程还卡在读键盘上。
+        total = float(req.get("timeout") or 120.0)
+        try:
+            approved = _read_approval_choice(req.get("tool_name", ""),
+                                             timeout=max(1.0, total - 0.5))
+        except ApprovalBreak:
+            return "break"
+        return "approve" if approved else "reject"
+    finally:
+        if was_live:
+            engine.restart_live()
+
+
+def _install_cli_approval_renderer() -> None:
+    """把主线程渲染器注册进审批模块（CLI 启动时调用一次）。"""
+    from tools.approval import set_cli_renderer
+    set_cli_renderer(_cli_approval_renderer)
 
 
 def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
@@ -1413,6 +1475,10 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
     # 启动 JifyP 协议后台监听output展示
     agent_cli.cli_console.start_p2p_listener()
 
+    # 注册主线程审批渲染器：此后 CLI 的审批面板只会由主线程在独占终端时渲染，
+    # 工具线程不再直接写终端（避免与 prompt_toolkit / rich Live 抢屏）。
+    _install_cli_approval_renderer()
+
     # REPL
     _conversation_saved = False  # 防止 finally 重复保存
     _back_pending = False  # /back 已输入、等待下一条 prompt
@@ -1428,6 +1494,10 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
 
             # 自进化 Skill 审批弹窗
             pending = agent_cli.evolution.get_pending_skills()
+            # skill 提示被唤醒打断时暂存哨兵，交给下方主循环统一处理。
+            # 不能就地 continue：skill 列表还没选，而唤醒事件未经主循环消费，
+            # 下一次 read_input 会立刻再次唤醒，表现为列表被无限重复打印。
+            _early_wake = None
             if pending:
                 console.print()
                 meta("  [自进化] 检测到可沉淀的工作流模式：")
@@ -1447,24 +1517,42 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                 agent_cli.cli_console.prepare_for_input()
                 choice = read_input("  skill >     ")
                 agent_cli.cli_console.set_input_active(False)
-
-                choice = choice.strip().lower()
-                if choice == "a":
-                    for s in pending:
-                        agent_cli.evolution.approve_skill(s.name)
-                    meta(f"  ✓ 已沉淀 {len(pending)} 个 skill")
-                elif choice == "r":
-                    for s in pending:
-                        agent_cli.evolution.reject_skill(s.name)
-                    meta(f"  ✗ 已拒绝 {len(pending)} 个 skill")
+                if not isinstance(choice, str):
+                    # 非字符串 = 审批 / 后台事件唤醒。skill 提示尚未作答，这里不处理，
+                    # 把哨兵交给下方主循环（那里才有消费事件的逻辑）。
+                    _early_wake = choice
                 else:
-                    meta("  ⏳ 已推迟，下次对话前会再次提醒")
-                divider()
+                    choice = choice.strip().lower()
+                    if choice == "a":
+                        for s in pending:
+                            agent_cli.evolution.approve_skill(s.name)
+                        meta(f"  ✓ 已沉淀 {len(pending)} 个 skill")
+                    elif choice == "r":
+                        for s in pending:
+                            agent_cli.evolution.reject_skill(s.name)
+                        meta(f"  ✗ 已拒绝 {len(pending)} 个 skill")
+                    else:
+                        meta("  ⏳ 已推迟，下次对话前会再次提醒")
+                    divider()
 
-            agent_cli.cli_console.set_input_active(True)
-            agent_cli.cli_console.prepare_for_input()
-            user_input = read_input("> ")
-            agent_cli.cli_console.set_input_active(False)
+            if _early_wake is not None:
+                # 直接复用哨兵，跳过本次输入：下方分支会处理审批或消费后台事件
+                user_input = _early_wake
+            else:
+                agent_cli.cli_console.set_input_active(True)
+                agent_cli.cli_console.prepare_for_input()
+                user_input = read_input("> ")
+                agent_cli.cli_console.set_input_active(False)
+
+            # 审批唤醒：prompt 已退出，此刻主线程独占终端，可以安全渲染面板。
+            # 处理完一个就回到输入框；队列里若还有，下一次 read_input 会立刻
+            # 再次被 _bg_wake_watcher 唤醒，逐个处理。
+            if user_input is _APPROVAL_WAKE:
+                from tools.approval import service_pending_approval, clear_break
+                if service_pending_approval() == "break":
+                    # 此刻没有在跑的 agent loop 可供中断，别让标记影响下一轮
+                    clear_break()
+                continue
 
             # 空闲唤醒：后台命令完成且输入框为空。不渲染用户气泡（model-only），
             # 只发起一轮事件驱动的 chat，用户看到的是模型回复多了一段。
@@ -1503,6 +1591,12 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
 
                 if cmd == "exit":
                     divider()
+                    # 退出前把在途审批判为中断，否则等审批的工具线程会一直挂到超时
+                    try:
+                        from tools.approval import cancel_pending_approvals
+                        cancel_pending_approvals()
+                    except Exception:
+                        pass
                     session_id = agent_cli.agent.save_conversation()
                     _conversation_saved = True
                     if session_id:
@@ -1513,6 +1607,12 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                     break
                 elif cmd == "clear":
                     console.clear()
+                    # 清空前把在途审批判为中断：/clear 之后不会再有人渲染它们
+                    try:
+                        from tools.approval import cancel_pending_approvals
+                        cancel_pending_approvals()
+                    except Exception:
+                        pass
                     agent_cli.agent.clear_history()
                     meta("  对话历史已清除")
                     divider()
@@ -1776,6 +1876,9 @@ def single_turn(user_input: str, think_stream: bool = False, safe_exec: bool = F
     单轮快速提问模式（python cli.py -q "你好"）
     """
     agent_cli = JifyCLI(think_stream, safe_exec, show_think, no_approve)
+
+    # 单轮模式同样需要主线程审批渲染器，否则工具审批会一直等到超时
+    _install_cli_approval_renderer()
 
     console.print()
     meta(f"Jify · {datetime.now().strftime('%H:%M')}")

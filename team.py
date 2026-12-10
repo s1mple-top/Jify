@@ -154,6 +154,10 @@ class TeamTask:
     # 必须在派发时取，不能等到结算：结算发生在 worker 返回之后，
     # 那时再取 now 会把 worker 刚写的证据文件判成「早于本次任务」。
     tree_since: float = 0.0
+    # 审批归属（会话 id）。与 cancel_event 同因：worker 是裸线程，拿不到
+    # leader 侧的 contextvars，必须把派发时的归属显式带过来，否则 gateway
+    # 多标签页同时跑 team 时，A 会话 worker 的审批弹窗会串到 B 会话。
+    approval_owner: Optional[str] = None
 
     @property
     def is_terminal(self) -> bool:
@@ -1269,6 +1273,14 @@ class TeamWorker:
         """
         task.status = "pending"
         task.worker_id = self.worker_id
+        # 审批归属在派发侧捕获：submit 由 leader 线程（或其工具线程）调用，
+        # 那里仍带着当前会话的 contextvars；worker 线程本身拿不到。
+        if task.approval_owner is None:
+            try:
+                from tools.approval import get_approval_owner
+                task.approval_owner = get_approval_owner()
+            except Exception:
+                pass
         future: Future = Future()
 
         self._task_queue.put((task, future))
@@ -1468,6 +1480,11 @@ class TeamWorker:
         # 结构化终态回传口：runner 在 finally 里写入 {limit_hit, iterations}，
         # 供下面区分「模型自己收敛」与「打满上限被动退出」。
         run_meta: Dict = {}
+        # 把派发侧捕获的审批归属挂到本线程，本轮结束必须复位：
+        # worker 是长驻线程，残留的归属会让下一个任务（可能来自别的会话）
+        # 的审批继续弹给上一个会话。
+        from tools.approval import set_approval_owner, reset_approval_owner
+        _owner_token = set_approval_owner(task.approval_owner)
         try:
             result = runner.run(
                 task=task.content,
@@ -1524,6 +1541,8 @@ class TeamWorker:
             self._last_active_at = time.monotonic()
             # 摘掉本任务的调用上下文，避免残留到下一个任务的线程里
             reset_call_context(ctx_token)
+            # 同理复位审批归属：worker 线程会跨任务复用，留着会串到别的会话
+            reset_approval_owner(_owner_token)
             task.call_ctx = None
             # 本轮已产出终态：切到 "next"，之后到达的黑板记录不再并入本轮。
             # 下一轮开始时据此丢弃上一轮的尾巴（见 _execute 开头）。

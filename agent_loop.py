@@ -477,7 +477,7 @@ def _await_tool(future, call_ctx, interrupt_event, timeout: float):
         concurrent.futures.TimeoutError: 等满 timeout 仍未完成。
         其他异常: 工具自身抛出的异常，原样上抛。
     """
-    from tools.approval import break_requested
+    from tools.approval import break_requested, service_pending_approval
 
     deadline = time.time() + timeout
     while True:
@@ -487,7 +487,12 @@ def _await_tool(future, call_ctx, interrupt_event, timeout: float):
                 or break_requested.is_set()):
             call_ctx.cancel()
             return _TOOL_INTERRUPTED
-        remaining = deadline - time.time()
+        # 趁等待工具的空档服务审批：工具线程只登记请求，渲染必须由主线程做，
+        # 而主线程此刻正停在这个轮询循环里，是唯一能安全占用终端的位置。
+        service_pending_approval()
+        # 审批等待不计入工具执行预算：等人按回车不是工具在跑，这段时长已记在
+        # call_ctx 上（见 request_approval），此处把 deadline 相应后移。
+        remaining = call_ctx.effective_deadline(deadline) - time.time()
         if remaining <= 0:
             raise concurrent.futures.TimeoutError()
         # 用 wait() 而不是 future.result(timeout)：3.11+ 起
@@ -1554,7 +1559,7 @@ class AgentLoop:
 
         线程无法强杀，工具可能仍在后台跑完，故超时结果里提示副作用可能已发生。
         """
-        from tools.approval import break_requested
+        from tools.approval import break_requested, service_pending_approval
 
         results: List[Optional[ToolCall]] = [None] * len(tool_calls)
         # 已放弃的调用：超时后由外层写入超时结果，工具线程的晚到回写必须被丢弃，
@@ -1627,10 +1632,16 @@ class AgentLoop:
                         f.cancel()
                     break
                 now = time.time()
-                # 尚未完成的工具全部超时，才结束等待
-                if all(now >= deadlines[i] for i in pending):
+                # 尚未完成的工具全部超时，才结束等待。
+                # deadline 要扣除审批等待：等人按回车不是工具在跑，这段时长
+                # 已记在各自 CallContext 上（见 request_approval），此处补偿回去，
+                # 否则多个工具逐个审批时排在后面的会被误判成工具超时。
+                if all(now >= ctxs[i].effective_deadline(deadlines[i]) for i in pending):
                     break
-                wait_for = min(deadlines[i] - now for i in pending)
+                # 等待期间服务审批：主线程是唯一能安全占用终端的一方
+                service_pending_approval()
+                wait_for = min(ctxs[i].effective_deadline(deadlines[i]) - now
+                               for i in pending)
                 concurrent.futures.wait(futures, timeout=min(0.2, max(wait_for, 0.01)))
         except BaseException:
             # Ctrl+C 会从这里的等待直接抛出，栈展开后走不到下方的 cancel 逻辑，

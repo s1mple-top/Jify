@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import queue
 import random
@@ -367,7 +368,19 @@ class CLIConsole(BaseStreamConsumer):
         from agent_loop import _tool_timeout_result
 
         try:
-            raw = future.result(timeout=timeout)
+            # 分片等待而非 future.result(timeout)：主线程在这里等工具跑完，
+            # 正好可以顺带服务审批请求——审批的渲染必须由主线程做。
+            deadline = time.monotonic() + timeout
+            while True:
+                from tools.approval import service_pending_approval
+                service_pending_approval()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                done, _ = concurrent.futures.wait([future], timeout=min(0.2, remaining))
+                if done:
+                    break
+            raw = future.result()
         except Exception as e:
             _err_name = tc_names.get(tc_id, "")
             _err_args = tc_args.get(tc_id, {})
