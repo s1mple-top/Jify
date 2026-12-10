@@ -543,6 +543,23 @@ export default function App() {
           break
         }
 
+        case 'reload': {
+          const api = apiRef.current
+          if (!api) return
+          if (busy) return showNotice(t('msg.busyReload'), true)
+          try {
+            const res = await api.reloadConfig()
+            // 模型列表可能变了，同步顶部选择栏，否则切换栏仍显示旧模型
+            setModels(res.models || [])
+            showNotice(
+              t('msg.configReloaded', { model: res.model, provider: res.provider, count: String(res.updated) }),
+            )
+          } catch (err) {
+            showNotice(t('msg.reloadFailed', { err: err instanceof Error ? err.message : String(err) }), true)
+          }
+          break
+        }
+
         case 'prompt': {
           const prompt = PROMPT_COMMANDS[name]
           if (!prompt) return showNotice(t('msg.noPrompt', { name }), true)

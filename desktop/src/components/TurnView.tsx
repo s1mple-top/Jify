@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { Part, Turn } from '../lib/api'
 import { renderMarkdown } from '../lib/markdown'
 import { useI18n } from '../lib/i18nContext'
@@ -75,7 +75,7 @@ function ThinkingPart({
   )
 }
 
-export default function TurnView({
+function TurnView({
   turn,
   streaming,
   anchorLast = false,
@@ -143,3 +143,8 @@ export default function TurnView({
     </div>
   )
 }
+
+// 流式时每个 chunk 都会 setTurns，但只有最后一条 turn 的对象引用会变；
+// 历史 turn 的 turn / streaming / anchorLast 三个 prop 全部稳定，memo 让它们
+// 整轮跳过 render 与 DOM reconcile，长对话下每次吐字的成本从 O(轮数) 降到 O(1)。
+export default memo(TurnView)

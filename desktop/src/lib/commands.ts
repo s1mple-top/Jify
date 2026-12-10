@@ -2,7 +2,7 @@
  * 斜杠命令表。name 是协议，不翻译；label 走 i18n 的 cmd.<name>.label。
  *
  * 只收录桌面端能真正执行的命令。命令一旦被识别就不会发给模型，
- * 所以后端不支持的（/approve、/refresh_config、/back、/exit）不列出，
+ * 所以后端不支持的（/approve、/back、/exit）不列出，
  * 避免用户以为已经生效。未知命令会明确回执，不会当作普通提问送出。
  */
 
@@ -10,7 +10,7 @@ export interface SlashCommand {
   name: string
   /** 是否需要参数（决定补全后是否补一个空格） */
   arg?: 'model' | 'session' | 'none'
-  run: 'clear' | 'new' | 'model' | 'resume' | 'sessions' | 'skill' | 'help' | 'prompt'
+  run: 'clear' | 'new' | 'model' | 'resume' | 'sessions' | 'skill' | 'help' | 'prompt' | 'reload'
 }
 
 export const SLASH_COMMANDS: SlashCommand[] = [
@@ -21,6 +21,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'sessions', arg: 'none', run: 'sessions' },
   { name: 'resume', arg: 'session', run: 'resume' },
   { name: 'skill', arg: 'none', run: 'skill' },
+  { name: 'refresh_config', arg: 'none', run: 'reload' },
   { name: 'jify', arg: 'none', run: 'prompt' },
   { name: 'learn', arg: 'none', run: 'prompt' },
 ]

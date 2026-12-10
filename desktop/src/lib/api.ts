@@ -90,6 +90,14 @@ export class Api {
     return this.request<{ skills: { name: string; description: string }[] }>('/api/skills')
   }
 
+  /** 重新读取 config.yaml 并原地更新运行中的配置（对应 CLI 的 /refresh_config） */
+  reloadConfig() {
+    return this.request<{ ok: boolean; updated: number; model: string; provider: string; models: string[] }>(
+      '/api/config/reload',
+      { method: 'POST' },
+    )
+  }
+
   wsUrl(sessionId?: string) {
     const host = this.baseUrl.replace(/^http/, 'ws')
     const params = new URLSearchParams({ token: this.token })

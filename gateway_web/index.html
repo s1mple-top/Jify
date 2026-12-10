@@ -795,6 +795,7 @@ body {
     <div class="config-form" id="config-form"></div>
     <div style="margin-top:16px;">
       <button class="config-save-btn" id="config-save-btn" onclick="saveConfig()">保存配置</button>
+      <button class="config-save-btn" id="config-reload-btn" onclick="reloadConfig()" style="margin-left:8px;background:#6b7280;">重新加载</button>
       <span class="config-save-msg" id="config-save-msg"></span>
     </div>
   </div>
@@ -882,19 +883,22 @@ body {
     });
 
   // 加载配置
-  fetch('/api/config?token=' + encodeURIComponent(token))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      configData = data.config || {};
-      var summary = document.getElementById('config-summary');
-      var provider = configData.provider || '-';
-      var model = configData.model || '-';
-      summary.textContent = provider + ' / ' + model;
-      renderConfigPanel();
-    })
-    .catch(function() {
-      document.getElementById('config-summary').textContent = '加载失败';
-    });
+  function loadConfigPanel() {
+    fetch('/api/config?token=' + encodeURIComponent(token))
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        configData = data.config || {};
+        var summary = document.getElementById('config-summary');
+        var provider = configData.provider || '-';
+        var model = configData.model || '-';
+        summary.textContent = provider + ' / ' + model;
+        renderConfigPanel();
+      })
+      .catch(function() {
+        document.getElementById('config-summary').textContent = '加载失败';
+      });
+  }
+  loadConfigPanel();
 
   window.logout = function() {
     var xhr = new XMLHttpRequest();
@@ -1034,7 +1038,7 @@ body {
     .then(function(r) { return r.json(); })
     .then(function(data) {
       if (data.ok) {
-        msg.textContent = '已保存，重启 Gateway 生效';
+        msg.textContent = '已保存，点击「重新加载」可立即生效';
         msg.style.color = '#16a34a';
         // 刷新本地缓存
         Object.keys(payload).forEach(function(k) { configData[k] = payload[k]; });
@@ -1050,6 +1054,38 @@ body {
     .finally(function() {
       btn.disabled = false;
       btn.textContent = '保存配置';
+    });
+  };
+
+  // 重新读取 config.yaml 并原地更新运行中的配置（对应 CLI 的 /refresh_config）
+  window.reloadConfig = function() {
+    var btn = document.getElementById('config-reload-btn');
+    var msg = document.getElementById('config-save-msg');
+    btn.disabled = true;
+    btn.textContent = '加载中...';
+    msg.textContent = '';
+
+    fetch('/api/config/reload?token=' + encodeURIComponent(token), { method: 'POST' })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      if (data.ok) {
+        msg.textContent = '已重载：' + data.provider + ' / ' + data.model +
+                          '（' + data.updated + ' 个会话已更新）';
+        msg.style.color = '#16a34a';
+        // 配置可能改了模型列表与账号信息，整块重新拉一次，避免面板显示旧值
+        loadConfigPanel();
+      } else {
+        msg.textContent = data.detail || data.message || '重载失败';
+        msg.style.color = '#dc2626';
+      }
+    })
+    .catch(function() {
+      msg.textContent = '网络错误';
+      msg.style.color = '#dc2626';
+    })
+    .finally(function() {
+      btn.disabled = false;
+      btn.textContent = '重新加载';
     });
   };
 

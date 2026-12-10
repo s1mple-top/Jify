@@ -1060,7 +1060,34 @@ button {
   color: var(--ink);
 }
 
+/* 审批目标：目录与文件名分开渲染。目录可被省略号截断，文件名始终完整可见，
+   避免长路径把用户最关心的那一截吃掉。 */
+.seal-target {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.seal-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-faint);
+}
+
+.seal-name {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--ink-soft);
+}
+
 .seal-note {
+  flex-shrink: 0;
   font-size: 11.5px;
   color: var(--ink-faint);
 }
