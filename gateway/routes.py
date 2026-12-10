@@ -82,11 +82,28 @@ if _desktop_token:
     register_token(_desktop_token, username="admin", user_id="admin")
 
 # 插件加载（启动时一次性加载，注册到全局 registry）
+#
+# _gw_config 必须先有模块级兜底：它原先只在 try 内赋值，config.yaml 解析失败时
+# 变量从未被创建，而模块仍能导入成功。之后 _create_session 的 deepcopy、
+# api_reload_config 的 global 赋值全都会抛 NameError —— 且用户把 YAML 改好再点
+# 「重新加载」也一样炸，没有任何恢复出口。给一份默认配置起步，坏 YAML 只降级
+# 不崩，修好配置后 reload 即可原地恢复。
+_gw_config: AgentConfig = AgentConfig()
 try:
     _gw_config = AgentConfig.load_from_yaml()
+except Exception:
+    # 配置读不出来不能让网关起不来：用默认配置继续，用户修好 config.yaml 后
+    # 走 POST /api/config/reload 原地恢复。
+    logger.warning("gateway config load failed, falling back to defaults",
+                   exc_info=True)
+
+# 插件加载单独一段：插件目录/单个插件出错不该把配置也一起拖下水，
+# 反过来配置坏了也不该让插件完全不加载（目录走默认值即可）。
+try:
     _plugin_loader = PluginLoader(plugins_dir=_gw_config.plugins_dir)
     _plugin_loader.load_all(enabled_only=_gw_config.enabled_plugins)
 except Exception:
+    logger.warning("gateway plugin load failed", exc_info=True)
     _plugin_loader = None
 
 # MCP 加载（后台线程：逐个 server 建连可能耗时数十秒，不能阻塞 uvicorn 启动）。
@@ -176,6 +193,12 @@ def _flush_evicted(evicted: list) -> None:
             s.agent.save_conversation()
         except Exception:
             logger.warning("evict save failed: %s", s.session_id, exc_info=True)
+        # 会话已离开内存，不会再有 drain_loop 为本会话轮询审批；
+        # 不清掉在途请求，工具线程要空等到 120s 超时才收到 ApprovalBreak。
+        try:
+            _approval_bridge.purge(s.session_id)
+        except Exception:
+            logger.debug("evict purge approval failed: %s", s.session_id, exc_info=True)
         # 放在保存之后：shutdown 只投哨兵不阻塞，但保存必须先生效
         s.agent.ctx.shutdown()
 
@@ -202,7 +225,11 @@ def _start_sweeper() -> None:
 
 
 def _create_session(user_id: str, session_id: Optional[str] = None) -> GatewaySession:
-    config = AgentConfig.load_from_yaml()
+    # 从模块级配置深拷贝出本会话独享的一份：共享同一对象会让某个标签页切换模型时
+    # 连带改掉其他会话的模型。深拷贝避免每建会话都重新解析 YAML（含磁盘 IO）。
+    # 配置文件的手工改动需经 /api/config/reload 生效，与 CLI 的 /refresh_config 一致。
+    import copy
+    config = copy.deepcopy(_gw_config)
     agent = AgentLoop(agent_config=config)
     _ensure_team_initialized(agent, config)
     restored = None
@@ -502,6 +529,70 @@ async def api_save_config(req: ConfigUpdateRequest, user_id: str = Depends(_requ
     return {"ok": True, "message": "配置已保存，重启 Gateway 生效"}
 
 
+def _apply_config_inplace(target: "AgentConfig", new_cfg: "AgentConfig") -> None:
+    """把新配置逐字段写进 target，保持对象引用不变。
+
+    原地改写而非替换对象：AgentLoop / TeamOrchestrator / 摘要器闭包持有的都是
+    同一个 config 引用，替换对象会让它们继续指向旧配置。
+    """
+    import dataclasses
+    for f in dataclasses.fields(AgentConfig):
+        setattr(target, f.name, getattr(new_cfg, f.name))
+
+
+@app.post("/api/config/reload")
+async def api_reload_config(user_id: str = Depends(_require_user)):
+    """重新读取 config.yaml 并原地更新运行中会话的配置，无需重启进程。
+
+    对应 CLI 的 /refresh_config。只覆盖内存中的配置项；plugins_dir /
+    enabled_plugins 的改动仍需重启（插件在启动时加载，热重载未实现）。
+    """
+    global _gw_config
+    path = os.path.expanduser("~/.jify/config.yaml")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"配置文件不存在: {path}")
+    try:
+        new_cfg = AgentConfig.load_from_yaml(path)
+    except Exception as exc:
+        logger.warning("config reload failed", exc_info=True)
+        raise HTTPException(status_code=400, detail=f"配置加载失败: {str(exc).splitlines()[0]}")
+
+    with _sessions_lock:
+        targets = [(s.agent.config, s.agent) for s in _sessions.values()]
+    # 配置对象可能被多个会话共享，按 id 去重后只改写一次
+    seen = set()
+    updated = 0
+    for cfg, agent in targets:
+        if id(cfg) in seen:
+            continue
+        seen.add(id(cfg))
+        prev_active = cfg.active_model_name
+        prev_key = (cfg.provider, cfg.model)
+        _apply_config_inplace(cfg, new_cfg)
+        # 模型列表变了，原激活项可能已不存在：仍在则继续用它，否则回退到首个
+        if prev_active and cfg.activate_model(prev_active):
+            pass
+        if prev_key != (cfg.provider, cfg.model):
+            # 换了供应商/模型，上一轮的思考签名不再有效，回传会被网关拒绝
+            agent.clear_reasoning_content()
+        updated += 1
+
+    # 模块级配置同步，供之后新建的会话取到最新值
+    if id(_gw_config) not in seen:
+        prev_active = _gw_config.active_model_name
+        _apply_config_inplace(_gw_config, new_cfg)
+        if prev_active:
+            _gw_config.activate_model(prev_active)
+
+    return {
+        "ok": True,
+        "updated": updated,
+        "model": new_cfg.model,
+        "provider": new_cfg.provider,
+        "models": [m.name for m in new_cfg.models],
+    }
+
+
 @app.post("/api/admin_login")
 async def api_admin_login(req: AdminLoginRequest, request: Request):
     client_ip = request.client.host if request.client else "unknown"
@@ -605,6 +696,12 @@ async def api_delete_session(session_id: str, token: str = Query(...)):
             del _sessions[session_id]
     # 删除前保存，避免丢消息。先从字典摘除再在锁外写库：
     # 锁内只做字典操作，写 SQLite 的耗时 IO 丢进线程池，不冻结事件循环
+    # 在途审批先判中断：本会话的连接/会话都已消失，不会有人再来点按钮，
+    # 留着只会让工具线程空等到 120s 超时。
+    try:
+        _approval_bridge.purge(session_id)
+    except Exception:
+        logger.debug("delete-session purge approval failed: %s", session_id, exc_info=True)
     if session:
         try:
             await asyncio.to_thread(session.agent.save_conversation)
@@ -619,6 +716,14 @@ async def api_delete_session(session_id: str, token: str = Query(...)):
     except Exception:
         logger.warning("delete-session db removal failed: %s", session_id, exc_info=True)
         raise HTTPException(status_code=500, detail="删除会话失败")
+    # 同步清历史流：stream 表是 append-only 的原文存档，session_search 靠它检索。
+    # 不清会留下「删除后仍能搜到原文」的残留——用户点删除就是要彻底扔掉，
+    # 压缩路径的「只标记不删除」语义在这里不适用。
+    try:
+        from storage.stream import get_stream_store
+        await asyncio.to_thread(get_stream_store().delete_session, session_id)
+    except Exception:
+        logger.warning("delete-session stream removal failed: %s", session_id, exc_info=True)
     return {"ok": True}
 
 
@@ -732,7 +837,9 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "session_title", "session_id": session.session_id, "title": session.title})
 
                 from tools.approval import clear_break
-                clear_break()
+                # 显式传会话 id：此处 WS 处理端还没设置审批归属 contextvar，
+                # 不带参数会清掉「无归属」桶，本会话残留的中断标记反而留下。
+                clear_break(session.session_id)
 
                 # 每条 chat 消息实时取一次工具集：MCP 工具若在连接建立后才加载
                 # 完成，本轮即可用上，无需用户重连。单轮内 agent.run 用同一份
@@ -822,6 +929,14 @@ async def websocket_endpoint(ws: WebSocket):
         # 此时 session.console 已指向新连接的 console，不能被本连接清掉。
         if session.console is console:
             session.console = None
+            # 本会话没有活跃连接了，没人会再点审批按钮。把在途请求判为中断，
+            # 让阻塞的工具线程立刻返回，而不是空等到 120s 超时。
+            # 只在「确实是本连接」时做：被别的标签页接管时会话仍有主人。
+            try:
+                _approval_bridge.purge(session.session_id)
+            except Exception:
+                logger.debug("disconnect purge approval failed: %s",
+                             session.session_id, exc_info=True)
         # 断开时保存会话：写库丢进线程池，避免长会话序列化+全量重写冻结事件循环
         session_id = None
         try:
