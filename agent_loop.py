@@ -26,7 +26,8 @@ from context_manager import ContextManager, TurnRecord
 
 from model_client import get_model_client, format_api_error, RequestAborted
 from context_shed import (COMPACT_SECTION_SPEC, compress_with_shedding,
-                          estimate_tokens, merge_adjacent_user_messages,
+                          estimate_chars, estimate_tokens,
+                          merge_adjacent_user_messages,
                           persist_large_result,
                           serialize_for_summary, shed_tool_results,
                           SUMMARY_HEADER)
@@ -145,7 +146,12 @@ def derive_compress_params(window_tokens: int) -> dict:
 
     字符数按 token 数 ×2 粗算（与项目内 //2 换算保持一致，中文略偏保守）。
     """
-    w = max(int(window_tokens or 0), 1)
+    # 窗口未知（0）时复用窗口解析的兜底值，让「未知窗口」在整个模块里只有一个
+    # 含义。此前这里写死 1，derive 出的 token 阈值是 int(1*0.85)==0，
+    # _should_compress() 恒真 —— 每一轮都压缩、且压完仍判超阈的死循环。
+    # 用条件替换而非 max 取大：0 是「未知」哨兵，替换成默认值；已知窗口原样
+    # 保留，小窗口（128K/200K）不会被抬到 1M 而永远不触发压缩。
+    w = int(window_tokens or 0) or _DEFAULT_CONTEXT_WINDOW
     ratio = w / 1_000_000
     window_chars = w * 2
     return {
@@ -184,7 +190,13 @@ class AgentConfig:
     tool_timeout: float = 120.0  # 单次工具调用超时（秒）
     approval_tool_timeout: float = 180.0  # 审批类工具外层超时（秒），须大于审批等待 120s
     max_iterations: int = 5000  # 单轮最大迭代数（长程任务按天计，需覆盖数小时~一天的迭代）
-    emergency_compress_limit: int = 5  # 单轮内允许的紧急压缩次数上限，每轮 run() 开始时复位
+    # 单轮内允许的紧急压缩次数上限；0 表示不限制。
+    # 默认不限：额度是「整个 run() 共用一个计数器」，而一次长任务里可能发生
+    # 多次独立的溢出（压下第一次，任务继续跑，攒满又来一次）。限死次数会让
+    # 第二次溢出在阶梯还没走完时就被判定失败。真正的终止保障在阶梯内部：
+    # 每阶做完都记标记（_emergency_history_done / _emergency_all_done），
+    # 全部走过仍被拒即返回 False，天然有界。
+    emergency_compress_limit: int = 0
     extra_body: dict = field(default_factory=dict)  # 附加到 API 请求体的参数，按 provider 自行配置
     plugins_dir: str = "~/.jify/plugins" # 目录
     SelfEvolutionModel: str= ""
@@ -198,19 +210,19 @@ class AgentConfig:
     # 与 _summary_total_cap 的兜底截断共用，避免两处各用一套判据。
     max_summary_chars: int = 170000
     summary_parallel_workers: int = 2  # 分段摘要并行度（1 = 串行），兼顾限流风险与折叠延迟
-    summary_timeout: float = 600.0  # 摘要单次请求超时（秒），2 次尝试；整段压缩需给足，等待可被 Ctrl+C 中断
+    summary_timeout: float = 120.0  # 摘要单次请求超时（秒），最多 2 次尝试（合计 240s 上限）。超时后走规则兜底，不会卡死主线程
     # 工具结果摄入侧闸门（级 0）：超限即落盘，上下文只留 preview，避免巨型结果先进上下文再压
     tool_result_max_chars: int = 50000  # 单条工具结果上限（字符），<=0 关闭闸门
     tool_result_preview_chars: int = 2000  # 落盘后上下文中保留的 preview 字符数
     # 压缩侧级 1 减重：超阈值后先把工具结果换成占位符（零 LLM），收敛则免掉摘要调用
     tool_shed_enabled: bool = True  # 总开关
     tool_shed_keep_recent: int = 8  # 按出现顺序保留最近 N 条工具结果原文（工作现场）
-    # 绝对收益门槛（token）：省不够就不动手。清空会改写前缀、作废远端缓存，
-    # 省得太少是净亏；但阈值不能改成条数/比例——候选只剩几条时那种判据
-    # 会一律拒掉，而那正是贴近窗口上限、最该腾空间的时候。
-    tool_shed_min_saved_tokens: int = 20_000
+    # 绝对收益门槛（token）：>0 时省不够就不动手，0 表示不设门槛。
+    # 默认 0：走到清理这一步时首要目标是腾空间，不是评估划不划算。设门槛会让
+    # 「候选少但每条都很大」这种最该清理的场景被整体拒掉，一条都不清。
+    tool_shed_min_saved_tokens: int = 0
     # 全量压缩后按「轮次组」原样保留的最近组数（组的起点是一条真实 user 消息）。
-    # 与 Claude Code 的 reactive compact 对齐：保留最近一组让模型压完仍看得到
+    # 保留最近一组让模型压完仍看得到
     # 上一次的完整工具输出，避免立刻重跑同一条命令。
     # 固定 1，不开放配置：保留组不会进摘要，而压缩写回是「整体替换 + 清空
     # pending」，>1 时被保留的前几组既没进摘要、也无人登记，下一轮 boundary
@@ -221,6 +233,9 @@ class AgentConfig:
     compact_keep_groups: int = 1
     models: List[ModelConfig] = field(default_factory=list)  # 多模型配置列表
     active_model_name: Optional[str] = None  # 当前激活的模型配置名，None 表示 config.yaml 首个默认
+    # 最近一次 activate_model 失败的原因（空串表示无失败）。切换是「要么全改要么
+    # 全不改」，光靠 bool 返回值调用方分不清是名字写错还是连不通，故单独留字段。
+    last_activate_error: str = ""
 
     @classmethod
     def load_from_yaml(cls, path: str = None) -> "AgentConfig":
@@ -332,22 +347,47 @@ class AgentConfig:
         """
         return [m.name for m in self.models]
 
-    def activate_model(self, name: str) -> bool:
+    def activate_model(self, name: str, verify: bool = False) -> bool:
         """激活指定模型配置 —— 同步 provider / model / base_url / api_key / extra_body
 
         压缩五参数随模型的上下文窗口一起重算：切换到不同窗口的模型时，
         阈值与分块、闸门必须同步缩放，否则会出现「阈值按旧窗口、实际窗口更小」
         导致的溢出。
+
+        窗口来源只有两处，都是本地可确定的信息，不发任何探测请求：
+        name 尾部的显式标注（如 35B[1M]）优先，其次系列前缀映射与默认值。
+
+        Args:
+            name: 模型配置名
+            verify: 切换前先同步发一条最小请求确认目标模型此刻可连通，通了才
+                真的切。它只判连通性，不回读内容、不据此推断窗口。
+
+        Returns:
+            模型是否存在、通过校验并已切换。失败原因写在 self.last_activate_error。
         """
+        self.last_activate_error = ""
         mc = self.get_model_config(name)
         if not mc:
+            self.last_activate_error = f"未找到模型配置: {name}"
             return False
+        # 校验放在写任何字段之前：连不通就别动现场，否则用户当前这轮对话
+        # 已经被换到不可用的端点上，压参数也一起被改成了错的值。
+        if verify:
+            ok, reason = self.check_model_connectivity(mc)
+            if not ok:
+                self.last_activate_error = reason or "连通性检查失败"
+                return False
         self.model = mc.model
         self.provider = mc.provider
         self.base_url = mc.base_url
         self.api_key = mc.api_key
         self.extra_body = (mc.extra_body or {}).copy()
         self.active_model_name = name
+        # 用户显式标注的窗口最权威（如 35B[1M]）：切换时从 name 重新解析，
+        # 不信任内存里可能被其他路径改写过的 context_window。
+        annotated = _parse_window_annotation(mc.name)
+        if annotated:
+            mc.context_window = annotated
         derived = derive_compress_params(mc.context_window)
         self.context_compress_threshold = derived["context_compress_threshold"]
         self.context_compress_threshold_tokens = derived["context_compress_threshold_tokens"]
@@ -357,6 +397,43 @@ class AgentConfig:
         self.max_summary_chars = derived["max_summary_chars"]
         self.tool_result_max_chars = derived["tool_result_max_chars"]
         return True
+
+    # 连通性检查的单次超时。正常 1~2s 返回，不可用时也快速放行。
+    _CONNECT_TIMEOUT = 8.0
+    # 只要模型回一个字，够判定链路通了。给 16 是留出推理模型的最小生成量，
+    # 压到 1 会被部分端点以「max_tokens 过小」直接 400，误判成不可用。
+    _CONNECT_MAX_TOKENS = 16
+
+    def check_model_connectivity(self, mc: "ModelConfig") -> Tuple[bool, str]:
+        """同步发一条最小请求，确认目标模型此刻可连通。
+
+        只回答「能通吗」：单次尝试、极小输出、不回读内容。不做窗口推断 ——
+        连通性与上下文窗口是两件事，拿前者的结果当后者用只会把压缩判据带偏。
+
+        Returns:
+            (是否可连通, 失败原因)。失败原因已由 format_api_error 收敛成
+            一行人类可读文本，可直接展示给用户。
+        """
+        try:
+            client = get_model_client(
+                mc.provider, api_key=mc.api_key,
+                base_url=mc.base_url, timeout=self._CONNECT_TIMEOUT)
+            client.chat(
+                messages=[{"role": "user", "content": "输出 1"}],
+                tool_schemas=[],
+                model=mc.model,
+                stream=False,
+                max_tokens=self._CONNECT_MAX_TOKENS,
+                # 单次尝试：切换模型不该被重试链拖住，失败就如实报错
+                retry_timeout_seq=(self._CONNECT_TIMEOUT,),
+            )
+            return True, ""
+        except Exception as e:
+            logger.debug("connectivity check failed for %s: %s", mc.name, e)
+            try:
+                return False, format_api_error(e)
+            except Exception:
+                return False, str(e)[:160]
 
 
 def _get_provider_extra_body(config: "AgentConfig") -> dict:
@@ -697,6 +774,9 @@ class AgentLoop:
         self._emergency_count: int = 0  # 本轮紧急压缩累计次数，run() 开始时复位（见 emergency_compress_limit）
         # 本轮是否已做过「压缩历史」。避免同一次超限里反复调模型压同一段历史。
         self._emergency_history_done: bool = False
+        # 本轮是否已做过「压缩全部」。做完仍被拒说明压无可压（摘要+保留尾部
+        # 本身就超过真实窗口），再重复调 LLM 压缩毫无意义，直接如实失败。
+        self._emergency_all_done: bool = False
         # 上下文 token 锚定（仅用于压缩判定，UI 的字符计数不受影响）：
         #   _usage_anchor_tokens —— 上次请求服务端报告的 input+output 总量
         #   _usage_anchor_count  —— 那次请求覆盖到的 messages 条数
@@ -723,6 +803,16 @@ class AgentLoop:
         self._summary_lock = threading.Lock()
         self._summary_fail_streak: int = 0
         self._summary_cooldown_until: float = 0.0
+        # 最近一次摘要调用失败的原因（None 表示没有异常：成功、熔断跳过、
+        # 或模型返回空）。强制压缩要靠它区分「请求超窗」（该丢内容）与
+        # 「网络波动」（原样重试即可），而 _summarize 的返回值只有空串，
+        # 无法承载这个区别。
+        #
+        # 按线程隔离：ContextManager 的后台增量压缩线程同样会调 _summarize，
+        # 共用一个实例字段时它写入 / 清空的值会顶掉主线程刚记下的异常，
+        # 让主线程把超窗误判成网络错误（或反过来）—— 前者会白白丢掉历史，
+        # 后者会在超窗上死循环重试。
+        self._summary_exc_tls = threading.local()
         self._console: Any = None  # 本轮 console 引用（压缩进度实时回报用）
 
         # 后台对话（/back）标记：True 时本实例的消息不进 stream 表 / 会话汇总，
@@ -782,6 +872,208 @@ class AgentLoop:
         with self._session_id_lock:
             self._session_id = None
             self._session_row_created = False
+
+    def compact_now(self, force: bool = False) -> Dict[str, Any]:
+        """手动触发一次上下文压缩（/compact）。
+
+        与自动压缩的区别：**不检查阈值**。用户显式要求压缩就压缩，哪怕当前
+        远未接近窗口上限 —— 主动整理历史是合理诉求，不需要先「超限」。
+
+        压缩范围与自动路径一致：保留 system、摘要消息与最近
+        compact_keep_groups 组完整往返（当前工作现场），其余全部折叠进摘要。
+        压缩请求本身超窗时，内部会在快照副本上清工具结果后重试。
+
+        不会把「最近一组往返」压进摘要 —— 那是当前工作现场，压掉后模型
+        连上一轮问的是什么都不知道。若这段之后已无可压内容，直接如实返回
+        未压缩，而不是退化成「连当前轮一起压」：手动命令重复执行不应逐次
+        吞掉对话。
+
+        Args:
+            force: 压缩请求超窗时，是否允许继续丢弃最旧正文。
+                True（/compact force）表示用户明确接受有损压缩：先清工具结果，
+                仍超窗则每次丢开头 5%（上限 60%）再重试；非超窗错误（网络
+                波动）则原样重试、不丢内容。
+                False 只清工具结果，压不下就如实失败。
+
+        Returns:
+            dict:
+                ok                是否确实完成了压缩
+                reason            未完成的原因（ok=False 时非空）
+                before_tokens     压缩前估算 token
+                after_tokens      压缩后估算 token
+                before_messages   压缩前消息条数
+                after_messages    压缩后消息条数
+                forced            是否使用了有损丢弃
+        """
+        # 前后两次都用同一个纯函数估算，量纲才能比：压缩会作废 usage 锚点，
+        # 若压缩前读锚点口径、压缩后读全量估算，两个数字不可相减。
+        before_tokens = self._estimate_tokens_calibrated(self.messages)
+        before_messages = len(self.messages)
+        result = {"ok": False, "reason": "", "before_tokens": before_tokens,
+                  "after_tokens": before_tokens,
+                  "before_messages": before_messages,
+                  "after_messages": before_messages,
+                  "forced": False}
+
+        # 预检：与 _compress_all_with_shedding 的切点计算保持一致，只为在不
+        # 调用模型之前给出准确原因，避免用户看到「压缩中」转半天却什么都没发生。
+        # 注意这里不做 keep_start <= start 时「退化为全量压缩」的替换：那会把
+        # 最近一组往返也压掉，重复执行会逐次吞掉对话。
+        start, _turn_start = self._shed_regions()
+        keep_start = self._keep_tail_start(start)
+        if keep_start - start <= 0:
+            if all(m.role == "system" for m in self.messages):
+                result["reason"] = "会话为空，没有可压缩的内容"
+            else:
+                result["reason"] = ("当前轮之前没有可压缩的历史（最近一组往返"
+                                    "会原样保留；如需清空请用 /clear）")
+            return result
+
+        try:
+            ok = self._compress_all_with_shedding(discard_on_overflow=force)
+        except KeyboardInterrupt:
+            # 与自动路径一致：中断即放弃本次压缩，上下文原样保留，
+            # 并打开熔断让下次压缩走本地规则截断，不重复卡住。
+            self._trip_summary_breaker()
+            raise
+
+        if not ok:
+            result["reason"] = (
+                "压缩失败：压缩请求本身超出模型窗口，或摘要模型无返回。"
+                + ("" if force else "可使用 /compact force 允许丢弃最旧内容后重试")
+            )
+            return result
+
+        # 上下文已被整体改写，紧急阶梯的「已做过」标记作废：下一轮若再溢出，
+        # 应允许重新走完整阶梯，而不是沿用旧结论直接判失败。
+        self._emergency_history_done = False
+        self._emergency_all_done = False
+
+        result["ok"] = True
+        result["forced"] = force
+        result["after_tokens"] = self._estimate_tokens_calibrated(self.messages)
+        result["after_messages"] = len(self.messages)
+        return result
+
+    # 强制压缩（/compact）的丢弃阶梯参数。
+    # 每次丢弃最开头这么多比例的内容，累计丢弃不超过上限 —— 再丢下去
+    # 剩下的连「任务是什么」都不完整，摘要本身也失去意义。
+    _FORCE_DISCARD_STEP = 0.05
+    _FORCE_DISCARD_MAX = 0.60
+    # 非超窗错误（网络波动 / 限流 / 超时）的原样重试次数：这类错误与内容
+    # 多少无关，丢内容毫无帮助，只能退避重试。
+    _FORCE_NET_RETRY_LIMIT = 3
+
+    @staticmethod
+    def _drop_prefix(work: List[Message], ratio: float) -> bool:
+        """丢掉 work 开头约 ratio 比例的内容，返回是否真的删掉了东西。
+
+        切点落在「非 tool 消息之前」，避免把 assistant(tool_calls) 与它的
+        tool 结果切散 —— 悬空的 tool 消息会被严格校验的网关直接拒绝，
+        那样压缩请求连发都发不出去。
+
+        按字符数计量而非条数：一条 50k 字符的工具结果与一条 20 字符的
+        寒暄差异巨大，按条数丢会显得毫无进展。
+        """
+        if ratio <= 0 or len(work) <= 1:
+            return False
+        total = sum(len(str(m.content or "")) for m in work)
+        if total <= 0:
+            return False
+        target = total * ratio
+        acc = 0
+        cut = 0
+        for i, m in enumerate(work):
+            if acc >= target and m.role != "tool":
+                cut = i
+                break
+            acc += len(str(m.content or ""))
+        if cut <= 0:
+            return False
+        # 至少留一条，且不能把整段删空
+        cut = min(cut, len(work) - 1)
+        if cut <= 0:
+            return False
+        del work[:cut]
+        return True
+
+    def _summarize_body_with_discard(self, body: List[Message]) -> str:
+        """强制压缩 body：请求超窗时逐次丢弃最开头的内容再重试。
+
+        与 _summarize_body_with_shedding 的分工：
+          - 那个清工具结果，正文一条不丢（信息零损失，只是压缩工具输出）
+          - 这个丢最旧正文，被丢的部分永久不进摘要
+
+        只在用户显式 /compact 时走这条路：那是「宁可有损也要压下」的授权。
+        自动路径绝不使用 —— 静默丢历史会让模型凭空失忆。
+
+        错误分两类，处理方式不同：
+          - 请求超窗：丢开头 5%（上限 60%），再压。这是唯一能把请求缩小到
+            窗口内的办法，不丢就永远发不出去。
+          - 其它（网络波动 / 限流 / 超时）：原样重试，不丢任何内容。这类
+            错误与内容多少无关，丢内容只是白白损失历史。
+
+        Returns:
+            摘要文本；阶梯耗尽仍无结果时返回空串。
+        """
+        work = list(body)
+        existing = self.ctx.get_session_summary()
+        steps = 0
+        max_steps = max(1, int(self._FORCE_DISCARD_MAX / self._FORCE_DISCARD_STEP))
+        net_retries = 0
+
+        # 熔断中不要进来：_summarize 会直接返回空串且不带异常，那样每一轮都
+        # 会被当作「空返回」去丢内容 —— 用户明确要求压缩，却只换来一堆历史
+        # 被删掉、摘要一个字没有。此时如实失败，等冷却期过去即可。
+        if (self._summary_fail_streak >= self._SUMMARY_FAIL_LIMIT
+                and time.time() < self._summary_cooldown_until):
+            remain = int(self._summary_cooldown_until - time.time())
+            self._notify(f"[compact] 摘要模型处于熔断冷却期（剩余约 {remain}s），"
+                         f"暂不做有损压缩")
+            return ""
+
+        # 手动压缩不计入摘要熔断：那是给自动路径「服务端长期不可用」准备的
+        # 自我限流。用户主动要求压缩时连续几次整段失败是正常的（正在靠丢
+        # 内容一步步逼近窗口），记成熔断会让随后的自动压缩直接跳过 LLM 走
+        # 规则截断，用户看到的摘要质量莫名其妙地掉一档。故整条路径统一传
+        # count_failure=False，而不是事后回滚计数 —— 回滚会与后台压缩线程
+        # 并发写同一个计数器，互相覆盖。
+        while True:
+            if existing:
+                summary = self._merge_summary(existing, work,
+                                              allow_rule_fallback=False,
+                                              allow_chunking=False,
+                                              count_failure=False)
+            else:
+                summary = self._summarize_compaction(work,
+                                                     allow_rule_fallback=False,
+                                                     allow_chunking=False)
+            if summary:
+                return summary
+
+            exc = getattr(self._summary_exc_tls, "exc", None)
+            if exc is not None and not self._looks_like_context_overflow(exc):
+                # 与内容规模无关的错误：丢内容没有意义，原样重试
+                net_retries += 1
+                if net_retries > self._FORCE_NET_RETRY_LIMIT:
+                    logger.debug("force compact: network retries exhausted")
+                    return ""
+                self._notify(f"[compact] 压缩请求异常"
+                             f"（第 {net_retries}/{self._FORCE_NET_RETRY_LIMIT} 次重试，"
+                             f"不丢内容）：{exc}")
+                continue
+
+            # 超窗，或模型空返回（此时丢内容也未必有用，但值得试一次）
+            if steps >= max_steps:
+                logger.debug("force compact: discard budget exhausted at %.0f%%",
+                             steps * self._FORCE_DISCARD_STEP * 100)
+                return ""
+            if not self._drop_prefix(work, self._FORCE_DISCARD_STEP):
+                logger.debug("force compact: nothing left to drop")
+                return ""
+            steps += 1
+            self._notify(f"[compact] 压缩请求仍超窗，已丢弃最旧 "
+                         f"{steps * self._FORCE_DISCARD_STEP * 100:.0f}% 内容后重试...")
 
     def clear_reasoning_content(self) -> None:
         """切换模型后清空历史消息中的 reasoning_content，避免跨供应商残留污染。
@@ -1098,6 +1390,7 @@ class AgentLoop:
         self._last_api_error = None
         self._emergency_count = 0  # 紧急压缩额度按轮计：一天期任务不应被历史轮的失败额度锁死
         self._emergency_history_done = False  # 历史压缩标记按轮复位
+        self._emergency_all_done = False      # 全量压缩标记按轮复位
         self._interrupt_requested = False
         self._interrupt_event.clear()
         # 轮次起点兜底：上一轮异常退出（中断 / API 报错）可能残留思考原文，
@@ -1237,18 +1530,21 @@ class AgentLoop:
                     break
                 # 完整堆栈只在 debug 级别留档，默认只给一行友好提示
                 logger.debug("API call failed at iteration %d", self.iteration_count, exc_info=True)
-                # 紧急压缩：上下文溢出 → 阶梯压缩后重试。额度按轮累计（run() 开始复位），
-                # 单轮内耗尽说明所有阶梯都无法收敛，继续重试无意义。
-                if (self._emergency_count < self.config.emergency_compress_limit
+                # 紧急压缩：上下文溢出 → 阶梯压缩后重试。额度默认不限（见
+                # emergency_compress_limit），终止由阶梯自身的 done 标记保证。
+                if (self._emergency_budget_left()
                         and self._looks_like_context_overflow(e)):
                     self._emergency_count += 1
-                    self._notify("[上下文溢出] 正在调用模型压缩上下文...")
+                    self._notify("[上下文溢出] 正在压缩上下文...")
+                    # 措辞不写「调用模型」：阶梯 0/1 是零 LLM 的本地清理
+                    # （清工具结果 / 换已有摘要），真调模型时阶梯 2/3 会另行提示。
                     if self._emergency_compress(user_message):
                         continue
                     # 阶梯耗尽：如实上报压缩失败，不再空烧注定失败的请求
                     self._last_api_error = "上下文压缩失败：所有压缩阶梯均未收敛"
                     friendly = ("上下文压缩失败：清空工具结果并做规则截断后仍超出模型窗口。"
-                                "请用 /clear 清空会话或换更大窗口的模型后重试。")
+                                "可先用 /compact force 允许丢弃最旧内容后重试；"
+                                "仍不行请用 /clear 清空会话或换更大窗口的模型。")
                     tool_calls = []
                     text_content = friendly
                     try:
@@ -1302,15 +1598,18 @@ class AgentLoop:
                 "tool_calls", "stop", "length", "content_filter", "pause_turn")
             if (_stream_error is not None and not _stream_complete
                     and not self._interrupt_requested):
-                if (self._emergency_count < self.config.emergency_compress_limit
+                if (self._emergency_budget_left()
                         and self._looks_like_context_overflow(_stream_error)):
                     self._emergency_count += 1
-                    self._notify("[上下文溢出] 正在调用模型压缩上下文...")
+                    self._notify("[上下文溢出] 正在压缩上下文...")
+                    # 措辞不写「调用模型」：阶梯 0/1 是零 LLM 的本地清理
+                    # （清工具结果 / 换已有摘要），真调模型时阶梯 2/3 会另行提示。
                     if self._emergency_compress(user_message):
                         continue
                     self._last_api_error = "上下文压缩失败：所有压缩阶梯均未收敛"
                     friendly = ("上下文压缩失败：清空工具结果并做规则截断后仍超出模型窗口。"
-                                "请用 /clear 清空会话或换更大窗口的模型后重试。")
+                                "可先用 /compact force 允许丢弃最旧内容后重试；"
+                                "仍不行请用 /clear 清空会话或换更大窗口的模型。")
                     # 半截文本不能当最终回复（会误导为正常产出），清空走错误收尾
                     text_content = ""
                     try:
@@ -1989,11 +2288,17 @@ class AgentLoop:
         """
         if self._summary_fail_streak >= self._SUMMARY_FAIL_LIMIT \
                 and time.time() < self._summary_cooldown_until:
+            self._summary_exc_tls.exc = None
             return ""
         # 软中断：摘要属于旁路辅助调用，用户请求打断时不再发起新的模型请求
         if self._interrupt_event.is_set():
+            self._summary_exc_tls.exc = None
             return ""
 
+        # 每次调用开始先清空上一次的异常：调用方（compress_with_shedding 的
+        # should_shed）要靠它判断「本次失败是否与输入体积有关」，残留的旧异常
+        # 会让判据错位。
+        self._summary_exc_tls.exc = None
         box: Dict[str, Any] = {}
 
         def _call():
@@ -2009,9 +2314,10 @@ class AgentLoop:
                     # 摘要 prompt 每次唯一、永不命中缓存，打 cache_control 只会
                     # 让 Anthropic 官方按 1.25x 收取缓存写入费，故跳过断点注入
                     disable_prompt_cache=True,
-                    # 摘要有规则兜底 + 熔断，超时按配置（默认 2 × 90s）：
-                    # 原先 3 × 240s 意味着单次失败最多占用 12 分钟主线程，
-                    # 用户侧表现为彻底卡死
+                    # 摘要有规则兜底 + 熔断，超时按配置（默认 2 × 120s）。
+                    # 单次 120s 覆盖实测的最长整段/合并压缩耗时（约 93s）；
+                    # 万一超时，第二次尝试仍有机会成功，两次都失败则走规则
+                    # 兜底，不影响任务继续。
                     retry_timeout_seq=(float(self.config.summary_timeout),) * 2,
                 )
             except BaseException as e:  # noqa: BLE001 - 后台线程：任何异常都不能逃逸
@@ -2030,6 +2336,7 @@ class AgentLoop:
         # Ctrl+C 可能直接打断 start/join 之间的等待，此时 worker 仍活着
         if "err" in box:
             err = box["err"]
+            self._summary_exc_tls.exc = err
             if count_failure:
                 self._record_summary_failure()
             # 键盘中断属于用户主动行为，计失败（触发熔断避免反复卡）后原样上抛
@@ -2039,6 +2346,7 @@ class AgentLoop:
         resp = box.get("resp")
         text = getattr(resp, "content", "") or ""
         if not text:
+            self._summary_exc_tls.exc = None
             if count_failure:
                 self._record_summary_failure()
             return ""
@@ -2483,7 +2791,7 @@ class AgentLoop:
 
     # 摘要之后跟着原样保留的最近轮次原文时，必须点明摘要没见过它们 ——
     # 否则模型会把「摘要说下一步要做 X」与「正文里 X 已经做完」当成矛盾，
-    # 转而重做一遍（对齐 Claude Code 的 kept-verbatim 说明）。
+    # 转而重做一遍（kept-verbatim 说明）。
     _TAIL_PRESERVED_NOTE = (
         "摘要之后的消息是压缩前最近的一段原文，按原样保留。"
         "摘要是在没有看到这些消息的情况下写的，"
@@ -2520,7 +2828,7 @@ class AgentLoop:
                     self._recent_read_paths.append(str(path))
 
     def _maybe_compact_prefix(self, preserve_current: bool = False,
-                              only_replace: bool = False) -> None:
+                              only_replace: bool = False) -> bool:
         """上下文超阈值时折叠前缀历史。
 
         统一入口，纯对话轮与工具轮均需调用，避免折叠检查点被
@@ -2532,10 +2840,16 @@ class AgentLoop:
             only_replace: 只做「用已有摘要替换已压缩正文」这一零 LLM 动作。
                 紧急压缩阶梯用 True —— 其余压缩路径由 _emergency_compress
                 自己按序驱动（先压历史、再压全部），避免这里顺带折叠当前轮。
+                该模式下不检查阈值：调用方是「API 已明确报错超窗」的响应式
+                路径，此时本地判据已被证伪（它认为没超才会让请求发出去）。
+
+        Returns:
+            True 表示本次调用改写了上下文。
         """
-        # 两套度量并行判定（usage 锚定+估算 / 字符÷2），任一超阈值即压缩
-        if not self._should_compress():
-            return
+        # 两套度量并行判定（usage 锚定+估算 / 字符÷2），任一超阈值即压缩。
+        # 紧急路径（only_replace）跳过：那时阈值已被 API 报错证伪。
+        if not only_replace and not self._should_compress():
+            return False
 
         # 阶梯按「代价从低到高」排列，任何一阶收敛即返回：
         #
@@ -2552,20 +2866,20 @@ class AgentLoop:
             # 阶梯 0：清历史工具结果（保留最近 N 条工作现场）
             if self._shed_tools_before_compress():
                 if not self._should_compress():
-                    return
+                    return True
 
             # 阶梯 1：只做零 LLM 替换。无旁路摘要时是空操作（内部直接 return）。
-            self._compact_prefix(self._turn_start_idx,
-                                 preserve_current=preserve_current,
-                                 only_replace=True)
-            if not self._should_compress():
-                return
+            if self._compact_prefix(self._turn_start_idx,
+                                    preserve_current=preserve_current,
+                                    only_replace=True):
+                if not self._should_compress():
+                    return True
 
         self._set_phase("compressing")
         try:
-            self._compact_prefix(self._turn_start_idx,
-                                 preserve_current=preserve_current,
-                                 only_replace=only_replace)
+            return self._compact_prefix(self._turn_start_idx,
+                                        preserve_current=preserve_current,
+                                        only_replace=only_replace)
         except KeyboardInterrupt:
             # 约定：压缩被中断即放弃本次压缩，上下文原样保留。
             # 只打开熔断 —— 下次触发压缩时 _summarize 直接走本地规则截断
@@ -2588,7 +2902,7 @@ class AgentLoop:
                 self._SUMMARY_FAIL_LIMIT + 2)
 
     def _compact_prefix(self, turn_start_idx: int, preserve_current: bool = False,
-                        only_replace: bool = False) -> None:
+                        only_replace: bool = False) -> bool:
         """超阈值折叠前缀，置于序列前端。分两条路径：
 
         边界 = ctx.get_compress_boundary()：session_summary **已覆盖到**的下标。
@@ -2608,13 +2922,17 @@ class AgentLoop:
                 保留本轮 user 原文；无历史可压（如第一轮）时不动作，避免把用户真实问题摘要化。
             only_replace: 只允许「用已有摘要替换已压缩正文」这一零 LLM 动作；
                 无摘要可替换时什么都不做，交由调用方按序驱动后续压缩。
+
+        Returns:
+            True 表示本次调用确实改写了上下文；False 表示没做任何改动
+            （无可替换内容、或压缩失败）。调用方据此判断该阶是否值得重试。
         """
         head = [m for m in self.messages if m.role == "system"]
         summary = self.ctx.get_session_summary()
 
         if not summary:
             if only_replace:
-                return
+                return False
             if preserve_current:
                 # 发送前预检、且尚无旁路摘要：绝不能压「含本轮」的全部内容，
                 # 否则用户本轮真实问题会被摘要化后发给模型。
@@ -2625,35 +2943,33 @@ class AgentLoop:
                     # 清理已由 _maybe_compact_prefix 的阶梯 0 先做过一轮：
                     # 能清光的场景在那一阶就收敛了，走到这里说明工具结果
                     # 已无可清（或只剩保留窗口内的现场），只能上摘要。
-                    self._compress_all_with_shedding()
-                    return
+                    return self._compress_all_with_shedding()
                 # 只压本轮之前的历史，保留本轮 user 原文
                 history = self.messages[len(head):turn_start_idx]
                 self._collect_read_paths(history)  # 折叠后这些消息不再存在，先记下读过的文件
                 self._notify(f"[compact] 正在压缩历史上下文（{len(history)} 条消息，"
-                             "同步调用模型，可能需要数十秒）...")
+                             f"同步调用模型，可能需要数十秒）；{self._compress_trigger_detail()}")
                 # 与紧急压缩共用压缩通道：压缩请求超窗时清副本里的历史 tool 后重试。
                 # 此处无已有摘要，走 _summarize_compaction 分支。
                 folded = self._summarize_body_with_shedding(
                     history, len(history), require_existing_summary=False)
                 if not folded:
-                    return
+                    return False
                 self.ctx.replace_summary(folded)
                 head_msgs = head + [
                     Message(role="user", content=self._summary_message_text(folded)),
                 ]
                 self._replace_messages(head_msgs + self.messages[turn_start_idx:])
                 self._turn_start_idx = len(head_msgs)
-                return
+                return True
 
             # 兜底：尚无旁路摘要（如不足一轮压缩周期就已超阈值）。
             # 全量压缩（含本轮往返），本轮 user 原文原样保留 —— 它是任务指令
             # 锚点，摘要化会导致长任务跑偏。压缩请求超窗时内部按体积降序
             # 清工具结果后重试。
             self._notify(f"[compact] 正在全量压缩上下文（{len(self.messages)} 条消息，"
-                         "同步调用模型，可能需要数十秒）...")
-            self._compress_all_with_shedding()
-            return
+                         f"同步调用模型，可能需要数十秒）；{self._compress_trigger_detail()}")
+            return self._compress_all_with_shedding()
 
         # 摘要消息若已存在，固定停靠在 head 之后（下标 len(head)）
         has_summary_msg = (
@@ -2667,13 +2983,12 @@ class AgentLoop:
 
         if effective <= 0:
             if only_replace:
-                return  # 只做零 LLM 替换，路径 B 交给调用方按序驱动
+                return False  # 只做零 LLM 替换，路径 B 交给调用方按序驱动
             # 路径 B：无可直接替换的旧正文 → 合并「现有摘要 + 未压缩轮次」重新压缩
             fold_start = len(head) + (1 if has_summary_msg else 0)
             if fold_start >= turn_start_idx:
                 # 摘要之后到本轮之前没有正文可合并 → 只能压缩全部（含本轮往返）
-                self._compress_all_with_shedding()
-                return
+                return self._compress_all_with_shedding()
             fold_msgs = self.messages[fold_start:turn_start_idx]
             self._collect_read_paths(fold_msgs)
             self._notify(f"[compact] 正在压缩历史上下文（{len(fold_msgs)} 条消息，"
@@ -2682,7 +2997,7 @@ class AgentLoop:
             # 降序清历史工具结果后重试，而不是直接退化为规则截断。
             merged = self._summarize_body_with_shedding(fold_msgs, len(fold_msgs))
             if not merged:
-                return
+                return False
             self.ctx.replace_summary(merged)
             head_msgs = head + [
                 Message(role="user", content=self._summary_message_text(merged)),
@@ -2690,11 +3005,11 @@ class AgentLoop:
             tail = self.messages[turn_start_idx:]
             self._replace_messages(head_msgs + tail)
             self._turn_start_idx = len(head_msgs)
-            return
+            return True
 
         # 路径 A：只替换「已压缩」部分，未压缩（pending）轮次保留原文
         if boundary <= len(head):
-            return  # 尚无已压缩轮次，无可替换内容（幂等）
+            return False  # 尚无已压缩轮次，无可替换内容（幂等）
 
         tail = self.messages[boundary:]
         self._collect_read_paths(self.messages[len(head):boundary])
@@ -2706,6 +3021,7 @@ class AgentLoop:
         # 同步平移未压缩轮次记录的 start_idx，并前移本轮起点，避免索引错位
         self.ctx.rebase(shift)
         self._turn_start_idx = turn_start_idx + shift
+        return True
 
     def _summarize_compaction(self, fold_msgs: List[Message],
                               allow_rule_fallback: bool = True,
@@ -2734,15 +3050,22 @@ class AgentLoop:
                 f"【已有摘要，须严格保留其全部关键信息，"
                 f"并按同样的 9 项结构重组】\n{prior}\n\n"
             )
+            fold_heading = "【新增的对话原文，需并入上述摘要】"
+        else:
+            # 没有旧摘要时不能沿用「并入上述摘要」的措辞：模型会据此推断
+            # 「上文还有一份没给我的摘要」，在输出里专门解释这一点，
+            # 既浪费篇幅又污染摘要正文。
+            fold_heading = "【需要压缩的对话原文】"
 
-        prompt = prompt_prefix + f"【新增的对话原文，需并入上述摘要】\n{fold_text}"
+        prompt = prompt_prefix + f"{fold_heading}\n{fold_text}"
         return self._summarize_long(prompt, instruction=prompt_prefix,
                                     allow_rule_fallback=allow_rule_fallback,
                                     allow_chunking=allow_chunking)
 
     def _merge_summary(self, existing_summary: str, fold_msgs: List[Message],
                        allow_rule_fallback: bool = True,
-                       allow_chunking: bool = True) -> str:
+                       allow_chunking: bool = True,
+                       count_failure: bool = True) -> str:
         """把「现有摘要」与「待并入的对话原文」合并压缩成一份新摘要（路径 B/C 共用）。
 
         严格保留已有摘要信息，仅追加新轮次的用户意图、关键结果、主要进展与未完成工作。
@@ -2755,6 +3078,9 @@ class AgentLoop:
                 清理工具结果，传 False 让失败如实返回空串。
             allow_chunking: 允许预压缩步骤降级为分块。压缩阶梯用 False，
                 使分块成为所有更省手段都失败后的最后手段。
+            count_failure: 失败是否计入摘要熔断。手动 /compact 传 False ——
+                它靠逐次丢内容逼近窗口，连续几次整段失败是正常过程，记成
+                熔断会让随后的自动压缩直接跳过 LLM。
         """
         fold_text = serialize_for_summary(fold_msgs)
         chunk = max(self.config.summary_chunk_chars, 1000)
@@ -2775,7 +3101,7 @@ class AgentLoop:
             f"【待并入的对话原文】\n{fold_text}"
         )
         try:
-            result = self._summarize(prompt)
+            result = self._summarize(prompt, count_failure=count_failure)
             if result:
                 return result
         except Exception:
@@ -2880,8 +3206,12 @@ class AgentLoop:
           - 英文/代码：字节/4 估 0.25 tok/字符（准），字符/2 估 0.5（偏高）
         取两者较大值判定，任一口径认为该压就压 —— 宁可早压一次，也不要
         因为某一口径低估而撞上服务端硬限制。
+
+        字符数由 estimate_chars 统计（只算上行字段），不能用 len(str(m))：
+        后者把 dataclass 的字段名与 None 也算进去，短消息上虚高可达数十倍，
+        会让本口径在上下文仅用掉三成窗口时就判超阈值、提前触发压缩。
         """
-        return sum(len(str(m)) for m in self.messages) // 2
+        return estimate_chars(self.messages) // 2
 
     def _should_compress(self) -> bool:
         """两套度量并行判定，任一达到各自阈值即触发压缩。
@@ -2895,6 +3225,25 @@ class AgentLoop:
         if self._context_tokens_legacy() > cfg.context_compress_threshold_tokens:
             return True
         return False
+
+    def _compress_trigger_detail(self) -> str:
+        """压缩判定的数值快照，附在压缩提示里。
+
+        没有这组数字时，用户只看到「正在压缩」却不知道超的是哪个口径、
+        阈值是多少，只能靠猜；排障也必须先能看到这三个量。
+        """
+        cfg = self.config
+        mc = cfg.get_model_config(cfg.active_model_name or "")
+        if mc is None:
+            for m in cfg.models:
+                if m.model == cfg.model:
+                    mc = m
+                    break
+        window = (mc.context_window if mc is not None else 0) or 0
+        return (f"判据：估算 {self._context_tokens():,} tok / 字符口径 "
+                f"{self._context_tokens_legacy():,} tok / 阈值 "
+                f"{cfg.context_compress_threshold_tokens:,} tok"
+                f"（窗口 {window:,}，{len(self.messages)} 条消息）")
 
     def _shed_regions(self) -> tuple:
         """返回 (摘要之后的起点, 本轮 user 下标)，用于限定工具结果的清理范围。
@@ -2940,10 +3289,8 @@ class AgentLoop:
                 session_id=self._session_id,
                 notify=self._notify,
                 keep_recent=self.config.tool_shed_keep_recent,
-                # 收益门槛用绝对 token 数：清空会改写前缀、作废远端缓存，
-                # 省得太少是净亏。但按条数/比例判定会在「候选只有几条」
-                # 时一律拒掉——而那正是贴近窗口上限、最该腾空间的时候，
-                # 所以只保留「省够 20k token 才动手」这一条。
+                # 不设收益门槛：走到这里就是需要空间，能省多少是多少。
+                # 保留最近 N 条工作现场由 keep_recent 负责，与收益无关。
                 min_saved_tokens=self.config.tool_shed_min_saved_tokens,
             )
         except Exception:
@@ -2998,9 +3345,24 @@ class AgentLoop:
             return self._summarize_compaction(
                 msgs, allow_rule_fallback=allow_rule_fallback)
 
+        def _should_shed() -> bool:
+            """上一次压缩失败是否由「输入超出窗口」引起。
+
+            连接失败 / 鉴权错误 / 5xx 这类与体积无关的失败，清工具结果救不了：
+            清掉的内容换不回摘要，只会白烧几十秒的多级重试，还给用户一条
+            误导性的「压缩输入超窗」提示。_summarize 把最近的异常挂在
+            _summary_exc_tls 上，这里按同一套判据区分。
+            """
+            exc = getattr(self._summary_exc_tls, "exc", None)
+            if exc is None:
+                # 无异常信息（空返回）时无从判断，按旧行为继续降级
+                return True
+            return self._looks_like_context_overflow(exc)
+
         return compress_with_shedding(body, cur_start, _summarize,
                                       notify=self._notify,
-                                      chunking_fn=_chunking)
+                                      chunking_fn=_chunking,
+                                      should_shed=_should_shed)
 
     def _compact_history_with_shedding(self) -> bool:
         """压缩「历史摘要 + 当前 user 之前的内容」，请求超限时清历史 tool 重试。
@@ -3062,11 +3424,11 @@ class AgentLoop:
             return len(self.messages)
         return user_idx[-keep]
 
-    def _compress_all_with_shedding(self) -> bool:
+    def _compress_all_with_shedding(self, discard_on_overflow: bool = False) -> bool:
         """压缩「历史摘要 + 当前 user 之前 + 当前轮往返」，请求超限时清副本重试。
 
-        与 Claude Code 的 reactive compact 同构：按「轮次组」切成两段，
-        最近 COMPACT_KEEP_GROUPS 组原样保留，其余全部送摘要。保留组的价值在于
+        按「轮次组」切成两段，最近 COMPACT_KEEP_GROUPS 组原样保留，
+        其余全部送摘要。保留组的价值在于
         压缩后模型仍看得到最近一次的完整工具输出，不会立刻重跑同一条命令。
 
         切点落在一条真实 user 消息上；若可压部分为空（整个上下文只有一组），
@@ -3074,6 +3436,11 @@ class AgentLoop:
 
         压缩输入超窗时，在副本上按体积降序逐级清工具结果
         （历史轮全清 → 当前轮 50% → 再一半 → 全清）后重试，主上下文全程不动。
+
+        Args:
+            discard_on_overflow: 清工具结果仍不够时，是否继续丢最旧正文。
+                仅供用户显式 /compact 使用（有损授权）；自动路径必须为 False，
+                静默丢历史会让模型凭空失忆。
 
         Returns:
             True 表示已生成摘要并替换上下文。
@@ -3091,7 +3458,13 @@ class AgentLoop:
             return False
         cur_in_body = max(0, min(len(body), turn_start - start))
         self._collect_read_paths(body)
-        summary = self._summarize_body_with_shedding(body, cur_in_body)
+        if discard_on_overflow:
+            # 先走常规的「清工具结果」阶梯（零信息损失），全失败才丢正文。
+            summary = self._summarize_body_with_shedding(body, cur_in_body)
+            if not summary:
+                summary = self._summarize_body_with_discard(body)
+        else:
+            summary = self._summarize_body_with_shedding(body, cur_in_body)
         if not summary:
             return False
         self.ctx.replace_summary(summary)
@@ -3115,15 +3488,26 @@ class AgentLoop:
             self._turn_start_idx = len(head_msgs) - 1
         return True
 
+    def _emergency_budget_left(self) -> bool:
+        """是否还有紧急压缩额度。limit <= 0（默认）表示不限制。
+
+        不限制不等于可能死循环：_emergency_compress 内部每阶只做一次并记
+        标记，全部阶梯走过仍被拒就返回 False，调用方随即 break。
+        """
+        limit = self.config.emergency_compress_limit
+        return limit <= 0 or self._emergency_count < limit
+
     def _emergency_compress(self, user_message: str) -> bool:
         """上下文溢出后的反应式压缩阶梯。
 
-        清工具结果只发生在「压缩请求本身超窗」时，且只作用于发给压缩模型的
-        快照副本 —— 目的是让压缩请求能发出去，清完必须接着压缩。
-        主上下文只在压缩成功、拿到摘要后才改。
+        判据完全交给远程：每一阶只要确实改写了上下文就返回 True，由调用方
+        立即重发主请求，用 API 的返回（成功 / 仍报超窗）验收这一阶够不够。
+        本地不做「降幅够不够」的长度判断 —— 走进这个函数的前提就是本地判据
+        已被证伪（它认为没超，实际却被 API 拒了），再用任何本地阈值当验收
+        标准，都只是在用一把坏尺子量。
 
-        阶梯：
-            0. 清工具结果（零 LLM，保留最近 N 条工作现场）：收敛即重试主请求
+        阶梯（代价从低到高，一次调用只走一阶）：
+            0. 清工具结果（零 LLM，保留最近 N 条工作现场）：改了即重发
             1. 旁路摘要替换（零 LLM）：有已生成但未替换进上下文的摘要 → 替换
             2. 压缩历史：把「已有摘要 + 当前 user 之前的内容」发压缩模型。
                压缩请求超窗 → 在副本上清历史轮工具结果后重试（全清）
@@ -3131,24 +3515,24 @@ class AgentLoop:
                压缩请求超窗 → 在副本上清当前轮工具结果后重试（50% → 25% → 0%）
             4. 全部失败 → 返回 False，由调用方如实上报，提示用户 /clear
 
+        阶梯 2/3 各自只执行一次（_emergency_history_done / _emergency_all_done）：
+        重发仍被拒说明这一阶做完还是压不下去，重复执行只会再烧一次 LLM 调用。
+
         Args:
             user_message: 本轮用户输入（保留签名兼容，当前未使用）
 
         Returns:
-            True 表示已重新组织上下文，主请求值得重试；False 表示所有阶梯耗尽。
+            True 表示上下文已被本阶改写，值得重发主请求验收；
+            False 表示所有阶梯都已走过且压不动，调用方应如实上报。
         """
         self._set_phase("compressing")
         try:
-            def converged() -> bool:
-                return not self._should_compress()
-
             # 阶梯 0：清工具结果（零 LLM），先拿信息密度最低的部分换空间
-            if self._shed_tools_before_compress() and converged():
+            if self._shed_tools_before_compress():
                 return True
 
             # 阶梯 1：旁路摘要替换（零 LLM），当前轮工作现场不动
-            self._maybe_compact_prefix(preserve_current=True, only_replace=True)
-            if converged():
+            if self._maybe_compact_prefix(preserve_current=True, only_replace=True):
                 return True
 
             # 阶梯 2：压缩历史，压缩请求超窗时清副本里的历史 tool 后重试
@@ -3159,15 +3543,19 @@ class AgentLoop:
                                  "（同步调用模型，可能需要数十秒）...")
                     if self._compact_history_with_shedding():
                         self._emergency_history_done = True
-                        if converged():
-                            return True
+                        return True
 
-            # 阶梯 3：历史已摘要化仍超窗 → 连当前轮往返一并压缩
+            # 阶梯 3：历史已摘要化仍超窗 → 连当前轮往返一并压缩。
+            # 做过一次仍被拒，说明摘要 + 保留尾部本身就超过真实窗口，
+            # 再压没有意义，直接如实失败，不再重复烧 LLM。
+            if self._emergency_all_done:
+                return False
             self._notify("[compact] 历史已摘要化仍超限，"
                          "正在把当前轮往返一并压缩...")
             if self._compress_all_with_shedding():
                 self._emergency_history_done = True
-                return converged()
+                self._emergency_all_done = True
+                return True
             return False
         finally:
             self._set_phase("idle")
