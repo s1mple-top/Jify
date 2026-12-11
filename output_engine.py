@@ -5,6 +5,7 @@ Jify Output Engine — 终端渲染、状态行、动画线程、输出缓冲。
 
 import json
 import io
+import logging
 import math
 import random
 import re
@@ -187,6 +188,8 @@ def sa_frame() -> str:
 from term_state import termios_lock, restore_terminal_sane  # noqa: E402
 from theme import JifyTheme  # noqa: F401  re-export：既有 `from output_engine import JifyTheme` 保持不变
 
+logger = logging.getLogger(__name__)
+
 
 class OutputEngine:
     # 最终回答前的固定长度分隔线（长度固定，不随终端宽度变化）
@@ -213,6 +216,7 @@ class OutputEngine:
         "Use /model <name> to switch language models",
         "Use /sessions to list recent conversations",
         "Use /resume <id> to continue a past session",
+        "Use /compact to compress the conversation into a summary",
         "Use /clear to reset conversation history",
         "Use /jify to analyze the current project",
         "Use /exit to quit Jify",
@@ -260,6 +264,10 @@ class OutputEngine:
         self._think_buffer: str = ""
         self._think_header_emitted: bool = False
         self._show_thinking: bool = True
+
+        # 工具调用参数是否完整展示（不截断）。由 /tools 切换。
+        # 默认关闭：保持摘要展示，长参数折成短预览。
+        self._show_tool_full: bool = False
 
         self._md_cache: Dict[str, Markdown] = {}
 
@@ -366,6 +374,14 @@ class OutputEngine:
         self._show_thinking = value
         if not value:
             self._think_buffer = ""
+
+    @property
+    def show_tool_full(self) -> bool:
+        return self._show_tool_full
+
+    @show_tool_full.setter
+    def show_tool_full(self, value: bool):
+        self._show_tool_full = bool(value)
 
     @property
     def phrase(self) -> str:
@@ -845,6 +861,15 @@ class OutputEngine:
                 console=self._console,
                 refresh_per_second=60,
                 transient=True,
+                # 自己管刷新，不用 Rich 的刷新线程。Rich 的 _RefreshThread 与
+                # 普通 print 之间只靠 process_renderables 里那一小段锁互斥：
+                # 它算出「光标上移 N 行」后即释放锁，真正写终端时已无保护。
+                # 我们的压缩提示/工具输出恰好在同一时刻 print，两次
+                # position_cursor 交错就会把旧状态栏残留在屏幕上（表现为
+                # 打印一条提示，上面多出一行过期的计时状态栏）。
+                # 关掉它之后，所有刷新都发生在本类的动画线程里，与
+                # queue_output 的打印共用 _anim_lock，彻底串行。
+                auto_refresh=False,
                 # 兜底：status_line 已按终端高度分配行数预算，理论上不会超；
                 # 但 tip / 估算偏差仍可能溢出，此时裁掉而不是让光标上移越界
                 vertical_overflow="ellipsis",
@@ -875,6 +900,7 @@ class OutputEngine:
                 console=self._console,
                 refresh_per_second=60,
                 transient=True,
+                auto_refresh=False,   # 同 start_round：刷新交给本类动画线程
                 vertical_overflow="ellipsis",
             )
             self._live.start()
@@ -919,57 +945,78 @@ class OutputEngine:
     def _start_animation(self) -> None:
         if self._anim_thread is not None and self._anim_thread.is_alive():
             return
-        self._anim_stop.clear()
+        # 每一代动画线程独占一个 Event，而不是复用同一个再 clear()。
+        # _stop_animation 的 join 有 1 秒超时，超时后仍会把 _anim_thread 置
+        # None；此时旧线程可能还没退出。若复用的是同一个 Event，下一次
+        # clear() 会把它一起唤醒，两条线程就以 60fps 同时重绘同一块 Live。
+        # 换新 Event 后旧线程看到的是自己那份（已 set），跑完当前帧即退出。
+        self._anim_stop = threading.Event()
+        stop_event = self._anim_stop
 
         def _loop() -> None:
             last_tick = time.monotonic()
-            while not self._anim_stop.is_set():
+            while not stop_event.is_set():
                 now = time.monotonic()
                 dt = max(now - last_tick, 0.001)
                 last_tick = now
 
-                with self._anim_lock:
-                    if self._anim_sent < self._anim_target:
-                        gap = self._anim_target - self._anim_sent
-                        alpha = 1.0 - math.exp(-dt / 0.2)
-                        step = max(1, int(gap * alpha + 0.5))
-                        self._anim_sent = min(self._anim_sent + step, self._anim_target)
-                    if self._anim_recv < self._anim_recv_target:
-                        gap = self._anim_recv_target - self._anim_recv
-                        alpha = 1.0 - math.exp(-dt / 0.2)
-                        step = max(1, int(gap * alpha + 0.5))
-                        self._anim_recv = min(self._anim_recv + step, self._anim_recv_target)
+                # 任何渲染异常都不能让线程退出：Rich 的自动刷新线程已关闭，
+                # 本线程是状态栏唯一的重绘来源。一旦死掉，状态栏会永久冻结在
+                # 最后一帧（计时停住、token 数不动），直到本轮结束才随 Live
+                # 停止而消失。宽幅地兜住，宁可少画一帧也要活着。
+                try:
+                    self._tick_frame(dt)
+                except Exception:
+                    logger.debug("status animation frame failed", exc_info=True)
 
-                    elapsed = time.time() - self._session_start_time
-                    phrase = self._phrase
-                    sent = self._anim_sent
-                    recv = self._anim_recv
-                    phase = self._model_phase
-                    wf_status = self._workflow_status
-                    team_snapshot = dict(self._team_workers)
-                    todos_snapshot = list(self._todos) if self._todos else None
-                    subagent_snapshot = {k: dict(v) for k, v in self._subagents.items()}
-
-                    tip_text = ""
-                    now_tip = time.monotonic()
-                    if now_tip - self._tip_last_tick > 5.0:
-                        self._tip_index = (self._tip_index + 1) % len(self.TIPS)
-                        self._tip_last_tick = now_tip
-                    tip_text = self.TIPS[self._tip_index] if not team_snapshot and not todos_snapshot and not wf_status and not subagent_snapshot else ""
-
-                    if self._live is not None and self._live_active:
-                        wave = time.monotonic() * 3.0
-                        self._live.update(
-                            self.status_line(phrase, elapsed, sent, recv, wave, phase,
-                                             wf_status, team_snapshot, todos_snapshot,
-                                             subagents=subagent_snapshot or None,
-                                             tip=tip_text)
-                        )
-
-                self._anim_stop.wait(1 / 60)
+                stop_event.wait(1 / 60)
 
         self._anim_thread = threading.Thread(target=_loop, daemon=True)
         self._anim_thread.start()
+
+    def _tick_frame(self, dt: float) -> None:
+        """画一帧状态栏。抽出来只为让动画循环能整帧 try/except。"""
+        with self._anim_lock:
+            if self._anim_sent < self._anim_target:
+                gap = self._anim_target - self._anim_sent
+                alpha = 1.0 - math.exp(-dt / 0.2)
+                step = max(1, int(gap * alpha + 0.5))
+                self._anim_sent = min(self._anim_sent + step, self._anim_target)
+            if self._anim_recv < self._anim_recv_target:
+                gap = self._anim_recv_target - self._anim_recv
+                alpha = 1.0 - math.exp(-dt / 0.2)
+                step = max(1, int(gap * alpha + 0.5))
+                self._anim_recv = min(self._anim_recv + step, self._anim_recv_target)
+
+            elapsed = time.time() - self._session_start_time
+            phrase = self._phrase
+            sent = self._anim_sent
+            recv = self._anim_recv
+            phase = self._model_phase
+            wf_status = self._workflow_status
+            team_snapshot = dict(self._team_workers)
+            todos_snapshot = list(self._todos) if self._todos else None
+            subagent_snapshot = {k: dict(v) for k, v in self._subagents.items()}
+
+            now_tip = time.monotonic()
+            if now_tip - self._tip_last_tick > 5.0:
+                self._tip_index = (self._tip_index + 1) % len(self.TIPS)
+                self._tip_last_tick = now_tip
+            tip_text = self.TIPS[self._tip_index] if not team_snapshot and not todos_snapshot and not wf_status and not subagent_snapshot else ""
+
+            if self._live is not None and self._live_active:
+                wave = time.monotonic() * 3.0
+                # auto_refresh=False：update 不会自己刷屏，必须显式刷新。
+                # 这里持着 _anim_lock，而 queue_output 的打印也持同一把锁，
+                # 因此「重绘状态栏」与「打印一条输出」天然串行，不会出现
+                # 光标定位交错的残影。
+                self._live.update(
+                    self.status_line(phrase, elapsed, sent, recv, wave, phase,
+                                     wf_status, team_snapshot, todos_snapshot,
+                                     subagents=subagent_snapshot or None,
+                                     tip=tip_text),
+                    refresh=True,
+                )
 
     def _stop_animation(self) -> None:
         if self._anim_thread is None:
@@ -995,22 +1042,48 @@ class OutputEngine:
                 self._anim_recv_target = recv
 
     def update_status(self, phrase: str, elapsed: float, sent: int, recv: int) -> None:
-        if self._live:
-            self._live.update(self.status_line(phrase, elapsed, sent, recv))
+        # 必须与动画线程 / queue_output 共用 _anim_lock：Rich 的
+        # process_renderables 在 Live._lock 内算完「光标上移 N 行」就释放锁，
+        # 真正写终端时已无保护（见 start_round 处注释）。不加锁的 refresh
+        # 会与动画线程的帧抢占，擦掉错误的行区间。
+        with self._anim_lock:
+            if self._live:
+                # 同样需要显式 refresh（Live 已关 auto_refresh）
+                self._live.update(self.status_line(phrase, elapsed, sent, recv),
+                                  refresh=True)
 
     # Output
     def queue_output(self, renderable) -> None:
-        if self._input_active.is_set():
-            self._pending_output.append(renderable)
-            return
+        # append 与 _flush_pending 必须共用 _anim_lock：后者是「遍历完再
+        # clear()」，若生产者在遍历结束、clear() 之前落进来，该条会被一并
+        # 清掉且从未打印（静默丢失）。
         with self._anim_lock:
+            if self._input_active.is_set():
+                self._pending_output.append(renderable)
+                return
             if self._live_active and self._live is not None:
                 self._live.console.print(renderable)
+                # 打印会占用光标当前所在行，把状态栏顶上去。auto_refresh 已关，
+                # 这里必须主动重绘一次，否则用户会看到「新输出紧贴着一行过期
+                # 状态栏」，要等动画线程下一帧（约 16ms）才恢复。
+                try:
+                    self._live.refresh()
+                except Exception:
+                    pass
             else:
                 self._console.print(renderable)
 
     def set_input_active(self, active: bool) -> None:
-        self._input_active.set() if active else self._input_active.clear()
+        if active:
+            self._input_active.set()
+            return
+        self._input_active.clear()
+        # 退出输入态时立刻补刷：否则输入期间到达的后台输出（如 P2P 消息）
+        # 会一直压到下一轮结束才出现，延迟可达数分钟，且排在下一轮回答之后，
+        # 容易被读成本轮内容。先判空再取锁——空队列是常态，不必为此等
+        # 动画线程的一帧终端写。
+        if self._pending_output:
+            self._flush_pending()
 
     def prepare_for_input(self) -> None:
         # prompt_toolkit 进入前先恢复终端到 sane 状态，兜底修复上次交互遗留的
@@ -1489,7 +1562,12 @@ class OutputEngine:
 
     # Tool call formatting
     @classmethod
-    def format_tool_call(cls, name: str, args: str) -> tuple:
+    def format_tool_call(cls, name: str, args: str, full: bool = False) -> tuple:
+        """渲染一行工具调用摘要。
+
+        full=True 时不做长度截断（/tools full），参数原样展示；
+        默认仍是摘要模式，长参数折成短预览。
+        """
         try:
             parsed = json.loads(args)
         except (json.JSONDecodeError, TypeError):
@@ -1498,14 +1576,17 @@ class OutputEngine:
         if name == "read_file":
             path = parsed.get("path", "")
             if isinstance(path, str):
-                display_path = path.rsplit("/", 1)[-1] if path else "…"
+                if full:
+                    display_path = path or "…"
+                else:
+                    display_path = path.rsplit("/", 1)[-1] if path else "…"
                 return (f"• Read({display_path})", None)
 
         if name == "exec":
             command = parsed.get("command", "")
             if isinstance(command, str):
                 escaped = command.replace("\n", "\\n")
-                if len(escaped) > 120:
+                if not full and len(escaped) > 120:
                     escaped = escaped[:117] + "…"
                 return (f"• {name}", f'    ⎿ "{escaped}"')
 
@@ -1515,7 +1596,7 @@ class OutputEngine:
             mock = parsed.get("mock_params", None)
             if isinstance(code, str):
                 code_escaped = code.replace("\n", "\\n")
-                if len(code_escaped) > 120:
+                if not full and len(code_escaped) > 120:
                     code_escaped = code_escaped[:117] + "…"
             else:
                 code_escaped = ""
@@ -1530,7 +1611,7 @@ class OutputEngine:
         if key and key in parsed:
             value = parsed[key]
             if isinstance(value, str):
-                if len(value) > 80:
+                if not full and len(value) > 80:
                     value = "…" + value[-77:]
                 detail = f'    ⎿ "{value}"'
             else:
@@ -1539,7 +1620,7 @@ class OutputEngine:
 
         for v in parsed.values():
             if isinstance(v, str) and v:
-                preview = v[:80] + ("…" if len(v) > 80 else "")
+                preview = v if full else v[:80] + ("…" if len(v) > 80 else "")
                 return (name_line, f'    ⎿ "{preview}"')
         return (name_line, None)
     #
