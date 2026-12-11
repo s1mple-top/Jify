@@ -269,7 +269,8 @@ class CLIConsole(BaseStreamConsumer):
             self._output.queue_output(Text(
                 "⚠ 连接中断：LLM 服务端在响应未完成时关闭了连接。\n"
                 "   这通常是因为上下文过长超出模型窗口限制。\n"
-                "   建议使用 /clear 清除对话历史后重试。",
+                "   建议使用 /compact force 丢弃最旧内容后重试，"
+                "或 /clear 清除对话历史。",
                 style=JifyTheme.RED))
         else:
             self._output.queue_output(Text(f"⚠ 流读取异常: {error_msg}", style=JifyTheme.RED))
@@ -330,7 +331,10 @@ class CLIConsole(BaseStreamConsumer):
                 tool_args = {}
             path = tool_args.get("path", "")
             if isinstance(path, str):
-                display_path = path.rsplit("/", 1)[-1] if path else "…"
+                if self._output.show_tool_full:
+                    display_path = path or "…"
+                else:
+                    display_path = path.rsplit("/", 1)[-1] if path else "…"
             else:
                 display_path = str(path) if path else "…"
             limit = tool_args.get("limit", "All")
@@ -340,7 +344,9 @@ class CLIConsole(BaseStreamConsumer):
                 f"  ⎿  Read {limit} lines", style=JifyTheme.SUBTLE
             ))
         elif args_str:
-            name_line, detail_line = OutputEngine.format_tool_call(name, args_str)
+            name_line, detail_line = OutputEngine.format_tool_call(
+                name, args_str, full=self._output.show_tool_full
+            )
             self._output.queue_output(Text(""))
             self._output.queue_output(Text(name_line, style="bold white"))
             if detail_line:

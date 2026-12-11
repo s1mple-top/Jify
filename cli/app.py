@@ -62,6 +62,8 @@ SLASH_COMMANDS: Dict[str, str] = {
     "model": "切换模型 (switch model)  —  /model <model_name>",
     "refresh_config": "重载 config.yaml (reload config)  —  /refresh_config",
     "approve": "审批开关 (toggle approval)  —  /approve <yes|no>",
+    "tools": "工具参数完整展示开关 (toggle full tool args)  —  /tools <full|brief>",
+    "compact": "压缩上下文为摘要 (compact context now)  —  /compact [force]",
     "resume": "加载历史对话 (load session)  —  /resume <session_id>",
     "sessions": "列出最近对话会话 (list sessions)  —  /sessions",
     "clear": "清除对话历史 (clear history)  —  /clear",
@@ -112,6 +114,24 @@ class SlashCompleter(Completer):
             if rest.startswith(" "):
                 prefix = rest[1:].lstrip()
                 for name in ("yes", "no"):
+                    if name.startswith(prefix):
+                        yield Completion(name, start_position=-len(prefix))
+                return
+        # /tools <full|brief> 子命令补全
+        if text.startswith("/tools"):
+            rest = text[len("/tools"):]
+            if rest.startswith(" "):
+                prefix = rest[1:].lstrip()
+                for name in ("full", "brief"):
+                    if name.startswith(prefix):
+                        yield Completion(name, start_position=-len(prefix))
+                return
+        # /compact <force> 子命令补全
+        if text.startswith("/compact"):
+            rest = text[len("/compact"):]
+            if rest.startswith(" "):
+                prefix = rest[1:].lstrip()
+                for name in ("force",):
                     if name.startswith(prefix):
                         yield Completion(name, start_position=-len(prefix))
                 return
@@ -1729,7 +1749,8 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta(f"  用法: /model <model_name>")
                         divider()
                         continue
-                    if not agent_cli.config.activate_model(arg):
+                    # 先校验模型名：不存在的名字不该闪一下 spinner
+                    if not agent_cli.config.get_model_config(arg):
                         names = agent_cli.config.model_names
                         if names:
                             meta(f"  ✗ 未找到模型配置: {arg}")
@@ -1737,11 +1758,29 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         else:
                             meta(f"  ✗ 未配置多模型列表，无法切换")
                             meta(f"  请在 config.yaml 的 models 字段中配置模型")
-                    else:
-                        agent_cli.agent.clear_reasoning_content()
-                        meta(f"  已切换模型 → {arg}")
-                        meta(f"    provider: {agent_cli.config.provider}")
-                        meta(f"    base_url: {agent_cli.config.base_url}")
+                        divider()
+                        continue
+                    # 先同步确认目标模型此刻可连通，通了才真的切：切到一个连不通
+                    # 的端点上，当前这轮对话直接废掉，派生参数也一起被改成错的。
+                    # 这一步只判连通性（单次、极小输出），不推断窗口 —— 窗口
+                    # 只来自 name 标注与系列映射。
+                    with console.status(
+                        "  正在检查模型连通性... (checking connectivity)",
+                        spinner="dots",
+                        spinner_style=JifyTheme.SUBTLE,
+                    ):
+                        ok = agent_cli.config.activate_model(arg, verify=True)
+                    if not ok:
+                        reason = (agent_cli.config.last_activate_error
+                                  or "连通性检查失败 (connectivity check failed)")
+                        meta(f"  ✗ 未切换，仍使用当前模型 (not switched, keeping current model)")
+                        meta(f"    {reason}")
+                        divider()
+                        continue
+                    agent_cli.agent.clear_reasoning_content()
+                    meta(f"  已切换模型 → {arg}")
+                    meta(f"    provider: {agent_cli.config.provider}")
+                    meta(f"    base_url: {agent_cli.config.base_url}")
                     divider()
                     continue
                 elif cmd == "refresh_config":
@@ -1765,6 +1804,61 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta(f"  当前审批: {state}")
                         meta("  用法: /approve no  关闭审批")
                         meta("        /approve yes 重新开启")
+                    divider()
+                    continue
+                elif cmd == "tools":
+                    engine = agent_cli.cli_console._output
+                    val = arg.strip().lower()
+                    if val in ("full", "on", "yes"):
+                        engine.show_tool_full = True
+                        meta("  ✓ 工具参数完整展示（不截断）")
+                        meta("    切回摘要: /tools brief")
+                    elif val in ("brief", "off", "no"):
+                        engine.show_tool_full = False
+                        meta("  ✓ 工具参数摘要展示（长参数折成短预览）")
+                        meta("    切回完整: /tools full")
+                    else:
+                        state = "完整（不截断）" if engine.show_tool_full else "摘要（截断）"
+                        meta(f"  当前工具展示: {state}")
+                        meta("  用法: /tools full   参数完整展示")
+                        meta("        /tools brief  参数折成短预览")
+                    divider()
+                    continue
+                elif cmd == "compact":
+                    # 手动压缩：不检查阈值，用户要求压就压。同步调用摘要模型，
+                    # 大历史下可能数十秒，故用 spinner 提示而不是静默等待。
+                    # force = 允许丢弃最旧内容：只在压缩请求本身超窗时生效，
+                    # 这是「宁可有损也要压下」的显式授权。
+                    force = arg.strip().lower() in ("force", "-f", "--force", "yes", "on")
+                    with console.status(
+                        "  正在压缩上下文..." + ("（允许丢弃最旧内容）" if force else ""),
+                        spinner="dots",
+                        spinner_style=JifyTheme.SUBTLE,
+                    ):
+                        try:
+                            info = agent_cli.agent.compact_now(force=force)
+                        except KeyboardInterrupt:
+                            meta("  ✗ 压缩已取消，上下文保持原样")
+                            divider()
+                            continue
+                        except Exception as e:
+                            meta(f"  ✗ 压缩失败: {e}")
+                            divider()
+                            continue
+                    if not info["ok"]:
+                        meta(f"  ✗ 未压缩: {info['reason']}")
+                        divider()
+                        continue
+                    saved = info["before_tokens"] - info["after_tokens"]
+                    pct = (saved / info["before_tokens"] * 100
+                           if info["before_tokens"] else 0)
+                    suffix = "（已丢弃最旧内容）" if info.get("forced") else ""
+                    meta(f"  ✓ 已压缩上下文{suffix}"
+                         f"  {info['before_messages']} → {info['after_messages']} 条消息")
+                    meta(f"    估算 token: {info['before_tokens']:,} → "
+                         f"{info['after_tokens']:,}（省 {saved:,}, 约 {pct:.0f}%）")
+                    if info["after_tokens"] >= info["before_tokens"]:
+                        meta("    注: 摘要比原文更长，历史已折叠但总量未降")
                     divider()
                     continue
                 elif cmd == "sessions":
