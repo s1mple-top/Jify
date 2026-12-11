@@ -163,6 +163,7 @@ Type `/` in a chat to trigger autocompletion:
 | `/resume <id>`  | 恢复历史对话 / Resume a history session                      |
 | `/sessions`     | 列出最近对话会话 / List recent sessions                      |
 | `/clear`        | 清除对话历史 / Clear chat history                            |
+| `/compact [force]` | 立即压缩上下文为摘要，不检查是否已接近窗口上限（保留最近一组往返）；`force` 允许在压缩请求本身超窗时丢弃最旧内容 / Compact context into a summary now, regardless of current usage (keeps the latest round-trip); `force` allows dropping the oldest content if the compaction request itself overflows the window |
 | `/help`         | 显示帮助信息 / Show help                                     |
 | `/hook`         | 显示已加载的 Hook / Show loaded hooks                        |
 | `/skill`        | 列出可用 Skill / List available skills                       |
