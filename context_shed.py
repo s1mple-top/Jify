@@ -244,6 +244,16 @@ def _get_tool_call_id(m) -> str:
     return v or ""
 
 
+def _get_thinking_blocks(m) -> list:
+    v = m.get("thinking_blocks") if isinstance(m, dict) else getattr(m, "thinking_blocks", None)
+    return v or []
+
+
+def _get_reasoning_content(m) -> str:
+    v = m.get("reasoning_content") if isinstance(m, dict) else getattr(m, "reasoning_content", None)
+    return v or ""
+
+
 _ORIGINAL_LEN_RE = re.compile(r"原始\s*(\d+)\s*字符")
 
 
@@ -455,12 +465,39 @@ def shed_tool_results(messages, start: int, end: int, ratio: float,
             pass
 
     if notify:
-        notify(
-            f"[compact] 已清理 {len(plan)} 条工具结果（按体积降序），"
-            f"节省约 {saved} 字符（原文可 session_search 召回）"
-        )
+        notify(f"[compact] 已清理 {len(plan)} 条 tool result，"
+               f"节省约 {saved} 字符")
     return True, saved
 
+
+
+def estimate_chars(messages) -> int:
+    """按「真正会进入请求体」的字符数估算上行体积。
+
+    只统计 content / tool_calls / thinking_blocks(reasoning_content)，
+    与 estimate_tokens 的字段集完全一致 —— 两套度量只差量纲（字节 vs 字符），
+    方向性差异（中文：字节口径更高；英文/代码：字符口径更高）因此得以保留。
+
+    不能用 len(str(m))：Message 是 dataclass、dict 的 repr 还会带引号与转义，
+    连 role= / content= / None 这些字段名都算进去。短消息上误差可达数十倍
+    （content="ok" 的 tool 消息：真实 5 字符，str(m) 是 128 字符，25.6 倍），
+    折算成 token 后会让「字符口径」在上下文只用了三成窗口时就判超阈值。
+
+    只用于压缩判定；UI 的字符计数不受影响。
+    """
+    total = 0
+    for m in messages:
+        total += len(_get_content(m))
+        tcs = _get_tool_calls(m)
+        if tcs:
+            total += len(str(tcs))
+        # 与 estimate_tokens 同样二者取其一，避免重复计数
+        blocks = _get_thinking_blocks(m)
+        if blocks:
+            total += len(str(blocks))
+        else:
+            total += len(_get_reasoning_content(m) or "")
+    return total
 
 
 def estimate_tokens(messages) -> int:
@@ -481,6 +518,19 @@ def estimate_tokens(messages) -> int:
         tcs = _get_tool_calls(m)
         if tcs:
             total += (len(str(tcs).encode("utf-8")) + 3) // 4
+        # 思考内容同样上行，思考型模型单条可达数万 token，漏算会让压缩判定
+        # 严重低估。thinking_blocks 与 reasoning_content 二者只回传其一
+        # （anthropic 走 thinking_blocks，OpenAI 兼容走 reasoning_content），
+        # 故优先取 blocks，缺失时才退回 reasoning_content，避免重复计数。
+        # 例外：anthropic 未开 thinking 时两者都不上行，此时算多了 —— 刻意
+        # 选这个方向：高估只是早压一次，低估会直接把超窗请求发出去。
+        blocks = _get_thinking_blocks(m)
+        if blocks:
+            total += (len(str(blocks).encode("utf-8")) + 3) // 4
+        else:
+            reasoning = _get_reasoning_content(m)
+            if reasoning:
+                total += (len(reasoning.encode("utf-8")) + 3) // 4
     return total
 
 
@@ -507,7 +557,7 @@ _SHED_PLANS = (
 
 
 def compress_with_shedding(body, cur_start: int, summarize_fn, notify=None,
-                           chunking_fn=None) -> str:
+                           chunking_fn=None, should_shed=None) -> str:
     """压缩一段消息；压缩请求本身超窗时，在副本上逐级清工具结果后重试。
 
     主 agent 与 subagent 共用。清理只作用于 `copy.deepcopy(body)` 出来的
@@ -526,6 +576,10 @@ def compress_with_shedding(body, cur_start: int, summarize_fn, notify=None,
         notify: 可选回调 (str) -> None，通报每级清理
         chunking_fn: (messages) -> str，可选的最后手段。所有清理级别都失败后
             才调用，允许它降级为分块压缩（耗时更长但能保留内容）。
+        should_shed: 可选谓词 () -> bool，返回 False 表示「上一次失败与输入
+            体积无关」（如连接失败、鉴权错误）。此时继续清工具结果、分块、再
+            重试都是白烧：清掉的内容换不回任何东西，还给用户误导性的「超窗」
+            提示。默认 None 保持旧行为（失败一律按超窗处理）。
 
     Returns:
         摘要文本；所有级别都失败时返回空串。
@@ -535,6 +589,10 @@ def compress_with_shedding(body, cur_start: int, summarize_fn, notify=None,
                                    for label, cur, ratio in _SHED_PLANS]
     for label, current_turn, ratio in plan:
         if ratio is not None:
+            if should_shed is not None and not should_shed():
+                # 上一次失败不是体积问题 -> 清工具结果救不了，直接放弃，
+                # 把失败信号如实交回调用方（它决定重试还是上报）
+                return ""
             lo, hi = ((cur_start, len(work)) if current_turn else (0, cur_start))
             changed, saved = shed_tool_results(work, lo, hi, ratio)
             if not changed:
@@ -547,6 +605,8 @@ def compress_with_shedding(body, cur_start: int, summarize_fn, notify=None,
             return summary
     # 所有省事的手段都失败了，才允许分块压缩这最后一搏
     if chunking_fn is not None:
+        if should_shed is not None and not should_shed():
+            return ""
         if notify:
             notify("[compact] 清理工具结果后仍超窗，改用分块压缩（最后手段）...")
         return chunking_fn(work) or ""
