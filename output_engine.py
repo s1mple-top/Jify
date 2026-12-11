@@ -218,7 +218,7 @@ class OutputEngine:
         "Use /resume <id> to continue a past session",
         "Use /compact to compress the conversation into a summary",
         "Use /clear to reset conversation history",
-        "Use /jify to analyze the current project",
+        "Use /jify to analyze the project in your current directory",
         "Use /exit to quit Jify",
     ]
 
