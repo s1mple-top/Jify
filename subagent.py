@@ -8,7 +8,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from tools.registry import registry, _subagent_whitelist
 from tools.call_context import is_cancelled
-from context_shed import (compress_with_shedding, estimate_tokens,
+from context_shed import (compress_with_shedding, estimate_chars,
+                          estimate_tokens,
                           merge_adjacent_user_messages,
                           persist_large_result, serialize_for_summary,
                           SUMMARY_HEADER)
@@ -52,10 +53,12 @@ _SUMMARY_COOLDOWN_STEPS = (2.0, 8.0, 30.0, 60.0)
 _SUMMARY_TIMEOUT = 150.0
 _SUMMARY_ATTEMPTS = 2
 
-# 反应式重试次数上限：服务端已明确报超窗、本地强制压缩后重发。
-# 与主 agent 的 emergency_compress_limit 同义，但按「一次任务」计而非「一轮对话」——
-# worker 是短命任务，压三次还不收敛说明这题的历史已经压不动了，继续只是空烧。
-_OVERFLOW_RETRY_LIMIT = 3
+# 反应式重试次数上限：服务端已明确报超窗、本地强制压缩后重发。0 表示不限制。
+# 与主 agent 的 emergency_compress_limit 同义。不限制不等于会死循环：
+# _compact_context 在没有可压的中间段（cut <= anchor+1）时返回 False，
+# 调用方随即 raise；而且它的 keep_rounds 会随压缩次数递减，保留段过大时
+# 逐步让出更多正文，最终必然走到无可压。
+_OVERFLOW_RETRY_LIMIT = 0
 
 # 摘要调用的角色约束。没有它时，模型会把「待压缩的历史」当成待办任务接着做
 # （输出有结论、有时甚至带工具调用），下游却把它当摘要写回，历史就此清零。
@@ -387,7 +390,7 @@ class SubagentRunner:
 
     def _context_tokens_legacy(self, messages: List[Dict]) -> int:
         """字符口径（字符数 ÷ 2），与主 agent 的 _context_tokens_legacy 同口径。"""
-        return sum(len(str(m)) for m in messages) // 2
+        return estimate_chars(messages) // 2
 
     def _calibrate_estimate_ratio(self, messages: List[Dict],
                                   input_tokens: int, msg_count: int) -> None:
@@ -538,7 +541,7 @@ class SubagentRunner:
             tokens = max(0, prefix) + self._estimate_tokens_calibrated(history[idx:])
         else:
             tokens = self._estimate_tokens_calibrated(history)
-        legacy = sum(len(str(m)) for m in history) // 2
+        legacy = estimate_chars(history) // 2
         return tokens > threshold or legacy > threshold
 
     def compact_history(self, history: List[Dict], task: str,
@@ -689,8 +692,8 @@ class SubagentRunner:
                 on_progress("token_update", {"sent": sent_est, "recv": recv_est})
 
             last_content = ""
-            # 反应式压缩计数：服务端已明确报超窗时累计，一次任务内上限
-            # _OVERFLOW_RETRY_LIMIT。与预防式的 _compact_context 互不影响。
+            # 反应式压缩计数：只用于日志与进度展示，不再设上限
+            # （_OVERFLOW_RETRY_LIMIT = 0 表示不限制）。
             overflow_retries = 0
 
             def _record_stats() -> None:
@@ -806,7 +809,8 @@ class SubagentRunner:
                         if (is_cancelled(interrupt_event)
                                 or (should_stop is not None and should_stop())):
                             raise
-                        if (overflow_retries >= _OVERFLOW_RETRY_LIMIT
+                        if ((_OVERFLOW_RETRY_LIMIT > 0
+                             and overflow_retries >= _OVERFLOW_RETRY_LIMIT)
                                 or not _is_context_overflow(e)):
                             raise
                         # 服务端已明确说超窗 —— 本地估算必然低估，不能再拿
@@ -817,7 +821,7 @@ class SubagentRunner:
                         if on_progress:
                             on_progress("text", {
                                 "text": f"[上下文超窗] 已强制压缩后重试"
-                                        f"（{overflow_retries}/{_OVERFLOW_RETRY_LIMIT}）\n"})
+                                        f"（第 {overflow_retries} 次）\n"})
 
                 # 本次请求实际发送的消息条数：usage 锚点的游标。其后的新增
                 # 内容（本轮 assistant + tool 结果）由本地估算补齐。
