@@ -18,9 +18,9 @@ Start experiencing Jify — you will love it.
 
 Capabilities: programming / code analysis / vulnerability discovery (black-box & white-box) / CTF / penetration testing — security verification relies on the Docker sandbox.
 
-欢迎全球开发者贡献 PR。
+欢迎全球开发者贡献 PR。如果你想让你的个人想法在你使用的harness里实现而不用受制于特定的模型厂商，请提交你的PR给Jify并且使用Jify来进行你的日常工作
 
-Contributions from developers worldwide are welcome — PRs are always appreciated.
+Contributions from developers worldwide are welcome — PRs are always appreciated. If you want your own ideas to be implemented in the harness you use, without being constrained by a particular model vendor, submit your PR to Jify and use Jify for your daily work.
 
 [![Star](https://img.shields.io/github/stars/s1mple-top/Jify?style=social)](https://github.com/s1mple-top/Jify)
 
