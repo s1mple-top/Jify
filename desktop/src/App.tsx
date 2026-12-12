@@ -42,6 +42,9 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const apiRef = useRef<Api | null>(null)
+  // 无会话（或连接未就绪）时用户发出的第一条消息：等连接建立后补投，
+  // 否则这条输入只能丢掉，用户会以为发送失败了
+  const pendingChatRef = useRef<string | null>(null)
   const streamRef = useRef<HTMLDivElement | null>(null)
   // 是否由程序接管滚动：用户一动就置 false，下次发送重新接管
   const pinnedRef = useRef(true)
@@ -337,6 +340,13 @@ export default function App() {
       }
 
       ws.onopen = async () => {
+        // 连接建立前排队的那条消息先投递：后端在 accept 之后才进入接收循环，
+        // 此刻写入的消息会留在缓冲里等它读到，不会丢
+        const queued = pendingChatRef.current
+        if (queued !== null) {
+          pendingChatRef.current = null
+          ws.send(JSON.stringify({ type: 'chat', content: queued }))
+        }
         if (!sid) return
         // 切回历史会话：把已落库的对话铺回屏幕
         try {
@@ -369,6 +379,30 @@ export default function App() {
     },
     [appendNote, appendText, refreshSessions, t, updateLastAssistant, upsertTool],
   )
+
+  /**
+   * 断开连接并回到「无会话」状态。
+   * 删除会话、新建会话都走这里：不再立刻连出一个空壳会话，
+   * 用户敲下第一条消息时才真正建会话（见 sendToModel）。
+   */
+  const disconnect = useCallback(() => {
+    const ws = wsRef.current
+    // 先摘引用再 close：onclose 里靠 wsRef 是否为同一实例判断要不要提示断线
+    wsRef.current = null
+    ws?.close()
+    pendingChatRef.current = null
+    setSessionId('')
+    setTitle('')
+    setTurns([])
+    setTodos([])
+    setApprovals([])
+    setBusy(false)
+    setSummary('')
+    setWorkers({})
+    setPhase('idle')
+    setStatus({ key: 'status.idle' })
+    pinnedRef.current = true
+  }, [])
 
   // 启动：取后端地址并建立第一个会话
 
@@ -409,10 +443,18 @@ export default function App() {
   /** 真正发一轮提问给模型 */
   const sendToModel = useCallback(
     (content: string) => {
-      const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN || busy) return
+      if (busy) return
       // 主动提问一定回到跟随状态：哪怕刚才正在翻历史，也要看到新回答
       pinnedRef.current = true
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'chat', content }))
+      } else {
+        // 无会话（刚删/刚新建）或连接未就绪：先排队，连接一建立就投递。
+        // 带 sessionId 是断线恢复，空则让后端新建会话。
+        pendingChatRef.current = content
+        connect(sessionId || undefined)
+      }
       setTurns((prev) => [
         ...prev,
         { id: uid(), role: 'user', parts: [{ kind: 'text', text: content }] },
@@ -420,9 +462,8 @@ export default function App() {
       ])
       setBusy(true)
       setStatus({ key: 'status.thinking' })
-      ws.send(JSON.stringify({ type: 'chat', content }))
     },
-    [busy],
+    [busy, connect, sessionId],
   )
 
   const respondApproval = (approved: boolean, breakLoop = false, allowAll = false) => {
@@ -445,14 +486,12 @@ export default function App() {
     setApprovals((prev) => (allowAll ? [] : prev.slice(1)))
   }
 
-  const newChat = () => {
+  const newChat = useCallback(() => {
     // 运行中切走会让后端的输出流没有接收方，先让当前轮跑完
     if (busy) return
-    setTurns([])
-    setTodos([])
-    setTitle('')
-    connect()
-  }
+    // 只回到空状态，不预建会话：空会话不进侧栏，第一条消息才落成会话
+    disconnect()
+  }, [busy, disconnect])
 
   const openSession = (id: string) => {
     if (id === sessionId || busy) return
@@ -469,7 +508,9 @@ export default function App() {
       return
     }
     await apiRef.current?.deleteSession(id)
-    if (id === sessionId) newChat()
+    // 删掉的正是当前会话：回到空状态等用户开新话题，
+    // 不顺手建一个新会话（那样侧栏会立刻冒出一个空壳）
+    if (id === sessionId) disconnect()
     refreshSessions()
   }
 
@@ -689,7 +730,7 @@ export default function App() {
               <select
                 className="model-select"
                 value={model}
-                disabled={busy}
+                disabled={busy || !sessionId}
                 onChange={(e) => switchModel(e.target.value)}
               >
                 {models.map((m) => (
