@@ -23,8 +23,11 @@ class WebSocketConsole(BaseStreamConsumer):
     消息通过 _outgoing 队列产出，由 asyncio 侧 drain_outgoing() 异步推送到 WebSocket。
     """
 
-    def __init__(self, ws: WebSocket):
+    def __init__(self, ws: WebSocket, session_key: str = ""):
         self.ws = ws
+        # 本连接所属的 team 会话 key：event_bus 是多消费者共享的公共队列，
+        # 必须只取本会话的事件，否则会把别的会话的进度抢走（队列取一条少一条）。
+        self.session_key = session_key
         self.last_reasoning_content = ""
         # Anthropic 扩展思考块（按 content block index 分组），需随 assistant 消息原样回传
         self._thinking_blocks: Dict[int, Dict] = {}
@@ -80,12 +83,11 @@ class WebSocketConsole(BaseStreamConsumer):
         self._send({"type": "error", "content": message})
 
     def drain_events(self):
-        """优雅地清空 event_bus 里的内容，防止上一会话事件泄漏到下一会话。"""
-        while True:
-            try:
-                self.event_bus.get_nowait()
-            except queue.Empty:
-                break
+        """清空本会话的积压事件，防止上一轮/其他会话的事件泄漏到当前轮。
+
+        只清本会话（含未标记的公共事件），其余会话的暂存保留 —— 它们还要用。
+        """
+        self.event_bus.drop_for(self.session_key)
 
     async def drain_outgoing(self):
         """一次排空所有积压消息（由 asyncio 侧定期调用）。
@@ -102,14 +104,10 @@ class WebSocketConsole(BaseStreamConsumer):
             except queue.Empty:
                 break
 
-        while True:
-            try:
-                ev = self.event_bus.get_nowait()
-                payload = self._translate_event(ev)
-                if payload:
-                    await self.ws.send_json(payload)
-            except queue.Empty:
-                break
+        for ev in self.event_bus.drain_for(self.session_key):
+            payload = self._translate_event(ev)
+            if payload:
+                await self.ws.send_json(payload)
 
     def _translate_event(self, ev) -> Optional[dict]:
         """把 event_bus 的 UIEvent 翻译成前端可渲染的 ws 消息。

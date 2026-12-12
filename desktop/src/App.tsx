@@ -274,6 +274,12 @@ export default function App() {
             }
             break
           }
+          case 'team_snapshot':
+            // 建连时后端补发的全量快照：替换而非合并。
+            // drain_events 已把断线期间的事件丢掉，本地残留的只能是更早的旧值，
+            // 合并会让已收尾的 worker 留在面板上。
+            setWorkers((msg.workers as Record<string, TeamWorker>) || {})
+            break
           case 'diff':
             appendText('diff', String(msg.content ?? ''))
             break

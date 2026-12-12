@@ -761,6 +761,9 @@ class AgentLoop:
         self._session_messages: List[Message] = []
         self._session_messages_lock = threading.Lock()
         self._session_id: Optional[str] = None
+        # 本 Agent 所属的 team 会话标识（空 = 走 team 的默认槽位，即旧行为）。
+        # 同一个 team 池只服务一个会话，靠它把 worker 池/黑板隔离开。
+        self.team_key: str = ""
         # 保护 _session_id 的「检查-创建-赋值」序列：save_conversation 与
         # _persist_stream 可能在不同线程并发执行（gateway 断开时 save 走
         # to_thread，而 agent.run 仍在另一线程持续写 stream），无锁会导致
@@ -1363,10 +1366,17 @@ class AgentLoop:
             tool_schemas, initial_messages: Optional[List[Message]] = None) -> Dict[str, Any]:
         """run 入口：无论以何种方式退出（正常 / API 错误 / Ctrl+C 硬中断 / 任意异常），
         都保证本轮消息归档进 _session_messages，否则 /exit 后无法 /resume。"""
+        # 整轮对话都带上本会话的 team key：投递到 event_bus 的事件据此分流，
+        # 否则 gateway 多会话时公共队列里的事件分不清归属。工具线程由
+        # copy_context 继承这个值（见 _dispatch_with_config）。
+        from team import set_team_key, reset_team_key
+        tkey = set_team_key(self.team_key) if self.team_key else None
         try:
             return self._run_impl(message_id, user_message, system_prompt,
                                   console, tool_schemas, initial_messages)
         finally:
+            if tkey is not None:
+                reset_team_key(tkey)
             self._archive_current_turn()
 
     def _run_impl(self, message_id: str, user_message: str, system_prompt: str, console, tool_schemas,
@@ -1826,10 +1836,18 @@ class AgentLoop:
     def _dispatch_with_config(self, name: str, args: Dict[str, Any]) -> str:
         """在 worker 线程中注入当前 config 后执行工具，供 subagent_run 复用主 Agent 的 config。"""
         token = set_agent_config(self.config)
+        # 同时注入本会话的 team key：team_* 工具内部靠 get_leader() 无参取 leader，
+        # 只能从上下文里判断该用哪个会话的 worker 池。工具线程由 copy_context
+        # 派生，这里 set 的 key 对该线程内所有工具调用可见。
+        # 延迟导入：team 依赖 subagent，顶层导入会形成环。
+        from team import set_team_key, reset_team_key
+        tkey = set_team_key(self.team_key) if self.team_key else None
         try:
             return registry.dispatch(name, args)
         finally:
             reset_agent_config(token)
+            if tkey is not None:
+                reset_team_key(tkey)
 
     def _execute_tools(self, tool_calls: List[Dict[str, Any]],
                        pre_results: Dict[str, str] = None) -> List[ToolCall]:
@@ -3697,7 +3715,9 @@ class AgentLoop:
         # 传播中断到 Team 模式：中断正在执行的 Worker 任务（不关闭团队结构）
         try:
             from team import get_leader
-            leader = get_leader()
+            # 显式传本会话的 key：interrupt() 可能在事件循环线程被调用，
+            # 那里不一定有工具上下文，不能让 ContextVar 决定中断哪个会话的 worker。
+            leader = get_leader(self.team_key)
             if leader is not None:
                 leader.interrupt()
         except Exception:

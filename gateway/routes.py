@@ -201,6 +201,11 @@ def _flush_evicted(evicted: list) -> None:
             logger.debug("evict purge approval failed: %s", s.session_id, exc_info=True)
         # 放在保存之后：shutdown 只投哨兵不阻塞，但保存必须先生效
         s.agent.ctx.shutdown()
+        # 本会话独占的 worker 池：会话已离开内存，线程没有继续留着的理由
+        try:
+            _release_team(getattr(s.agent, "team_key", ""))
+        except Exception:
+            logger.debug("evict team release failed: %s", s.session_id, exc_info=True)
 
 
 def _start_sweeper() -> None:
@@ -231,7 +236,6 @@ def _create_session(user_id: str, session_id: Optional[str] = None) -> GatewaySe
     import copy
     config = copy.deepcopy(_gw_config)
     agent = AgentLoop(agent_config=config)
-    _ensure_team_initialized(agent, config)
     restored = None
     if session_id:
         # 从 DB 恢复历史会话：注入 resume 上下文并接管 DB session_id，
@@ -244,6 +248,8 @@ def _create_session(user_id: str, session_id: Optional[str] = None) -> GatewaySe
     if not session_id:
         # 新建会话：统一使用 DB 8-hex 会话 id（_ensure_session 幂等，失败降级 uuid）
         session_id = agent._ensure_session() or uuid.uuid4().hex[:8]
+    # team 必须等会话 id 定下来再初始化：它就是隔离 worker 池的 key
+    _ensure_team_initialized(agent, config, session_id)
     session = GatewaySession(
         session_id=session_id,
         user_id=user_id,
@@ -291,24 +297,55 @@ def _list_sessions(user_id: str) -> list:
         return items
 
 
-def _ensure_team_initialized(agent: AgentLoop, config) -> None:
-    """初始化 Team 模式（对齐 cli/app.py 的 JifyCLI.__init__）。
+def _ensure_team_initialized(agent: AgentLoop, config, team_key: str) -> None:
+    """为本会话初始化一套独立的 Team 模式（worker 池 + 黑板按会话隔离）。
 
-    gateway 此前只创建 AgentLoop，未注册 TeamLeader，导致模型调用任意 team_*
-    工具都拿到 "Team 模式未启动" 错误。team 是进程内全局单例（team.set_leader /
-    get_leader 用模块级变量），故仅在尚未注册时初始化一次，避免重复 new session
-    时覆盖 leader 导致旧 worker 线程泄漏。
+    改造前这里是进程级单例：只有第一个会话能注册 leader，之后所有会话共用同一
+    批 worker。worker 的 _history 跨任务保留，于是会话 A 的内容会被会话 B 读到；
+    event_bus 又只有一个队列，两个连接还会抢同一批进度事件。现在按 team_key
+    分槽位注册，各会话各拿自己那套。
+
+    team_key 用会话 id，同时写进 agent.team_key —— 工具执行时由
+    AgentLoop._dispatch_with_config 放进上下文，team_* 工具据此取到本会话的
+    leader（工具内部统一无参调用 get_leader()，无法逐个改签名）。
     """
     from team import TeamOrchestrator, set_leader, get_leader
 
-    if get_leader() is not None:
+    if get_leader(team_key) is not None:
         return
     try:
         orch = TeamOrchestrator(lambda: agent.model_client, config)
-        set_leader(orch.leader)
+        set_leader(orch.leader, key=team_key)
+        agent.team_key = team_key
     except Exception:
         # 与顶部 plugin loader 一致：team 初始化失败不应阻断 gateway 启动
         pass
+
+
+def _release_team(team_key: str) -> None:
+    """回收某会话的 leader：关掉它的 worker 线程并从注册表摘除。
+
+    工作线程是 daemon，不显式 shutdown 就会一直挂在邮箱等待上；会话被 TTL/LRU
+    淘汰或用户删除后没有理由再留着它们。
+    """
+    if not team_key:
+        return
+    from team import set_leader, get_leader
+
+    leader = get_leader(team_key)
+    if leader is None:
+        return
+    try:
+        leader.shutdown()
+    except Exception:
+        logger.debug("team shutdown failed: %s", team_key, exc_info=True)
+    finally:
+        set_leader(None, key=team_key)
+    try:
+        from event_bus import event_bus
+        event_bus.release(team_key)
+    except Exception:
+        logger.debug("event release failed: %s", team_key, exc_info=True)
 
 
 # 鉴权依赖
@@ -709,6 +746,8 @@ async def api_delete_session(session_id: str, token: str = Query(...)):
             logger.warning("delete-session save failed: %s", session_id, exc_info=True)
         # 释放该会话常驻的后台压缩线程；不投哨兵则线程永不退出
         session.agent.ctx.shutdown()
+        # 连同该会话独占的 worker 线程一起回收
+        await asyncio.to_thread(_release_team, getattr(session.agent, "team_key", ""))
     # 持久会话同步清 DB（非 live 会话只有 DB 记录；live 会话已保存，一并删除）
     try:
         from storage.db import get_db
@@ -741,10 +780,12 @@ async def websocket_endpoint(ws: WebSocket):
         await ws.close(code=4001, reason="未授权：无效或过期的 token")
         return
     await ws.accept()
-    console = WebSocketConsole(ws)
     session_id = ws.query_params.get("session_id", "")
     # 恢复路径含 SQLite 读取 + AgentLoop 构造（磁盘 IO），丢线程池避免冻结事件循环
     session = await asyncio.to_thread(_get_or_create_session, user_id, session_id)
+    # console 必须在会话确定后才能建：它的 session_key 决定从公共 event_bus
+    # 里只取本会话的事件（多会话时否则会互相抢进度）
+    console = WebSocketConsole(ws, session_key=session.session_id)
     session.console = console
     agent = session.agent
 
@@ -767,6 +808,19 @@ async def websocket_endpoint(ws: WebSocket):
     # 多会话下每个会话保留独立历史，连接时不再 clear_history；
     # 仅清空上一会话残留的 event_bus 事件（todo/diff/message 等），避免跨会话泄漏
     console.drain_events()
+
+    # 上一步把断线期间积压的 team_update 一并丢了。事件是单向流，丢了不会补发，
+    # 右栏会一直空白直到该 worker 下次上报 —— 若它此时已经收尾，就永久空着。
+    # 故建连后排一次全量快照：拿到的是各 worker 最后一次投递的状态。
+    try:
+        from team import get_leader
+        leader = get_leader(session.agent.team_key)
+        if leader is not None:
+            snap = leader.snapshot()
+            if snap:
+                await ws.send_json({"type": "team_snapshot", "workers": snap})
+    except Exception:
+        logger.debug("team snapshot failed: %s", session.session_id, exc_info=True)
 
     _drain_stop = threading.Event()
 

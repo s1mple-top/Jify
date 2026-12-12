@@ -9,6 +9,7 @@
 
 """
 
+import contextvars
 import json
 import queue
 import threading
@@ -47,18 +48,23 @@ def get_output_engine() -> Any:
     return _output_engine
 
 
-def _emit_team_update(worker_id: Optional[str], info: Optional[Dict], clear: bool = False) -> None:
+def _emit_team_update(worker_id: Optional[str], info: Optional[Dict], clear: bool = False,
+                      key: str = "") -> None:
     """将 team 状态投递到 event_bus，供 WebUI 订阅（CLI 仍通过 OutputEngine 状态行渲染）。
 
     gateway 模式下没有 OutputEngine（get_output_engine() 返回 None），此前 team
     状态会完全丢失；统一在此发射事件，让 WebSocketConsole 通过 event_bus 透传到前端。
+
+    key 是该 worker 所属会话的 team key。worker 在自己的线程里投递，而
+    threading.Thread 不继承 contextvars，拿不到自动标记，必须显式带上，
+    否则多会话时这些事件会落进公共池被任意会话取走。
     """
     try:
         event_bus.put(UIEvent("team_update", {
             "worker_id": worker_id,
             "info": info,
             "clear": clear,
-        }))
+        }, session=key))
     except Exception:
         pass
 
@@ -1026,6 +1032,12 @@ class TeamWorker:
         # 只在 _execute 的收尾处更新，不影响执行路径。
         self._runs: int = 0
         self._last_status: str = ""
+        # 最近一次投递给界面的状态快照。重连时 gateway 靠它把右栏复原：
+        # team_update 是单向事件流，断了没人消费就永远丢了，只有留一份终值兜底。
+        self._last_info: Optional[Dict] = None
+        # 所属会话的 team key。worker 在自己线程里投递事件，threading.Thread
+        # 不继承 contextvars，只能显式带上它做会话分流。add_worker 时从 leader 继承。
+        self.team_key: str = ""
         # 跨任务保留的对话上下文（不含 system），worker 线程串行读写，无需额外加锁
         self._history: List[Dict] = []
         # 上下文预算状态跨任务共享：锚点与估算校准系数跟着 worker 走，
@@ -1077,7 +1089,8 @@ class TeamWorker:
                 "sent_est": detail["sent_est"],
                 "recv_est": detail["recv_est"],
             }
-            _emit_team_update(self.worker_id, info)
+            _emit_team_update(self.worker_id, info, key=self.team_key)
+            self._last_info = info
             if engine:
                 engine.set_team_worker(self.worker_id, info)
 
@@ -1440,6 +1453,15 @@ class TeamWorker:
         # })
         task.call_ctx = call_ctx
         ctx_token = set_call_context(call_ctx)
+        # 把本 worker 所属会话的 team key 挂到线程上下文：worker 是裸
+        # threading.Thread，不继承 leader 侧的 contextvars，而 team_* 工具一律
+        # 无参调 get_leader()。不挂的话它会落到默认槽位 —— 按会话注册（只写
+        # keyed 槽位、不写默认槽位）的路径下默认槽位是空的，worker 调
+        # team_message / team_read / team_wait / team_status 会全部报
+        # 「Team 模式未启动」。挂上后与 leader 侧解析到同一个 leader。
+        # team_key 为空（默认槽位场景：脚本、单测、create_default_team）时
+        # set_team_key("") 等价于无会话上下文，仍回落默认槽位，行为不变。
+        team_key_token = set_team_key(self.team_key)
 
         task_snippet = task.content[:42] + "…" if len(task.content) > 42 else task.content
 
@@ -1451,22 +1473,20 @@ class TeamWorker:
             "sent_est": 0,
             "recv_est": 0,
         }
-        _emit_team_update(self.worker_id, {
+        # 起始态只写一次，三个消费者（事件流 / 重连快照 / CLI 状态栏）共用
+        start_info = {
             "task": task_snippet,
             "_start": start,
             "tool_uses": 0,
             "status": "running",
             "runs": self._runs + 1,
             "last_status": self._last_status,
-        })
+        }
+        _emit_team_update(self.worker_id, start_info, key=self.team_key)
+        self._last_info = start_info
         if engine:
             engine.set_team_worker(self.worker_id, {
-                "task": task_snippet,
-                "_start": start,
-                "tool_uses": 0,
-                "status": "running",
-                "runs": self._runs + 1,
-                "last_status": self._last_status,
+                **start_info,
                 "stream": [],
                 "think": "",
                 "last_tool": "",
@@ -1541,6 +1561,9 @@ class TeamWorker:
             self._last_active_at = time.monotonic()
             # 摘掉本任务的调用上下文，避免残留到下一个任务的线程里
             reset_call_context(ctx_token)
+            # 同理复位会话 key：worker 线程跨任务复用，未复位的 key 会让下一个
+            # 任务（可能来自别的会话）的 team_* 工具投到上一个会话的 leader 上
+            reset_team_key(team_key_token)
             # 同理复位审批归属：worker 线程会跨任务复用，留着会串到别的会话
             reset_approval_owner(_owner_token)
             task.call_ctx = None
@@ -1556,22 +1579,9 @@ class TeamWorker:
                 self._runs += 1
                 self._last_status = task.status
 
-            if engine:
-                engine.set_team_worker(self.worker_id, {
-                    "task": task_snippet,
-                    "_start": start,
-                    "tool_uses": tool_counter[0],
-                    "status": task.status,
-                    "stream": list(detail["stream"]),
-                    "think": detail.get("think", ""),
-                    "last_tool": detail["last_tool"],
-                    "sent_est": detail["sent_est"],
-                    "recv_est": detail["recv_est"],
-                    "inbox": self._inbox_count,
-                    "runs": self._runs,
-                    "last_status": self._last_status,
-                })
-            _emit_team_update(self.worker_id, {
+            # 终态：同一份 info 给事件流、CLI 状态栏和重连快照，
+            # 三处字段必须一致，否则重连后右栏和在线时看到的不一样
+            final_info = {
                 "task": task_snippet,
                 "_start": start,
                 "tool_uses": tool_counter[0],
@@ -1584,7 +1594,11 @@ class TeamWorker:
                 "inbox": self._inbox_count,
                 "runs": self._runs,
                 "last_status": self._last_status,
-            })
+            }
+            if engine:
+                engine.set_team_worker(self.worker_id, dict(final_info))
+            _emit_team_update(self.worker_id, final_info, key=self.team_key)
+            self._last_info = final_info
 
         # 任务结束后压缩跨任务历史：保留尾部往返，走与任务内同一套降级链
         self._maybe_compress_history(runner)
@@ -1666,6 +1680,28 @@ class TeamLeader:
         # 按批切分会让它退化成一次性日志，失去价值。节点的 worker_id 字段
         # 已经能追溯到是谁做的。
         self.trees: Dict[str, Any] = {}
+        # 本 leader 所属的会话 key（空 = 默认槽位/无会话上下文）。
+        # set_leader(leader, key=...) 时写入，add_worker 时下发给每个 worker，
+        # 用于把它们投递的状态事件路由回正确会话。
+        self.team_key: str = ""
+
+    def snapshot(self) -> Dict[str, Dict]:
+        """当前各 worker 的界面状态快照（worker_id -> info）。
+
+        team_update 是单向事件流，WebSocket 断开期间产生的事件无人消费，
+        重连时 drain_events 会把它们一并清掉，右栏就永久空白了。
+        这里返回每个 worker 最后一次投递的 info，供 gateway 建连时补一次全量。
+        未出过手的 worker 没有 info，不出现在结果里（与在线时的表现一致）。
+        """
+        with self._lock:
+            workers = list(self._workers.items())
+        snap: Dict[str, Dict] = {}
+        for wid, w in workers:
+            info = w._last_info
+            if info:
+                # 拷贝一份：调用方要序列化经 socket 送出，不能被后续进度改写
+                snap[wid] = dict(info)
+        return snap
 
     def interrupt(self) -> None:
         """中断所有 Worker 当前正在执行的任务。不关闭 Worker 线程与团队结构，中断后团队仍可继续委派。"""
@@ -1823,6 +1859,8 @@ class TeamLeader:
             )
             worker.mailbox = self.mailbox
             worker._roster_provider = self._roster
+            # 把本会话 key 下发给 worker：它投递状态事件时用它做会话分流
+            worker.team_key = self.team_key
             # 新 worker 的初始相位是 "next"：它此前没参与过任何一轮，
             # 黑板上此刻的存量记录对它都是「历史」，不该在它第一次被执行时
             # 一股脑注入 —— 那正是「同队老成员的旧进展污染新任务」的另一半。
@@ -2614,7 +2652,12 @@ class TeamLeader:
         engine = get_output_engine()
         if engine:
             engine.clear_team_worker(task.worker_id)
-        _emit_team_update(task.worker_id, None, clear=True)
+        _emit_team_update(task.worker_id, None, clear=True, key=self.team_key)
+        # 同步清快照：否则重连后已收尾的 worker 会被补回来，右栏出现幽灵条目
+        with self._lock:
+            w = self._workers.get(task.worker_id)
+        if w is not None:
+            w._last_info = None
 
         return result
 
@@ -2686,7 +2729,7 @@ class TeamLeader:
                 })
             _emit_team_update(wid, {
                 "task": snippet, "elapsed": 0, "tool_uses": 0, "status": "running",
-            })
+            }, key=self.team_key)
 
         # 提交到线程池
         raw_results: Dict[str, str] = {}
@@ -2757,7 +2800,12 @@ class TeamLeader:
 
         if engine:
             engine.clear_team_workers()
-        _emit_team_update(None, None, clear=True)
+        _emit_team_update(None, None, clear=True, key=self.team_key)
+        # 全量清空时快照一并作废，否则重连会把整批已收尾的 worker 补回来
+        with self._lock:
+            workers = list(self._workers.values())
+        for w in workers:
+            w._last_info = None
 
         summary = f"✓ Team 任务全部完成: {total_tool_uses} tool uses · {total_elapsed:.1f}s"
         if engine:
@@ -3173,19 +3221,76 @@ class TeamOrchestrator:
         return self.leader._workers
 
 
-# 全局单例 (可选, 供 tool 函数获取 TeamLeader 引用)
+# Leader 注册表
+#
+# team_* 工具内部统一用 get_leader() 取 leader，调用点遍布 tools/builtin，
+# 无法逐个改签名传会话参数。因此用两条通路定位「当前该用哪个 leader」：
+#
+#   1. 默认槽位 _leader —— 无会话上下文的旧路径（脚本、单测、CLI 主流程）
+#      全部落到这里，行为与本改造前完全一致。
+#   2. 会话槽位 _leaders[key] —— 按会话隔离。key 由 ContextVar 携带，
+#      AgentLoop 在执行工具前把本会话的 key 放进去（工具线程用 copy_context
+#      继承，见 agent_loop._dispatch_with_config）。
+#
+# 解析顺序：ContextVar 有 key 就只查该会话的槽位，查不到返回 None（不跨会话
+# 兜底，否则等于没隔离）；没有 key 才回落到默认槽位。
 _leader: Optional[TeamLeader] = None
 _leader_lock = threading.Lock()
+_leaders: Dict[str, TeamLeader] = {}
+_team_key_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "jify_team_key", default="",
+)
 
 
-def set_leader(leader: TeamLeader):
+def set_leader(leader: Optional[TeamLeader], key: str = ""):
+    """注册 leader。key 为空时写默认槽位（旧语义），否则写该会话的槽位。"""
     global _leader
     with _leader_lock:
-        _leader = leader
+        if key:
+            if leader is None:
+                _leaders.pop(key, None)
+            else:
+                # key 记在 leader 上：之后它 add_worker 时下发给 worker，
+                # worker 线程投递事件靠它路由回本会话。
+                leader.team_key = key
+                _leaders[key] = leader
+        else:
+            _leader = leader
 
 
-def get_leader() -> Optional[TeamLeader]:
-    return _leader
+def get_leader(key: Optional[str] = None) -> Optional[TeamLeader]:
+    """取 leader。
+
+    key 为 None 时用当前上下文的会话 key；显式传 "" 表示只要默认槽位。
+    """
+    if key is None:
+        key = _team_key_var.get()
+    with _leader_lock:
+        if key:
+            return _leaders.get(key)
+        return _leader
+
+
+def set_team_key(key: str):
+    """把当前上下文的 team 会话 key 设为 key，返回用于还原的 token。"""
+    return _team_key_var.set(key or "")
+
+
+def get_team_key() -> str:
+    """当前上下文的 team 会话 key（空 = 无会话上下文）。"""
+    return _team_key_var.get()
+
+
+def reset_team_key(token) -> None:
+    try:
+        _team_key_var.reset(token)
+    except (ValueError, LookupError):
+        pass
+
+
+def list_leader_keys() -> List[str]:
+    with _leader_lock:
+        return list(_leaders.keys())
 
 
 # 预设团队模板 (可选, 快速构建常用团队)

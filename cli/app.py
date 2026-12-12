@@ -313,6 +313,14 @@ class JifyCLI:
         from team import TeamOrchestrator, set_leader, set_output_engine
         from tools.approval import set_approval_engine
         self._team_orch = TeamOrchestrator(lambda: self.agent.model_client, self.config)
+        # 每个 CLI 实例一套自己的 worker 池/黑板，key 用 cli_<随机>：
+        # 多个 CLI 各自独立进程本就天然隔离，用随机 key 是为了同进程内若出现
+        # 第二个 CLI（或同进程内的复刻场景）时不至于互相踩到对方的 worker。
+        # 同时写默认槽位：/back 的后台 AgentLoop、P2P 消费线程等没有会话上下文
+        # 的路径仍靠 get_leader() 拿 leader，保持改造前的行为不变。
+        self._team_key = f"cli_{uuid.uuid4().hex[:8]}"
+        self.agent.team_key = self._team_key
+        set_leader(self._team_orch.leader, key=self._team_key)
         set_leader(self._team_orch.leader)
         set_output_engine(self.cli_console._output)
         set_approval_engine(self.cli_console._output)
