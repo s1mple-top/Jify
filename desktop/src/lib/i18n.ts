@@ -18,6 +18,10 @@ type Dict = Record<string, string>
 
 const zh: Dict = {
   'lang.name': '语言',
+  'theme.name': '主题',
+  'theme.paper': '纸',
+  'theme.gray': '灰白',
+  'theme.night': '墨夜',
   'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': '新建会话',
   'app.noSessions': '还没有会话',
@@ -113,6 +117,10 @@ const zh: Dict = {
 
 const en: Dict = {
   'lang.name': 'Language',
+  'theme.name': 'Theme',
+  'theme.paper': 'Paper',
+  'theme.gray': 'Gray',
+  'theme.night': 'Night',
   'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': 'New chat',
   'app.noSessions': 'No conversations yet',
@@ -208,6 +216,10 @@ const en: Dict = {
 
 const ja: Dict = {
   'lang.name': '言語',
+  'theme.name': 'テーマ',
+  'theme.paper': '紙',
+  'theme.gray': 'グレー',
+  'theme.night': '夜',
   'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': '新しい会話',
   'app.noSessions': '会話はまだありません',
@@ -303,6 +315,10 @@ const ja: Dict = {
 
 const ko: Dict = {
   'lang.name': '언어',
+  'theme.name': '테마',
+  'theme.paper': '종이',
+  'theme.gray': '회색',
+  'theme.night': '밤',
   'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': '새 대화',
   'app.noSessions': '아직 대화가 없습니다',
@@ -398,6 +414,10 @@ const ko: Dict = {
 
 const ru: Dict = {
   'lang.name': 'Язык',
+  'theme.name': 'Тема',
+  'theme.paper': 'Бумага',
+  'theme.gray': 'Серый',
+  'theme.night': 'Ночь',
   'app.brandNote': 'Self-Evolving Harness',
   'app.newChat': 'Новый диалог',
   'app.noSessions': 'Диалогов пока нет',

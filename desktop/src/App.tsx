@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { Api, type ApprovalRequest, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn } from './lib/api'
 import { PROMPT_COMMANDS, SLASH_COMMANDS } from './lib/commands'
 import { detectLang, saveLang, translate, LANGS, type Lang } from './lib/i18n'
+import { detectTheme, saveTheme, THEMES, type Theme } from './lib/theme'
 import { I18nContext } from './lib/i18nContext'
 import Sidebar from './components/Sidebar'
 import Inspector from './components/Inspector'
@@ -30,6 +31,7 @@ export default function App() {
   const [model, setModel] = useState('')
   const [busy, setBusy] = useState(false)
   const [lang, setLang] = useState<Lang>(detectLang)
+  const [theme, setTheme] = useState<Theme>(detectTheme)
   // 状态存文案键 + 变量而不是成品字符串，切语言时已有状态也要跟着变
   const [status, setStatus] = useState<{ key: string; vars?: Record<string, string | number> }>({
     key: 'status.idle',
@@ -54,6 +56,11 @@ export default function App() {
   const changeLang = useCallback((next: Lang) => {
     setLang(next)
     saveLang(next)
+  }, [])
+
+  const changeTheme = useCallback((next: Theme) => {
+    setTheme(next)
+    saveTheme(next)
   }, [])
 
   // 消息落位：把流式片段写进最后一个 assistant turn
@@ -654,6 +661,18 @@ export default function App() {
             <span className="topbar-dot" data-busy={busy} />
           </div>
           <div className="topbar-right">
+            <select
+              className="theme-select"
+              value={theme}
+              title={t('theme.name')}
+              onChange={(e) => changeTheme(e.target.value as Theme)}
+            >
+              {THEMES.map((id) => (
+                <option key={id} value={id}>
+                  {t(`theme.${id}`)}
+                </option>
+              ))}
+            </select>
             <select
               className="lang-select"
               value={lang}

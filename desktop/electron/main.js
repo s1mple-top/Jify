@@ -4,7 +4,8 @@
 // 端口随机且只监听回环地址，token 每次启动随机生成并通过环境变量交给后端登记。
 // 前端从 preload 取得 {baseUrl, token} 后直接连 WS / REST，无需登录页。
 
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron')
+const { app, BrowserWindow, ipcMain, nativeTheme, shell, dialog } = require('electron')
+const fs = require('node:fs')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { startGateway, stopGateway } = require('./gateway')
@@ -26,14 +27,37 @@ let gateway = null
 let bootstrap = null // Promise<{baseUrl, token, platform}>
 let mainWindow = null
 
+// 与 src/lib/theme.ts 的 THEME_BG 一一对应（主进程拿不到 localStorage，
+// 首帧底色只能在这里定）。改主题色要两边一起改。
+const THEME_BG = { paper: '#faf7f2', gray: '#f7f7f8', night: '#1a1815' }
+
+const themeFile = () => path.join(app.getPath('userData'), 'theme.json')
+
+/** 上次选的主题；文件缺失或内容不认识都退回 paper。 */
+function readTheme() {
+  try {
+    const name = JSON.parse(fs.readFileSync(themeFile(), 'utf8')).theme
+    return Object.prototype.hasOwnProperty.call(THEME_BG, name) ? name : 'paper'
+  } catch {
+    return 'paper'
+  }
+}
+
+/** 原生控件外观跟着主题走：暗色下若不设 dark，select 的下拉面板会是白的。 */
+function applyNativeTheme(theme) {
+  nativeTheme.themeSource = theme === 'night' ? 'dark' : 'light'
+}
+
 function createWindow() {
+  const theme = readTheme()
+  applyNativeTheme(theme)
   const win = new BrowserWindow({
     width: 1180,
     height: 800,
     minWidth: 900,
     minHeight: 560,
     show: false,
-    backgroundColor: '#faf7f2',
+    backgroundColor: THEME_BG[theme],
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 14, y: 16 },
     webPreferences: {
@@ -67,6 +91,20 @@ function createWindow() {
     if (mainWindow === win) mainWindow = null
   })
 }
+
+// 主题切换：只做三件事 —— 记到磁盘供下次启动的首帧用、改窗口底色、
+// 同步原生控件外观。theme 来自渲染进程，按不可信输入校验。
+ipcMain.handle('jify:theme', (_event, theme) => {
+  const name = Object.prototype.hasOwnProperty.call(THEME_BG, theme) ? theme : 'paper'
+  applyNativeTheme(name)
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setBackgroundColor(THEME_BG[name])
+  try {
+    fs.writeFileSync(themeFile(), JSON.stringify({ theme: name }))
+  } catch {
+    // 写不进去只影响下次启动的首帧底色，本次切换照常生效
+  }
+  return { ok: true, theme: name }
+})
 
 ipcMain.handle('jify:bootstrap', async () => {
   if (!bootstrap) {

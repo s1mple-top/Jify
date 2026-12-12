@@ -5,10 +5,15 @@
 
 const { app, BrowserWindow, ipcMain } = require('electron')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { startGateway, stopGateway } = require('./gateway')
 
 const ROOT = path.resolve(__dirname, '..')
+
+// 每次冒烟用全新的 userData：localStorage 里会残留上次选的主题，
+// 不复位的话「默认主题为纸」这条断言会随机失败
+app.setPath('userData', path.join(os.tmpdir(), `jify-smoke-${process.pid}`))
 const SHOT = process.env.JIFY_SMOKE_SHOT || '/tmp/jify-desktop.png'
 const RUN_CHAT = process.env.JIFY_SMOKE_CHAT === '1'
 
@@ -48,6 +53,12 @@ async function main() {
     token: handle.token,
     platform: process.platform,
   }))
+  // 模仿真实主进程的主题通道，只记录调用，便于断言渲染层确实同步过去了
+  const themeCalls = []
+  ipcMain.handle('jify:theme', (_e, theme) => {
+    themeCalls.push(theme)
+    return { ok: true, theme }
+  })
 
   const win = new BrowserWindow({
     width: 1180,
@@ -120,6 +131,8 @@ async function main() {
       sessionCount: document.querySelectorAll('.session').length,
       activeTitle: document.querySelector('.topbar-session')?.textContent || '',
       modelOptions: [...document.querySelectorAll('.model-select option')].map((o) => o.value),
+      themeOptions: [...document.querySelectorAll('.theme-select option')].map((o) => o.value),
+      selectOrder: [...document.querySelector('.topbar-right').children].map((el) => el.className),
       text: document.body.innerText.replace(/\\n{2,}/g, '\\n').slice(0, 900),
     }
   })()`)
@@ -153,6 +166,102 @@ async function main() {
   check('品牌副标题为自进化 Harness',
     /self-evolving harness/i.test(layout.brandNoteText || ''),
     String(layout.brandNoteText))
+
+  // 主题：三档都要真的落到 <html data-theme> 上，底色与前景随之改变，
+  // 并且每次切换都同步给主进程（窗口底色/原生控件外观靠它）
+  const probeTheme = () =>
+    win.webContents.executeJavaScript(`(() => {
+      const cs = getComputedStyle(document.body)
+      const prose = document.querySelector('.empty-line')
+      const side = document.querySelector('.sidebar')
+      return {
+        attr: document.documentElement.getAttribute('data-theme'),
+        bg: cs.backgroundColor,
+        color: cs.color,
+        proseColor: prose ? getComputedStyle(prose).color : '',
+        sideBg: side ? getComputedStyle(side).backgroundImage : '',
+      }
+    })()`)
+
+  const pickTheme = async (id) => {
+    await win.webContents.executeJavaScript(`(() => {
+      const sel = document.querySelector('.theme-select')
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set
+      setter.call(sel, ${JSON.stringify(id)})
+      sel.dispatchEvent(new Event('change', { bubbles: true }))
+      return true
+    })()`)
+    await sleep(150)
+    return probeTheme()
+  }
+
+  // computed style 只能证明变量生效了，证明不了"看起来对"。这里直接抓屏幕
+  // 统计亮暗分布：纸/灰白应当整屏偏亮，墨夜应当整屏偏暗且几乎没有亮块
+  // （亮块残留 = 某处底色没跟着换）。JIFY_SMOKE_THEME_SHOTS=1 时同时存图。
+  const shotStats = {}
+  const snap = async (id) => {
+    const image = await win.webContents.capturePage()
+    const { width, height } = image.getSize()
+    const bmp = image.toBitmap()
+    let sum = 0
+    let n = 0
+    let light = 0
+    for (let y = 0; y < height; y += 9) {
+      for (let x = 0; x < width; x += 9) {
+        const i = (y * width + x) * 4
+        const l = 0.2126 * bmp[i + 2] + 0.7152 * bmp[i + 1] + 0.0722 * bmp[i]
+        sum += l
+        n += 1
+        if (l > 200) light += 1
+      }
+    }
+    shotStats[id] = { avg: Math.round(sum / n), lightPct: +((light / n) * 100).toFixed(1) }
+    if (process.env.JIFY_SMOKE_THEME_SHOTS === '1') {
+      fs.writeFileSync(`/tmp/jify-theme-${id}.png`, image.toPNG())
+    }
+  }
+
+  check('主题选择器有纸/灰白/墨夜三档',
+    layout.themeOptions.join(',') === 'paper,gray,night', layout.themeOptions.join(','))
+  check('主题选择器在语言选择左边',
+    layout.selectOrder.indexOf('theme-select') >= 0 &&
+      layout.selectOrder.indexOf('theme-select') < layout.selectOrder.indexOf('lang-select'),
+    layout.selectOrder.join(' | '))
+
+  const tPaper = await probeTheme()
+  check('默认主题为纸（不写 data-theme）',
+    tPaper.attr === null && tPaper.bg === 'rgb(250, 247, 242)', JSON.stringify(tPaper))
+
+  const tGray = await pickTheme('gray')
+  check('灰白：属性生效且底色转冷灰',
+    tGray.attr === 'gray' && tGray.bg === 'rgb(247, 247, 248)', JSON.stringify(tGray))
+  check('灰白：侧栏渐变一并换掉', tGray.sideBg !== tPaper.sideBg, tGray.sideBg.slice(0, 60))
+
+  const tNight = await pickTheme('night')
+  check('墨夜：底色转深且正文反白',
+    tNight.attr === 'night' && tNight.bg === 'rgb(26, 24, 21)' && tNight.color === 'rgb(232, 226, 214)',
+    JSON.stringify(tNight))
+  check('墨夜：正文色不再是深墨（不是简单反相）',
+    tNight.proseColor !== tPaper.proseColor, `${tPaper.proseColor} -> ${tNight.proseColor}`)
+  // 首次渲染就会同步一次当前主题（否则上次存的是墨夜时，主进程底色会残留），
+  // 所以这里期望是 paper 打头
+  check('主题切换已同步主进程', themeCalls.join(',') === 'paper,gray,night', themeCalls.join(','))
+
+  // 三档都要真的成形：按顺序回到 纸 再抓三张，避免切换动画/重排影响取样
+  await pickTheme('paper')
+  await snap('paper')
+  await pickTheme('gray')
+  await snap('gray')
+  await pickTheme('night')
+  await snap('night')
+  process.stdout.write(`\nTHEME_SHOTS ${JSON.stringify(shotStats)}\n\n`)
+  check('纸档整屏偏亮', shotStats.paper.avg > 200, JSON.stringify(shotStats.paper))
+  check('灰白档整屏偏亮', shotStats.gray.avg > 200, JSON.stringify(shotStats.gray))
+  check('墨夜档整屏偏暗且无亮块残留',
+    shotStats.night.avg < 70 && shotStats.night.lightPct < 5, JSON.stringify(shotStats.night))
+
+  const tBack = await pickTheme('paper')
+  check('切回纸后属性被移除', tBack.attr === null && tBack.bg === 'rgb(250, 247, 242)', JSON.stringify(tBack))
 
   if (RUN_CHAT) {
     const prompt = process.env.JIFY_SMOKE_PROMPT || '只回一句话：桌面端已连通。不要调用任何工具。'

@@ -2,28 +2,172 @@
    纸色底 + 墨色字。正文用宋体（长段阅读像校样稿），界面件用系统无衬线，
    工具输出与代码用等宽。唯一的重音色是朱砂，只出现在「要你签字」的地方。 */
 
+/* 主题：--paper / --gray / --night 三档，挂在 <html data-theme> 上。
+   默认（纸）不写 data-theme，所以这里就是基线与回退值；灰白与墨夜只覆盖
+   下面这一整块颜色 token，组件规则一律不出现颜色字面量。 */
 :root {
+  /* 纸面 */
   --paper: #faf7f2;
   --paper-raised: #fffdf8;
   --paper-sunk: #f1e9dc;
+  --side-bg-a: #f8f2e7;
+  --side-bg-b: #f3ebdd;
+  /* 规线 */
   --rule: #e3d8c7;
   --rule-soft: #ece3d4;
   --rule-strong: #cbb99e;
+  /* 墨 */
   --ink: #33301f;
   --ink-soft: #6b6353;
   --ink-faint: #9c9078;
+  --ink-hover: #211e13;
+  /* 朱砂：只出现在「要你签字」与错误上 */
   --seal: #a23e2f;
   --seal-wash: rgba(162, 62, 47, 0.05);
+  --seal-deep: #7d3227;
+  --seal-line: rgba(162, 62, 47, 0.18);
+  --seal-border: rgba(162, 62, 47, 0.35);
+  --seal-stamp-line: rgba(162, 62, 47, 0.55);
+  --seal-hover: #8f3527;
+  --seal-on: #fdf9f3;
+  /* 靛蓝：链接、焦点、进行中 */
   --indigo: #2d4a6b;
   --indigo-wash: rgba(45, 74, 107, 0.07);
-  /* 正在执行的步骤用青苔绿标出来，与 diff 的增行同一色系 */
+  --indigo-line: rgba(45, 74, 107, 0.3);
+  --indigo-focus: rgba(45, 74, 107, 0.42);
+  --indigo-faint: rgba(45, 74, 107, 0.16);
+  --indigo-outline: rgba(45, 74, 107, 0.45);
+  /* 青苔：进行中的步骤、diff 增行 */
   --moss: #2f5539;
   --moss-line: #6f9c78;
   --moss-wash: rgba(61, 109, 72, 0.12);
+  --moss-border: rgba(61, 109, 72, 0.55);
+  --add-bg: rgba(61, 109, 72, 0.1);
+  /* 代码 */
+  --code-bg: #fbf7ef;
+  --code-fg: #3b3524;
+  --code-inline-bg: rgba(51, 48, 31, 0.06);
+  --code-inline-fg: #4a3b2a;
+  /* 下沉面：工具结果、代码头、审批预览、diff 文件行 */
+  --well-soft: rgba(241, 233, 220, 0.45);
+  --well: rgba(241, 233, 220, 0.5);
+  --well-strong: rgba(241, 233, 220, 0.55);
+  --well-file: rgba(241, 233, 220, 0.6);
+  --well-fg: #4b4433;
+  /* diff */
+  --diff-bg: rgba(45, 74, 107, 0.03);
+  --diff-border: rgba(45, 74, 107, 0.12);
+  --diff-fg: #4b5a6b;
+  --hunk-bg: rgba(45, 74, 107, 0.06);
+  --del-fg: #8a3529;
+  --del-bg: rgba(162, 62, 47, 0.09);
+  --del-line: #b56a5c;
+  /* 交互杂项 */
+  --selection: rgba(162, 62, 47, 0.16);
+  --scroll-thumb: #ded2bf;
+  --hover-wash: rgba(255, 253, 248, 0.72);
+  --shadow-seal: rgba(51, 48, 31, 0.5);
+  --shadow-menu: rgba(51, 48, 31, 0.6);
+  /* select 的下拉箭头。用 data URL 存不了 CSS 变量，所以整条 url 做成
+     token，换主题时一起换，箭头颜色才不会落在旧色上。 */
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 3.6L9 1' fill='none' stroke='%239c9078' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 
   --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   --font-prose: "Songti SC", "STSong", Georgia, "Times New Roman", serif;
   --font-mono: "SF Mono", Menlo, Monaco, "Courier New", monospace;
+}
+
+/* 灰白：去掉纸的暖调，换成中性冷灰。只覆盖"底色系"的 token，重音色
+   （seal / indigo / moss / diff）沿用基线 —— 实测它们在冷灰底上的对比度
+   与原设计同量级（ink 14.41 / seal 6.01 / indigo 8.52 / moss 7.91），
+   而且整页去掉暖调后只剩朱砂一个暖色重音，反而更清楚。 */
+:root[data-theme='gray'] {
+  --paper: #f7f7f8;
+  --paper-raised: #ffffff;
+  --paper-sunk: #ececee;
+  --side-bg-a: #f4f4f6;
+  --side-bg-b: #eeeef1;
+  --rule: #d8d8dc;
+  --rule-soft: #e6e6e9;
+  --rule-strong: #c2c2c7;
+  --ink: #24242a;
+  --ink-soft: #5c5c66;
+  --ink-faint: #8f8f99;
+  --ink-hover: #17171b;
+  --code-bg: #f4f4f6;
+  --code-fg: #2e2e35;
+  --code-inline-bg: rgba(36, 36, 42, 0.06);
+  --code-inline-fg: #33333b;
+  --well-soft: rgba(236, 236, 238, 0.55);
+  --well: rgba(236, 236, 238, 0.6);
+  --well-strong: rgba(236, 236, 238, 0.68);
+  --well-file: rgba(236, 236, 238, 0.75);
+  --well-fg: #3f3f47;
+  --selection: rgba(162, 62, 47, 0.16);
+  --scroll-thumb: #d6d6da;
+  --hover-wash: rgba(255, 255, 255, 0.72);
+  --shadow-seal: rgba(30, 30, 36, 0.5);
+  --shadow-menu: rgba(30, 30, 36, 0.6);
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 3.6L9 1' fill='none' stroke='%238f8f99' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+/* 墨夜：不是把纸色反相。原前景色直接搬到深底上全部失效（实测 ink 1.31、
+   朱砂 2.70、靛蓝 1.90），这套值是按深底重新配的，正文 13.73、朱砂 5.53、
+   靛蓝 6.74、青苔 8.50。「下沉面」在深色下改由白色微光构成。 */
+:root[data-theme='night'] {
+  --paper: #1a1815;
+  --paper-raised: #24211d;
+  --paper-sunk: #131210;
+  --side-bg-a: #1f1c18;
+  --side-bg-b: #191713;
+  --rule: #3a352d;
+  --rule-soft: #2e2a24;
+  --rule-strong: #4f483d;
+  --ink: #e8e2d6;
+  --ink-soft: #b0a897;
+  --ink-faint: #8a8275;
+  --ink-hover: #f5f0e6;
+  --seal: #d4756a;
+  --seal-wash: rgba(212, 117, 106, 0.1);
+  --seal-deep: #e39a90;
+  --seal-line: rgba(212, 117, 106, 0.28);
+  --seal-border: rgba(212, 117, 106, 0.45);
+  --seal-stamp-line: rgba(212, 117, 106, 0.6);
+  --seal-hover: #e08f85;
+  --seal-on: #1a1815;
+  --indigo: #7fa3c9;
+  --indigo-wash: rgba(127, 163, 201, 0.12);
+  --indigo-line: rgba(127, 163, 201, 0.3);
+  --indigo-focus: rgba(127, 163, 201, 0.5);
+  --indigo-faint: rgba(127, 163, 201, 0.2);
+  --indigo-outline: rgba(127, 163, 201, 0.5);
+  --moss: #8fbf98;
+  --moss-line: #7fb389;
+  --moss-wash: rgba(143, 191, 152, 0.14);
+  --moss-border: rgba(143, 191, 152, 0.5);
+  --add-bg: rgba(143, 191, 152, 0.12);
+  --code-bg: #131210;
+  --code-fg: #cdc6b8;
+  --code-inline-bg: rgba(232, 226, 214, 0.08);
+  --code-inline-fg: #d8d0c2;
+  --well-soft: rgba(255, 255, 255, 0.03);
+  --well: rgba(255, 255, 255, 0.04);
+  --well-strong: rgba(255, 255, 255, 0.05);
+  --well-file: rgba(255, 255, 255, 0.06);
+  --well-fg: #b8b0a2;
+  --diff-bg: rgba(127, 163, 201, 0.06);
+  --diff-border: rgba(127, 163, 201, 0.18);
+  --diff-fg: #9aa8b8;
+  --hunk-bg: rgba(127, 163, 201, 0.1);
+  --del-fg: #e08f85;
+  --del-bg: rgba(212, 117, 106, 0.12);
+  --del-line: #c9756a;
+  --selection: rgba(212, 117, 106, 0.25);
+  --scroll-thumb: #3a352d;
+  --hover-wash: rgba(255, 255, 255, 0.05);
+  --shadow-seal: rgba(0, 0, 0, 0.5);
+  --shadow-menu: rgba(0, 0, 0, 0.6);
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 3.6L9 1' fill='none' stroke='%238a8275' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 * {
@@ -48,7 +192,7 @@ body {
 }
 
 ::selection {
-  background: rgba(162, 62, 47, 0.16);
+  background: var(--selection);
 }
 
 button {
@@ -66,7 +210,7 @@ button {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #ded2bf;
+  background: var(--scroll-thumb);
   border-radius: 4px;
   border: 2px solid var(--paper);
 }
@@ -100,7 +244,7 @@ button {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background: linear-gradient(180deg, #f8f2e7 0%, #f3ebdd 100%);
+  background: linear-gradient(180deg, var(--side-bg-a) 0%, var(--side-bg-b) 100%);
   border-right: 1px solid var(--rule);
   padding: 0 12px 12px;
   overflow: hidden;
@@ -117,7 +261,7 @@ button {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background: linear-gradient(180deg, #f8f2e7 0%, #f3ebdd 100%);
+  background: linear-gradient(180deg, var(--side-bg-a) 0%, var(--side-bg-b) 100%);
   border-left: 1px solid var(--rule);
   padding: 0 12px 12px;
   overflow: hidden;
@@ -339,7 +483,7 @@ button {
 }
 
 .session:hover {
-  background: rgba(255, 253, 248, 0.72);
+  background: var(--hover-wash);
 }
 
 .session.is-active {
@@ -514,7 +658,8 @@ button {
 }
 
 .model-select,
-.lang-select {
+.lang-select,
+.theme-select {
   -webkit-appearance: none;
   appearance: none;
   padding: 4px 22px 4px 9px;
@@ -523,7 +668,7 @@ button {
   color: var(--ink);
   background-color: transparent;
   /* chevron：去掉了原生箭头后必须自己画，否则它看起来只是一段灰字 */
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 3.6L9 1' fill='none' stroke='%239c9078' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image: var(--chevron);
   background-repeat: no-repeat;
   background-position: right 8px center;
   border: 1px solid var(--rule);
@@ -535,20 +680,23 @@ button {
 }
 
 .model-select:hover:enabled,
-.lang-select:hover:enabled {
+.lang-select:hover:enabled,
+.theme-select:hover:enabled {
   border-color: var(--rule-strong);
   background-color: var(--paper-raised);
 }
 
 .model-select:disabled,
-.lang-select:disabled {
+.lang-select:disabled,
+.theme-select:disabled {
   color: var(--ink-faint);
   cursor: default;
   opacity: 0.6;
 }
 
 .model-select option,
-.lang-select option {
+.lang-select option,
+.theme-select option {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink);
@@ -557,6 +705,10 @@ button {
 
 .lang-select {
   max-width: 120px;
+}
+
+.theme-select {
+  max-width: 96px;
 }
 
 /* 对话流 */
@@ -660,7 +812,7 @@ button {
 .prose a {
   color: var(--indigo);
   text-decoration: none;
-  border-bottom: 1px solid rgba(45, 74, 107, 0.3);
+  border-bottom: 1px solid var(--indigo-line);
 }
 
 .prose a:hover {
@@ -678,8 +830,8 @@ button {
   font-size: 0.86em;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(51, 48, 31, 0.06);
-  color: #4a3b2a;
+  background: var(--code-inline-bg);
+  color: var(--code-inline-fg);
 }
 
 .prose hr {
@@ -715,7 +867,7 @@ button {
 .code-block {
   border: 1px solid var(--rule);
   border-radius: 9px;
-  background: #fbf7ef;
+  background: var(--code-bg);
   overflow: hidden;
 }
 
@@ -725,7 +877,7 @@ button {
   justify-content: space-between;
   padding: 5px 10px;
   border-bottom: 1px solid var(--rule-soft);
-  background: rgba(241, 233, 220, 0.5);
+  background: var(--well);
 }
 
 .code-lang {
@@ -760,7 +912,7 @@ button {
   line-height: 1.62;
   background: none;
   padding: 0;
-  color: #3b3524;
+  color: var(--code-fg);
   white-space: pre;
 }
 
@@ -886,13 +1038,13 @@ button {
 .tool-result {
   margin-top: 6px;
   padding: 8px 11px;
-  background: rgba(241, 233, 220, 0.45);
+  background: var(--well-soft);
   border: 1px solid var(--rule-soft);
   border-radius: 7px;
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.6;
-  color: #4b4433;
+  color: var(--well-fg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 260px;
@@ -901,21 +1053,21 @@ button {
 
 .tool.is-error .tool-result {
   background: var(--seal-wash);
-  border-color: rgba(162, 62, 47, 0.18);
-  color: #7d3227;
+  border-color: var(--seal-line);
+  color: var(--seal-deep);
 }
 
 /* unified diff：逐行底色，沿用暖纸色系，绿为青苔、红为朱砂的淡版。
    不使用终端风格的黑底白字，避免与整页纸色割裂。 */
 .diff {
   padding: 6px 0;
-  background: rgba(45, 74, 107, 0.03);
-  border: 1px solid rgba(45, 74, 107, 0.12);
+  background: var(--diff-bg);
+  border: 1px solid var(--diff-border);
   border-radius: 8px;
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.62;
-  color: #4b5a6b;
+  color: var(--diff-fg);
   overflow: hidden;
 }
 
@@ -930,25 +1082,25 @@ button {
   color: var(--ink-soft);
   font-weight: 600;
   border-left-color: var(--rule-strong);
-  background: rgba(241, 233, 220, 0.6);
+  background: var(--well-file);
 }
 
 .diff-line.is-hunk {
   color: var(--indigo);
-  background: rgba(45, 74, 107, 0.06);
-  border-left-color: rgba(45, 74, 107, 0.3);
+  background: var(--hunk-bg);
+  border-left-color: var(--indigo-line);
 }
 
 .diff-line.is-add {
-  color: #2f5539;
-  background: rgba(61, 109, 72, 0.1);
-  border-left-color: #6f9c78;
+  color: var(--moss);
+  background: var(--add-bg);
+  border-left-color: var(--moss-line);
 }
 
 .diff-line.is-del {
-  color: #8a3529;
-  background: rgba(162, 62, 47, 0.09);
-  border-left-color: #b56a5c;
+  color: var(--del-fg);
+  background: var(--del-bg);
+  border-left-color: var(--del-line);
 }
 
 .diff-line.is-meta {
@@ -969,7 +1121,7 @@ button {
 }
 
 .note.is-error {
-  color: #7d3227;
+  color: var(--seal-deep);
   border-left-color: var(--seal);
   background: var(--seal-wash);
   padding: 5px 9px 5px 9px;
@@ -1032,9 +1184,9 @@ button {
   width: min(764px, calc(100% - 52px));
   padding: 13px 15px 12px;
   background: var(--paper-raised);
-  border: 1px solid rgba(162, 62, 47, 0.35);
+  border: 1px solid var(--seal-border);
   border-radius: 10px;
-  box-shadow: 0 10px 26px -22px rgba(51, 48, 31, 0.5);
+  box-shadow: 0 10px 26px -22px var(--shadow-seal);
 }
 
 .seal-head {
@@ -1048,7 +1200,7 @@ button {
   font-size: 11px;
   letter-spacing: 0.22em;
   color: var(--seal);
-  border: 1px solid rgba(162, 62, 47, 0.55);
+  border: 1px solid var(--seal-stamp-line);
   padding: 1px 5px 1px 7px;
   border-radius: 2px;
   transform: rotate(-1.6deg);
@@ -1097,12 +1249,12 @@ button {
   padding: 8px 11px;
   max-height: 180px;
   overflow: auto;
-  background: rgba(241, 233, 220, 0.55);
+  background: var(--well-strong);
   border-radius: 6px;
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.6;
-  color: #4b4433;
+  color: var(--well-fg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1144,21 +1296,21 @@ button {
 
 .btn-approve {
   background: var(--seal);
-  color: #fdf9f3;
+  color: var(--seal-on);
 }
 
 .btn-approve:hover {
-  background: #8f3527;
+  background: var(--seal-hover);
 }
 
 /* 本轮全放行：描边苔绿，与朱砂色的「放行」区分，不抢主按钮 */
 .btn-allow {
-  border-color: rgba(61, 109, 72, 0.55);
+  border-color: var(--moss-border);
   color: var(--moss);
 }
 
 .btn-allow:hover {
-  background: rgba(61, 109, 72, 0.12);
+  background: var(--moss-wash);
 }
 
 .btn-reject {
@@ -1195,7 +1347,7 @@ button {
 }
 
 .btn-send:hover:enabled {
-  background: #211e13;
+  background: var(--ink-hover);
 }
 
 .btn-send:disabled {
@@ -1231,7 +1383,7 @@ button {
 }
 
 .composer:focus-within {
-  border-color: rgba(45, 74, 107, 0.42);
+  border-color: var(--indigo-focus);
   box-shadow: 0 0 0 3px var(--indigo-wash);
 }
 
@@ -1291,7 +1443,7 @@ button {
   height: 11px;
   flex-shrink: 0;
   border-radius: 50%;
-  border: 1.5px solid rgba(45, 74, 107, 0.16);
+  border: 1.5px solid var(--indigo-faint);
   border-top-color: var(--indigo);
   animation: spin 0.85s linear infinite;
 }
@@ -1312,7 +1464,7 @@ button {
   background: var(--paper-raised);
   border: 1px solid var(--rule);
   border-radius: 10px;
-  box-shadow: 0 12px 28px -24px rgba(51, 48, 31, 0.6);
+  box-shadow: 0 12px 28px -24px var(--shadow-menu);
   overflow: hidden;
 }
 
@@ -1439,7 +1591,7 @@ button {
 }
 
 :focus-visible {
-  outline: 2px solid rgba(45, 74, 107, 0.45);
+  outline: 2px solid var(--indigo-outline);
   outline-offset: 2px;
   border-radius: 4px;
 }
