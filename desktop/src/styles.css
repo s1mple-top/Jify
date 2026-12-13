@@ -543,6 +543,29 @@ button {
   color: var(--seal);
 }
 
+/* 后台状态点：常驻，鼠标移上来让位给删除按钮（同 .session-del 的显隐思路）。
+   working = 切走了但这一轮还在跑；waiting = 后台弹出审批在等，切回去才能点。 */
+.session-flag {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.session-flag.is-working {
+  background: var(--indigo);
+  opacity: 0.5;
+}
+
+.session-flag.is-waiting {
+  background: var(--seal);
+  box-shadow: 0 0 0 2px var(--seal-wash);
+}
+
+.session:hover .session-flag {
+  display: none;
+}
+
 .todo-block {
   margin-top: 10px;
   padding-top: 10px;

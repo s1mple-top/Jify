@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { Api, type ApprovalRequest, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn } from './lib/api'
 import { PROMPT_COMMANDS, SLASH_COMMANDS } from './lib/commands'
 import { detectLang, saveLang, translate, LANGS, type Lang } from './lib/i18n'
@@ -13,6 +13,33 @@ import ApprovalSeal from './components/ApprovalSeal'
 const uid = () => Math.random().toString(36).slice(2, 10)
 
 const EXAMPLES = ['empty.ex1', 'empty.ex2', 'empty.ex3']
+
+/** 一个会话的运行状态。前台会话同步落到 React state，后台会话只留在这里。 */
+type RunState = {
+  busy: boolean
+  status: { key: string; vars?: Record<string, string | number> }
+  phase: string
+}
+
+/**
+ * 转入后台的会话。
+ * ws 非 null 表示这一轮还在跑、连接仍在收流（切回时直接提回前台，不新建连接）；
+ * ws 为 null 表示本轮已收尾，只留屏幕内容等切回时还原。
+ */
+type Detached = {
+  ws: WebSocket | null
+  turns: Turn[]
+  run: RunState
+  approvals: ApprovalRequest[]
+  title: string
+  models: string[]
+  model: string
+  summary: string
+  workers: Record<string, TeamWorker>
+  todos: TodoItem[]
+}
+
+const IDLE_RUN: RunState = { busy: false, status: { key: 'status.idle' }, phase: 'idle' }
 
 export default function App() {
   const [boot, setBoot] = useState<JifyBootstrap | null>(null)
@@ -42,6 +69,19 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const apiRef = useRef<Api | null>(null)
+  // 前台会话 id 与它的屏幕内容镜像：切走时要把这两样原样移交给后台条目，
+  // 而 React state 在回调里读不到最新值，故各留一份 ref。
+  const activeSidRef = useRef('')
+  const turnsRef = useRef<Turn[]>([])
+  // 每个会话的运行状态（busy / status / phase）。后台会话不落到 React state 上，
+  // 只留在这里，切回时整体还原。
+  const runRef = useRef<Map<string, RunState>>(new Map())
+  // 已转入后台的会话：交互中切走时连接不断，本轮收尾后才断。
+  // 每转入一条新的，若总数超过 5 条，就按转入顺序删掉最早一条已收尾的
+  // （正在跑的连接不能丢，故全在跑时会短暂到 6 条）。被删的条目切回时重新建连。
+  const detachedRef = useRef<Map<string, Detached>>(new Map())
+  // 后台条目的变化没有 React state 可通知，用它强制重渲染（侧栏标记要跟着变）
+  const [, bumpDetached] = useReducer((n: number) => n + 1, 0)
   // 本次建连是不是「用户点了重新连接」：用来区分「连上了又断」和「根本没连上」，
   // 后者不能再让用户点一次，直接给重启兜底提示
   const retryingRef = useRef(false)
@@ -69,25 +109,68 @@ export default function App() {
     saveTheme(next)
   }, [])
 
-  // 消息落位：把流式片段写进最后一个 assistant turn
-
-  const updateLastAssistant = useCallback((fn: (turn: Turn) => Turn) => {
-    setTurns((prev) => {
-      const next = [...prev]
-      for (let i = next.length - 1; i >= 0; i -= 1) {
-        if (next[i].role === 'assistant') {
-          next[i] = fn(next[i])
-          return next
-        }
-      }
-      next.push(fn({ id: uid(), role: 'assistant', parts: [] }))
-      return next
-    })
+  /** 写屏幕内容：前台写 React state，后台写进该会话的后台条目。 */
+  const writeTurns = useCallback((sid: string, fn: (prev: Turn[]) => Turn[]) => {
+    if (sid === activeSidRef.current) {
+      const next = fn(turnsRef.current)
+      turnsRef.current = next
+      setTurns(next)
+      return
+    }
+    const entry = detachedRef.current.get(sid)
+    if (!entry) return
+    entry.turns = fn(entry.turns)
+    bumpDetached()
   }, [])
 
+  /** 写运行状态：前台同步到 React state，后台只记在条目里。 */
+  const setRun = useCallback((sid: string, patch: Partial<RunState>) => {
+    const cur = runRef.current.get(sid) || IDLE_RUN
+    const next = { ...cur, ...patch }
+    runRef.current.set(sid, next)
+    if (sid === activeSidRef.current) {
+      if (patch.busy !== undefined) setBusy(patch.busy)
+      if (patch.status !== undefined) setStatus(patch.status)
+      if (patch.phase !== undefined) setPhase(patch.phase)
+      return
+    }
+    const entry = detachedRef.current.get(sid)
+    if (entry) {
+      entry.run = next
+      bumpDetached()
+    }
+  }, [])
+
+  /** 后台条目的非屏幕字段（摘要、协作面板、任务清单、待审批）。 */
+  const patchDetached = useCallback((sid: string, patch: Partial<Detached>) => {
+    const entry = detachedRef.current.get(sid)
+    if (!entry) return
+    detachedRef.current.set(sid, { ...entry, ...patch })
+    bumpDetached()
+  }, [])
+
+  // 消息落位：把流式片段写进最后一个 assistant turn
+
+  const updateLastAssistant = useCallback(
+    (sid: string, fn: (turn: Turn) => Turn) => {
+      writeTurns(sid, (prev) => {
+        const next = [...prev]
+        for (let i = next.length - 1; i >= 0; i -= 1) {
+          if (next[i].role === 'assistant') {
+            next[i] = fn(next[i])
+            return next
+          }
+        }
+        next.push(fn({ id: uid(), role: 'assistant', parts: [] }))
+        return next
+      })
+    },
+    [writeTurns],
+  )
+
   const appendText = useCallback(
-    (kind: 'text' | 'thinking' | 'note' | 'diff', text: string) => {
-      updateLastAssistant((turn) => {
+    (sid: string, kind: 'text' | 'thinking' | 'note' | 'diff', text: string) => {
+      updateLastAssistant(sid, (turn) => {
         const parts = [...turn.parts]
         const last = parts[parts.length - 1]
         if (last && last.kind === kind) {
@@ -102,8 +185,8 @@ export default function App() {
   )
 
   const upsertTool = useCallback(
-    (id: string, patch: Partial<Extract<Part, { kind: 'tool' }>> & { name?: string }) => {
-      updateLastAssistant((turn) => {
+    (sid: string, id: string, patch: Partial<Extract<Part, { kind: 'tool' }>> & { name?: string }) => {
+      updateLastAssistant(sid, (turn) => {
         const parts = [...turn.parts]
         const idx = parts.findIndex((p) => p.kind === 'tool' && p.id === id)
         if (idx >= 0) {
@@ -119,8 +202,8 @@ export default function App() {
 
   // 一条 API 错误会同时以 error 事件与最终文本两种形态到达，这里只留一份
   const appendNote = useCallback(
-    (text: string, error = false, action?: 'reconnect', tag?: 'conn') => {
-      updateLastAssistant((turn) => {
+    (sid: string, text: string, error = false, action?: 'reconnect', tag?: 'conn') => {
+      updateLastAssistant(sid, (turn) => {
         const parts = [...turn.parts]
         const tail = parts[parts.length - 1]
         if (tail && tail.kind === 'note' && tail.text.trim() === text.trim()) {
@@ -143,8 +226,8 @@ export default function App() {
    * 反复断连不该在对话流里堆一列红字，用户要看到的是「现在连上没有」。
    */
   const setConnNote = useCallback(
-    (text: string, error: boolean, action?: 'reconnect') => {
-      setTurns((prev) =>
+    (sid: string, text: string, error: boolean, action?: 'reconnect') => {
+      writeTurns(sid, (prev) =>
         prev
           .map((turn) => {
             if (!turn.parts.some((p) => p.kind === 'note' && p.tag === 'conn')) return turn
@@ -155,9 +238,9 @@ export default function App() {
           })
           .filter((turn) => turn.parts.length > 0),
       )
-      appendNote(text, error, action, 'conn')
+      appendNote(sid, text, error, action, 'conn')
     },
-    [appendNote],
+    [appendNote, writeTurns],
   )
 
   /**
@@ -165,26 +248,29 @@ export default function App() {
    * 不另起一条，是因为提示表达的是「当前连接状态」，两条并存会让用户看不出
    * 到底连上没有——重连成功却仍留着红色的断开提示，等于没反馈。
    */
-  const markReconnected = useCallback(() => {
-    const text = t('msg.reconnected')
-    setTurns((prev) => {
-      const next = prev.map((turn) => ({ ...turn, parts: [...turn.parts] }))
-      for (let i = next.length - 1; i >= 0; i -= 1) {
-        const parts = next[i].parts
-        for (let j = parts.length - 1; j >= 0; j -= 1) {
-          const part = parts[j]
-          if (part.kind !== 'note' || part.tag !== 'conn') continue
-          parts[j] = { kind: 'note', text, ok: true, tag: 'conn' }
-          return next
+  const markReconnected = useCallback(
+    (sid: string) => {
+      const text = t('msg.reconnected')
+      writeTurns(sid, (prev) => {
+        const next = prev.map((turn) => ({ ...turn, parts: [...turn.parts] }))
+        for (let i = next.length - 1; i >= 0; i -= 1) {
+          const parts = next[i].parts
+          for (let j = parts.length - 1; j >= 0; j -= 1) {
+            const part = parts[j]
+            if (part.kind !== 'note' || part.tag !== 'conn') continue
+            parts[j] = { kind: 'note', text, ok: true, tag: 'conn' }
+            return next
+          }
         }
-      }
-      // 没有可改写的连接提示（例如中途清空过会话）：在末尾补一条
-      return [
-        ...next,
-        { id: uid(), role: 'assistant', parts: [{ kind: 'note', text, ok: true, tag: 'conn' }] },
-      ]
-    })
-  }, [t])
+        // 没有可改写的连接提示（例如中途清空过会话）：在末尾补一条
+        return [
+          ...next,
+          { id: uid(), role: 'assistant', parts: [{ kind: 'note', text, ok: true, tag: 'conn' }] },
+        ]
+      })
+    },
+    [t, writeTurns],
+  )
 
   // 滚动跟随
   // 目标：有正文时把正文首行顶到窗口最上方，输出再长视线起点也停在开头。
@@ -270,21 +356,24 @@ export default function App() {
     (sid?: string) => {
       const api = apiRef.current
       if (!api) return
+      // 调用方负责先把前台连接移交出去（见 detachForeground）；这里出现残留
+      // 说明有漏移交，直接断开 —— 两条连接同时收一个会话会互抢事件与审批
       wsRef.current?.close()
-      setApprovals([])
-      setBusy(false)
-      // 换会话是全新上下文，摘要、协作状态与跟随状态一并重置
-      setSummary('')
-      setWorkers({})
-      pinnedRef.current = true
 
       const ws = new WebSocket(api.wsUrl(sid))
       wsRef.current = ws
+      // 会话 id 要等 session_ready 才确定（新建会话时入参为空），消息落位一律按它走
+      let connSid = sid || ''
+      // 前台 = 本连接仍是 wsRef 指向的那条。切走后为 false：内容照常累积到
+      // 后台条目里，只是不上屏。
+      const fg = () => wsRef.current === ws
 
       ws.onmessage = (event) => {
         const msg = JSON.parse(event.data as string) as Record<string, any>
         switch (msg.type) {
-          case 'session_ready':
+          case 'session_ready': {
+            connSid = msg.session_id
+            activeSidRef.current = msg.session_id
             setSessionId(msg.session_id)
             setTitle(msg.title || '')
             setModels(msg.models || [])
@@ -294,82 +383,99 @@ export default function App() {
               const wasRetrying = retryingRef.current
               retryingRef.current = false
               // 手工点过重连并成功：把断开提示改写成绿色回执
-              if (wasRetrying) markReconnected()
+              if (wasRetrying) markReconnected(msg.session_id)
             }
             refreshSessions()
             break
+          }
           case 'session_title':
             setTitle(msg.title)
             refreshSessions()
             break
           case 'text_chunk':
-            setBusy(true)
             // 提示行反映真实阶段：开始吐字即算输出中，不再一直显示思考中
-            setStatus((s) => (s.key === 'status.outputting' ? s : { key: 'status.outputting' }))
-            appendText('text', msg.content)
+            setRun(connSid, { busy: true, status: { key: 'status.outputting' } })
+            appendText(connSid, 'text', msg.content)
             break
           case 'thinking':
-            appendText('thinking', msg.content)
+            appendText(connSid, 'thinking', msg.content)
             break
           case 'tool_start':
-            setBusy(true)
-            upsertTool(msg.tool_id, { name: msg.tool_name, status: 'running' })
-            setStatus({ key: 'status.tool', vars: { name: String(msg.tool_name) } })
+            setRun(connSid, {
+              busy: true,
+              status: { key: 'status.tool', vars: { name: String(msg.tool_name) } },
+            })
+            upsertTool(connSid, msg.tool_id, { name: msg.tool_name, status: 'running' })
             break
           case 'tool_result':
-            upsertTool(msg.tool_id, { status: 'ok', result: String(msg.result ?? '') })
+            upsertTool(connSid, msg.tool_id, { status: 'ok', result: String(msg.result ?? '') })
             break
           case 'tool_error':
-            upsertTool(msg.tool_id, { status: 'error', result: String(msg.error ?? '') })
+            upsertTool(connSid, msg.tool_id, { status: 'error', result: String(msg.error ?? '') })
             break
           case 'approval_request':
-            setApprovals((prev) => [...prev, msg as ApprovalRequest])
+            // 后台弹审批没人能点，只挂标记（侧栏红点），切回来再处理
+            if (fg()) setApprovals((prev) => [...prev, msg as ApprovalRequest])
+            else {
+              const entry = detachedRef.current.get(connSid)
+              if (entry) {
+                patchDetached(connSid, { approvals: [...entry.approvals, msg as ApprovalRequest] })
+              }
+            }
             break
           case 'todo_update':
             // 任务清单只更新侧栏底部那份概览，对话流里不重复渲染
-            setTodos((msg.todos as TodoItem[]) || [])
+            if (fg()) setTodos((msg.todos as TodoItem[]) || [])
+            else patchDetached(connSid, { todos: (msg.todos as TodoItem[]) || [] })
             break
           case 'summary':
-            setSummary(String(msg.content ?? ''))
+            if (fg()) setSummary(String(msg.content ?? ''))
+            else patchDetached(connSid, { summary: String(msg.content ?? '') })
             break
           case 'team_update': {
             const wid = msg.worker_id as string | null
             const info = msg.info as TeamWorker | null
-            if (msg.clear) {
-              // worker_id 为空表示清空全部（一轮 team 任务收尾），否则只清该成员
-              setWorkers((prev) => {
+            const apply = (prev: Record<string, TeamWorker>) => {
+              if (msg.clear) {
+                // worker_id 为空表示清空全部（一轮 team 任务收尾），否则只清该成员
                 if (!wid) return {}
                 const next = { ...prev }
                 delete next[wid]
                 return next
-              })
-            } else if (wid && info) {
-              setWorkers((prev) => ({ ...prev, [wid]: info }))
+              }
+              return wid && info ? { ...prev, [wid]: info } : prev
             }
+            if (fg()) setWorkers(apply)
+            else
+              patchDetached(connSid, {
+                workers: apply(detachedRef.current.get(connSid)?.workers || {}),
+              })
             break
           }
           case 'team_snapshot':
             // 建连时后端补发的全量快照：替换而非合并。
             // drain_events 已把断线期间的事件丢掉，本地残留的只能是更早的旧值，
             // 合并会让已收尾的 worker 留在面板上。
-            setWorkers((msg.workers as Record<string, TeamWorker>) || {})
+            if (fg()) setWorkers((msg.workers as Record<string, TeamWorker>) || {})
+            else
+              patchDetached(connSid, { workers: (msg.workers as Record<string, TeamWorker>) || {} })
             break
           case 'diff':
-            appendText('diff', String(msg.content ?? ''))
+            appendText(connSid, 'diff', String(msg.content ?? ''))
             break
           case 'text':
-            appendNote(String(msg.content ?? ''))
+            appendNote(connSid, String(msg.content ?? ''))
             break
           case 'status':
-            if (msg.phase === 'idle') setStatus({ key: 'status.idle' })
+            if (msg.phase === 'idle') setRun(connSid, { status: { key: 'status.idle' } })
             break
           case 'phase':
-            setPhase(String(msg.phase ?? 'idle'))
+            setRun(connSid, { phase: String(msg.phase ?? 'idle') })
             break
           case 'done':
             if (msg.content) {
               // 流式已经落屏时不再追加 done 里的最终文本，否则整段回答会重复一遍
-              updateLastAssistant((turn) => {
+              updateLastAssistant(connSid, (turn) => {
                 const text = String(msg.content)
                 const seen = turn.parts.some(
                   (p) => (p.kind === 'text' || p.kind === 'note') && p.text.trim() === text.trim(),
@@ -378,22 +484,34 @@ export default function App() {
                 return { ...turn, parts: [...turn.parts, { kind: 'text', text }] }
               })
             }
-            setBusy(false)
-            setStatus({ key: 'status.idle' })
-            setApprovals([])
+            setRun(connSid, { busy: false, status: { key: 'status.idle' } })
+            if (fg()) setApprovals([])
+            else {
+              patchDetached(connSid, { approvals: [] })
+              // 后台跑到本轮结束：主动断开，后端在断连时落库，同时释放该会话的
+              // 活跃名额。屏幕内容留在后台条目里，切回即还原。
+              patchDetached(connSid, { ws: null })
+              ws.close()
+            }
             refreshSessions()
             break
           case 'error':
-            appendNote(String(msg.content ?? ''), true)
-            setBusy(false)
-            setStatus({ key: 'status.idle' })
+            appendNote(connSid, String(msg.content ?? ''), true)
+            setRun(connSid, { busy: false, status: { key: 'status.idle' } })
+            if (!fg()) {
+              patchDetached(connSid, { ws: null })
+              ws.close()
+            }
             break
           case 'interrupted':
-            setBusy(false)
-            setStatus({ key: 'status.interrupted' })
+            setRun(connSid, { busy: false, status: { key: 'status.interrupted' } })
+            if (!fg()) {
+              patchDetached(connSid, { ws: null })
+              ws.close()
+            }
             break
           case 'model_switched':
-            setModel(msg.name)
+            if (fg()) setModel(msg.name)
             break
           case 'session_saved':
             refreshSessions()
@@ -460,29 +578,41 @@ export default function App() {
           }
           // 期间用户已经在本会话里发出消息：保留屏幕上已有内容。历史回填是
           // 补历史，不能反过来覆盖刚发出的提问。
-          setTurns((prev) => (prev.length > 0 ? prev : restored))
+          writeTurns(connSid, (prev) => (prev.length > 0 ? prev : restored))
         } catch {
           // 回填失败只是没历史铺开，不影响继续对话，保持当前画面
         }
       }
 
       ws.onclose = (event) => {
-        // 主动切换会话时旧连接会先关，此时 wsRef 已指向新连接，不该提示断线
+        // 主动切换会话（或本条已转后台）时旧连接会先关，此时 wsRef 已指向别处，
+        // 不该把断线提示打到前台画面上
         if (wsRef.current !== ws) return
-        setBusy(false)
-        setStatus({ key: 'status.disconnected' })
+        setRun(connSid, { busy: false, status: { key: 'status.disconnected' } })
         const expired = event.code === 4001
         const failedRetry = retryingRef.current
         retryingRef.current = false
         // token 失效重连也没用，只提示重启；重连本身没连上换成「重试仍失败」的
         // 文案并保留按钮（用户可能只是赶上了内核还在启动的空窗）；
         // 其余断连是普通断线提示 + 重连按钮
-        if (expired) setConnNote(t('msg.tokenExpired'), true)
-        else if (failedRetry) setConnNote(t('msg.reconnectFailed'), true, 'reconnect')
-        else setConnNote(t('msg.wsClosed'), true, 'reconnect')
+        if (expired) setConnNote(connSid, t('msg.tokenExpired'), true)
+        else if (failedRetry) setConnNote(connSid, t('msg.reconnectFailed'), true, 'reconnect')
+        else setConnNote(connSid, t('msg.wsClosed'), true, 'reconnect')
       }
     },
-    [appendNote, appendText, markReconnected, refreshSessions, setConnNote, t, updateLastAssistant, upsertTool],
+    [
+      appendNote,
+      appendText,
+      markReconnected,
+      patchDetached,
+      refreshSessions,
+      setConnNote,
+      setRun,
+      t,
+      updateLastAssistant,
+      upsertTool,
+      writeTurns,
+    ],
   )
 
   /**
@@ -496,6 +626,10 @@ export default function App() {
     wsRef.current = null
     ws?.close()
     pendingChatRef.current = null
+    const sid = activeSidRef.current
+    activeSidRef.current = ''
+    turnsRef.current = []
+    if (sid) runRef.current.delete(sid)
     setSessionId('')
     setTitle('')
     setTurns([])
@@ -515,8 +649,9 @@ export default function App() {
    * 注意：断连那一刻后端已对本轮 run_task 执行 cancel，重连只恢复连接，不恢复那一轮回答。
    */
   const reconnect = useCallback(() => {
+    const sid = activeSidRef.current
     // 所有挂在提示上的按钮一并摘掉：重连失败会换一条兜底提示，留旧的会让用户看不出点没点上
-    setTurns((prev) =>
+    writeTurns(sid, (prev) =>
       prev.map((turn) => {
         if (!turn.parts.some((p) => p.kind === 'note' && p.action)) return turn
         const parts = turn.parts.map((p) => {
@@ -530,10 +665,11 @@ export default function App() {
       }),
     )
     retryingRef.current = true
-    connect(sessionId || undefined)
-  }, [connect, sessionId])
+    connect(sid || undefined)
+  }, [connect, writeTurns])
 
-  // 启动：取后端地址并建立第一个会话
+  // 启动：取后端地址与配置，并建一条默认的空会话连接。
+  // 空会话（一条消息都没发）不落库，所以重启后侧栏不会多出空壳，第一条消息才落成会话。
 
   useEffect(() => {
     let cancelled = false
@@ -542,10 +678,21 @@ export default function App() {
         if (!window.jify) throw new Error(t('boot.noPreload'))
         const info = await window.jify.bootstrap()
         if (cancelled) return
-        apiRef.current = new Api(info.baseUrl, info.token)
+        const api = new Api(info.baseUrl, info.token)
+        apiRef.current = api
         setBoot(info)
         document.body.classList.toggle('is-darwin', info.platform === 'darwin')
         await refreshSessions()
+        // 模型选择栏原先靠 session_ready 填，但那时还没连；先取一次配置，
+        // 建连后 session_ready 会再对齐一次
+        try {
+          const { config } = await api.getConfig()
+          setModels((config.models || []).map((m) => m.name || '').filter(Boolean))
+          setModel(config.model || '')
+        } catch {
+          // 配置读不到只影响选择栏，不阻塞进入界面
+        }
+        if (cancelled) return
         connect()
       } catch (err) {
         setFatal(err instanceof Error ? err.message : String(err))
@@ -554,6 +701,8 @@ export default function App() {
     return () => {
       cancelled = true
       wsRef.current?.close()
+      detachedRef.current.forEach((d) => d.ws?.close())
+      detachedRef.current.clear()
     }
     // 只在首次挂载时跑一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -562,12 +711,15 @@ export default function App() {
   // 用户动作
 
   /** 命令回执：落在对话流里的一条窄行，不参与模型上下文 */
-  const showNotice = useCallback((text: string, error = false) => {
-    setTurns((prev) => [
-      ...prev,
-      { id: uid(), role: 'system', parts: [{ kind: 'note', text, error }] },
-    ])
-  }, [])
+  const showNotice = useCallback(
+    (text: string, error = false) => {
+      writeTurns(activeSidRef.current, (prev) => [
+        ...prev,
+        { id: uid(), role: 'system', parts: [{ kind: 'note', text, error }] },
+      ])
+    },
+    [writeTurns],
+  )
 
   /** 真正发一轮提问给模型 */
   const sendToModel = useCallback(
@@ -575,24 +727,24 @@ export default function App() {
       if (busy) return
       // 主动提问一定回到跟随状态：哪怕刚才正在翻历史，也要看到新回答
       pinnedRef.current = true
+      const sid = activeSidRef.current
       const ws = wsRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'chat', content }))
       } else {
         // 无会话（刚删/刚新建）或连接未就绪：先排队，连接一建立就投递。
-        // 带 sessionId 是断线恢复，空则让后端新建会话。
+        // 带 sid 是断线恢复，空则让后端新建会话。
         pendingChatRef.current = content
-        connect(sessionId || undefined)
+        connect(sid || undefined)
       }
-      setTurns((prev) => [
+      writeTurns(sid, (prev) => [
         ...prev,
         { id: uid(), role: 'user', parts: [{ kind: 'text', text: content }] },
         { id: uid(), role: 'assistant', parts: [] },
       ])
-      setBusy(true)
-      setStatus({ key: 'status.thinking' })
+      setRun(sid, { busy: true, status: { key: 'status.thinking' } })
     },
-    [busy, connect, sessionId],
+    [busy, connect, setRun, writeTurns],
   )
 
   const respondApproval = (approved: boolean, breakLoop = false, allowAll = false) => {
@@ -615,31 +767,133 @@ export default function App() {
     setApprovals((prev) => (allowAll ? [] : prev.slice(1)))
   }
 
+  /**
+   * 把前台连接移交后台（本轮还在跑）或直接断开（空闲）。
+   *
+   * 交互中切走必须保住连接：断连会让后端 finally 里的 run_task.cancel() 掐掉
+   * 正在回答的这一轮，工具审批也会一并作废。空闲时切走直接断，后端在断连时保存。
+   */
+  const detachForeground = useCallback(() => {
+    const ws = wsRef.current
+    const sid = activeSidRef.current
+    wsRef.current = null
+    if (!ws) return
+    const run = runRef.current.get(sid) || IDLE_RUN
+    if (!sid || !run.busy) {
+      ws.close()
+      return
+    }
+    detachedRef.current.set(sid, {
+      ws,
+      turns: turnsRef.current,
+      run,
+      approvals,
+      title,
+      models,
+      model,
+      summary,
+      workers,
+      todos,
+    })
+    // 只清已收尾的条目：正在跑的连接不能丢，否则切回时会另建一条，
+    // 两条连接同时收同一会话会互抢事件与审批。删的是最早转入的那一条。
+    if (detachedRef.current.size > 5) {
+      for (const [key, entry] of detachedRef.current) {
+        if (key !== sid && entry.ws === null) {
+          detachedRef.current.delete(key)
+          break
+        }
+      }
+    }
+    bumpDetached()
+  }, [approvals, title, models, model, summary, workers, todos])
+
+  /** 装载某个会话的界面：有后台条目就原样还原（含把连接提回前台），否则重新建连。 */
+  const attachView = useCallback(
+    (id: string) => {
+      const cached = id ? detachedRef.current.get(id) : undefined
+      if (id) {
+        detachedRef.current.delete(id)
+        bumpDetached()
+      }
+      // 先清空上一位前台的画面
+      turnsRef.current = []
+      setTurns([])
+      setTodos([])
+      setApprovals([])
+      setSummary('')
+      setWorkers({})
+      setTitle('')
+      setModels([])
+      setModel('')
+      setBusy(false)
+      setStatus({ key: 'status.idle' })
+      setPhase('idle')
+      pinnedRef.current = true
+      activeSidRef.current = id
+      setSessionId(id)
+
+      if (cached) {
+        turnsRef.current = cached.turns
+        setTurns(cached.turns)
+        setTitle(cached.title)
+        setModels(cached.models)
+        setModel(cached.model)
+        setSummary(cached.summary)
+        setWorkers(cached.workers)
+        setTodos(cached.todos)
+        setApprovals(cached.approvals)
+        runRef.current.set(id, cached.run)
+        setBusy(cached.run.busy)
+        setStatus(cached.run.status)
+        setPhase(cached.run.phase)
+        if (cached.ws) {
+          // 这一轮还在跑：把连接提回前台，后续流式直接上屏，不新建连接
+          wsRef.current = cached.ws
+          return
+        }
+      }
+      connect(id)
+    },
+    [connect],
+  )
+
   const newChat = useCallback(() => {
-    // 运行中切走会让后端的输出流没有接收方，先让当前轮跑完
-    if (busy) return
-    // 只回到空状态，不预建会话：空会话不进侧栏，第一条消息才落成会话
+    // 当前就是一个空对话（还没发过消息）：不新建，否则侧栏会堆一串「新会话」。
+    // 用 turns 是否为空判断 —— 空会话没有任何轮次，发过消息的至少有一条。
+    // 注意排除正在跑的情况：那种会话有轮次，本来也不会命中这里。
+    if (activeSidRef.current && turnsRef.current.length === 0 && !busy) return
+    // 交互中也能新建：当前连接按同样规则移交后台，等它自己收尾。
+    // 然后立刻建一条新的空会话连接，用户拿到的是一个可以直接交互的空对话。
+    detachForeground()
     disconnect()
-  }, [busy, disconnect])
+    connect()
+  }, [busy, connect, detachForeground, disconnect])
 
   const openSession = (id: string) => {
-    if (id === sessionId || busy) return
-    setTurns([])
-    setTodos([])
-    connect(id)
+    if (id === activeSidRef.current) return
+    detachForeground()
+    attachView(id)
   }
 
   const deleteSession = async (id: string) => {
-    // 运行中删当前会话会让后端摘掉 session 并 shutdown 掉它的上下文，而本端
-    // 因 busy 无法切走，agent 线程会在已关闭的上下文上继续跑。等本轮收尾再删。
-    if (id === sessionId && busy) {
+    // 删当前会话而它正在跑：后端会 shutdown 掉上下文，agent 线程会跑在
+    // 已关闭的上下文上，先拒绝
+    if (id === activeSidRef.current && busy) {
       showNotice(t('msg.busyDelete'), true)
       return
+    }
+    // 后台条目里也要摘掉，否则会留着一条指向已删会话的连接
+    const entry = detachedRef.current.get(id)
+    if (entry) {
+      detachedRef.current.delete(id)
+      entry.ws?.close()
+      bumpDetached()
     }
     await apiRef.current?.deleteSession(id)
     // 删掉的正是当前会话：回到空状态等用户开新话题，
     // 不顺手建一个新会话（那样侧栏会立刻冒出一个空壳）
-    if (id === sessionId) disconnect()
+    if (id === activeSidRef.current) disconnect()
     refreshSessions()
   }
 
@@ -672,7 +926,7 @@ export default function App() {
           if (busy) return showNotice(t('msg.busyClear'), true)
           if (!ws || ws.readyState !== WebSocket.OPEN) return showNotice(t('msg.disconnected'), true)
           ws.send(JSON.stringify({ type: 'clear' }))
-          setTurns([])
+          writeTurns(activeSidRef.current, () => [])
           setTodos([])
           showNotice(t('msg.cleared'))
           break
@@ -703,7 +957,6 @@ export default function App() {
 
         case 'resume':
           if (!arg) return showNotice(t('msg.resumeUsage'), true)
-          if (busy) return showNotice(t('msg.busySwitch'), true)
           if (!sessions.some((s) => s.id === arg)) return showNotice(t('msg.sessionNotFound', { id: arg }), true)
           openSession(arg)
           break
@@ -754,7 +1007,7 @@ export default function App() {
           break
       }
     },
-    [busy, model, models, newChat, openSession, sessions, sendToModel, showNotice, t],
+    [busy, model, models, newChat, openSession, sessions, sendToModel, showNotice, t, writeTurns],
   )
 
   const send = (content: string) => {
@@ -807,6 +1060,14 @@ export default function App() {
   const runLabel = phase === 'compressing' ? t('status.compressing') : t(status.key, status.vars)
   const running = busy || phase !== 'idle'
 
+  // 侧栏标记：哪些会话在后台跑着、哪些在等审批（后台弹窗没人点，只挂红点）
+  const detachedBusy = new Set<string>()
+  const detachedApproval = new Set<string>()
+  detachedRef.current.forEach((d, sid) => {
+    if (d.run.busy) detachedBusy.add(sid)
+    if (d.approvals.length) detachedApproval.add(sid)
+  })
+
   // 滚动锚点挂在最新一条回答上，它的首行就是窗口顶部要停的位置
   const lastAssistantId = turns.reduceRight(
     (found, t) => (found || t.role !== 'assistant' ? found : t.id),
@@ -820,6 +1081,8 @@ export default function App() {
         sessions={sessions}
         activeId={sessionId}
         todos={todos}
+        busyIds={detachedBusy}
+        approvalIds={detachedApproval}
         onNew={newChat}
         onOpen={openSession}
         onDelete={deleteSession}
@@ -859,7 +1122,7 @@ export default function App() {
               <select
                 className="model-select"
                 value={model}
-                disabled={busy || !sessionId}
+                disabled={busy}
                 onChange={(e) => switchModel(e.target.value)}
               >
                 {models.map((m) => (

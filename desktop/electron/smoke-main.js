@@ -88,15 +88,28 @@ async function main() {
   )
   check('后端 bootstrap 完成', !bootErr, bootErr)
 
-  // 会话列表是异步拉的，等它落屏再断言
-  const gotSessions = await waitFor(
+  // 会话列表是异步拉的。启动建的是空会话连接，没发过消息就不落库、不进侧栏，
+  // 所以这里只断言侧栏渲染完成：有历史会话就列出来，没有就给空态提示，两者都算正常
+  const gotSidebar = await waitFor(
     win,
-    "document.querySelectorAll('.session').length > 0",
+    "document.querySelector('.session-list')",
     15_000,
     'session list',
   )
-  check('侧栏拉到历史会话', gotSessions)
+  const sideState = await win.webContents.executeJavaScript(`(() => ({
+    count: document.querySelectorAll('.session').length,
+    empty: document.querySelector('.session-empty')?.textContent || '',
+  }))()`)
+  check(
+    '侧栏渲染完成（无预建会话）',
+    gotSidebar && (sideState.count > 0 || sideState.empty.length > 0),
+    JSON.stringify(sideState),
+  )
   check('首屏无页面错误', logs.length === 0, logs.join(' | '))
+
+  // 模型下拉的选项来自启动时的 /api/config（不再靠建连时的 session_ready），
+  // 是异步填充的，取样布局前先等它落屏
+  await waitFor(win, "document.querySelector('.model-select')", 15_000, 'model select')
 
   // 用真实布局/计算样式代替肉眼看图：尺寸、字体、颜色都要对得上设计
   const layout = await win.webContents.executeJavaScript(`(() => {
@@ -124,7 +137,7 @@ async function main() {
       brand: pick('.brand-name'),
       brandNote: pick('.brand-note'),
       brandNoteText: document.querySelector('.brand-note')?.textContent || '',
-      sessionItem: pick('.session-title'),
+      sessionItem: pick('.session-title') || pick('.new-chat'),
       stream: pick('.stream-inner'),
       composer: pick('.composer'),
       emptyLine: pick('.empty-line'),

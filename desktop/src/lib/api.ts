@@ -110,6 +110,12 @@ export class Api {
     return this.request<{ skills: { name: string; description: string }[] }>('/api/skills')
   }
 
+  /** 读当前配置（含模型列表）。桌面端进入界面前先建了 WS，但 session_ready 还没回，
+   *  故靠它提前填顶栏的模型选择栏（建连后 session_ready 会再对齐一次）。 */
+  getConfig() {
+    return this.request<{ config: { model: string; models: { name?: string }[] } }>('/api/config')
+  }
+
   /** 重新读取 config.yaml 并原地更新运行中的配置（对应 CLI 的 /refresh_config） */
   reloadConfig() {
     return this.request<{ ok: boolean; updated: number; model: string; provider: string; models: string[] }>(

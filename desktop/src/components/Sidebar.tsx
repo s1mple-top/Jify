@@ -26,12 +26,25 @@ interface Props {
   sessions: SessionMeta[]
   activeId: string
   todos: TodoItem[]
+  /** 在后台跑着的会话：切走过但这一轮还没收尾 */
+  busyIds: Set<string>
+  /** 后台在等审批的会话：红点，切回去才能处理 */
+  approvalIds: Set<string>
   onNew: () => void
   onOpen: (id: string) => void
   onDelete: (id: string) => void
 }
 
-export default function Sidebar({ sessions, activeId, todos, onNew, onOpen, onDelete }: Props) {
+export default function Sidebar({
+  sessions,
+  activeId,
+  todos,
+  busyIds,
+  approvalIds,
+  onNew,
+  onOpen,
+  onDelete,
+}: Props) {
   const { t } = useI18n()
 
   return (
@@ -47,31 +60,41 @@ export default function Sidebar({ sessions, activeId, todos, onNew, onOpen, onDe
 
       <nav className="session-list">
         {sessions.length === 0 && <p className="session-empty">{t('app.noSessions')}</p>}
-        {sessions.map((s) => (
-          <div
-            key={s.id}
-            className={`session${s.id === activeId ? ' is-active' : ''}`}
-            onClick={() => onOpen(s.id)}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && onOpen(s.id)}
-          >
-            <div className="session-body">
-              <span className="session-title">{s.title || t('app.sessionUntitled')}</span>
-              <span className="session-time">{stamp(s.created_at)}</span>
-            </div>
-            <button
-              className="session-del"
-              title={t('app.deleteSession')}
-              onClick={(e) => {
-                e.stopPropagation()
-                onDelete(s.id)
-              }}
+        {sessions.map((s) => {
+          // 后台在跑的气泡点表示「还在干活」，待审批用红点单独标出来
+          const waiting = approvalIds.has(s.id)
+          const working = busyIds.has(s.id)
+          return (
+            <div
+              key={s.id}
+              className={`session${s.id === activeId ? ' is-active' : ''}`}
+              onClick={() => onOpen(s.id)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => e.key === 'Enter' && onOpen(s.id)}
             >
-              ×
-            </button>
-          </div>
-        ))}
+              <div className="session-body">
+                <span className="session-title">{s.title || t('app.sessionUntitled')}</span>
+                <span className="session-time">{stamp(s.created_at)}</span>
+              </div>
+              {waiting ? (
+                <span className="session-flag is-waiting" />
+              ) : working ? (
+                <span className="session-flag is-working" />
+              ) : null}
+              <button
+                className="session-del"
+                title={t('app.deleteSession')}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onDelete(s.id)
+                }}
+              >
+                ×
+              </button>
+            </div>
+          )
+        })}
       </nav>
 
       {todos.length > 0 && (

@@ -140,9 +140,14 @@ _sessions: Dict[str, GatewaySession] = {}
 _sessions_lock = threading.Lock()
 
 # 内存会话回收参数（环境变量可覆盖，便于部署时按机器内存调整）
-# 单个会话压着一个 AgentLoop 的完整上下文，长对话可达数十 MB，故必须设上限。
-_SESSION_MAX = int(os.environ.get("JIFY_GATEWAY_MAX_SESSIONS", "11"))
-_SESSION_IDLE_TTL = float(os.environ.get("JIFY_GATEWAY_SESSION_TTL", str(30 * 60)))
+# 单个会话常驻的资源不是上下文大小（实测 5 个会话 RSS 增量 < 1MB），而是
+# ContextManager 构造时就启动的那条后台压缩线程。上限按桌面端实际形态定：
+# 前台 1 条 + 后台最多 6 条（前端 detachedRef 的上限：超过 5 条才挤掉
+# 最早一条已收尾的，全在跑时可到 6 条）再留 1 条余量。
+_SESSION_MAX = int(os.environ.get("JIFY_GATEWAY_MAX_SESSIONS", "8"))
+# 闲置这么久就释放会话。重建成本实测很低（AgentLoop 构造 0ms，
+# 300 条消息 load_conversation 2ms），故取 5 分钟，让闲置会话尽快交还线程。
+_SESSION_IDLE_TTL = float(os.environ.get("JIFY_GATEWAY_SESSION_TTL", str(5 * 60)))
 _SWEEP_INTERVAL = float(os.environ.get("JIFY_GATEWAY_SWEEP_INTERVAL", "60"))
 _sweeper_started = False
 _sweeper_lock = threading.Lock()
