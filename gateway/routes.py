@@ -141,7 +141,7 @@ _sessions_lock = threading.Lock()
 
 # 内存会话回收参数（环境变量可覆盖，便于部署时按机器内存调整）
 # 单个会话压着一个 AgentLoop 的完整上下文，长对话可达数十 MB，故必须设上限。
-_SESSION_MAX = int(os.environ.get("JIFY_GATEWAY_MAX_SESSIONS", "20"))
+_SESSION_MAX = int(os.environ.get("JIFY_GATEWAY_MAX_SESSIONS", "11"))
 _SESSION_IDLE_TTL = float(os.environ.get("JIFY_GATEWAY_SESSION_TTL", str(30 * 60)))
 _SWEEP_INTERVAL = float(os.environ.get("JIFY_GATEWAY_SWEEP_INTERVAL", "60"))
 _sweeper_started = False
