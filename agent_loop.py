@@ -1144,9 +1144,12 @@ class AgentLoop:
         """将当前会话全部消息写入 SQLite，返回 session_id。
 
         保存策略：
-        - 保留 user 消息和 assistant 文本回复
-        - assistant 的 tool_calls 转为文本描述合并到 content（不保留原始 tool_calls 字段）
-        - 跳过 system / tool 消息（system 在 resume 时重建，tool 结果不保存）
+        - 保留 user / assistant / tool 三种消息，跳过 system（resume 时重建）
+        - assistant 的 tool_calls、tool 消息的 tool_call_id 原样落库，恢复后能重新
+          组成合法的 tool_use / tool_result 配对。缺了它们，模型只看得到「我调用过
+          某个工具」却拿不到任何结果，反而会以为自己查过
+        - tool 结果存**上下文里的形态**：超限结果已被摄入闸门换成 preview + 落盘路径，
+          与模型当时看到的完全一致；原始全文在 append-only 的 stream 表里
 
         取数来源是 self.messages（当前活上下文）而非 _session_messages（本轮增量池）：
         落库侧 save_messages 是 DELETE+INSERT 全量覆盖，只有传入完整历史才不会
@@ -1174,22 +1177,28 @@ class AgentLoop:
 
         raw = []
         for m in messages:
-            # 跳过 system（resume 时重建）和 tool 结果
-            if m.role in ("system", "tool"):
+            if m.role == "system":
                 continue
+            item: Dict[str, Any] = {"role": m.role, "content": m.content or ""}
 
-            content = m.content or ""
+            if m.role == "assistant":
+                tc = getattr(m, "tool_calls", None)
+                if tc:
+                    item["tool_calls"] = tc
+                # 思考原文与 thinking 块必须原样落库：Anthropic 多轮 tool use 要求
+                # 把带 signature 的 thinking 块回传，缺了远端会直接拒请求。
+                # reasoning_content 供 OpenAI 兼容的思考模型（DeepSeek/GLM 等）使用。
+                if m.reasoning_content:
+                    item["reasoning_content"] = m.reasoning_content
+                if getattr(m, "thinking_blocks", None):
+                    item["thinking_blocks"] = m.thinking_blocks
+            elif m.role == "tool":
+                if m.tool_call_id:
+                    item["tool_call_id"] = m.tool_call_id
+                # 失败标记只影响恢复后的展示与判断，不进模型上下文
+                item["is_error"] = bool(getattr(m, "_is_error", False))
 
-            # assistant 消息：将 tool_calls 转为文本描述，合并到 content
-            tc = getattr(m, "tool_calls", None)
-            if m.role == "assistant" and tc:
-                tc_text = self._format_tool_calls_text(tc)
-                if content:
-                    content = content + "\n\n" + tc_text
-                else:
-                    content = tc_text
-
-            raw.append({"role": m.role, "content": content})
+            raw.append(item)
 
         db = get_db()
         session_id = self._ensure_session_row()
@@ -1256,6 +1265,10 @@ class AgentLoop:
         """
         old = list(self.messages)
         self.messages = new_msgs
+        # 整体替换改了活上下文，落库侧必须知道：dirty 由 _archive_current_turn
+        # 的增量归档置位，而压缩往往发生在归档之后（本轮已归档过一次），
+        # 只靠它会让「压缩后的形态」永远写不进库，DB 与上下文就此分叉。
+        self._dirty = True
         self._mark_folded_stream(old)
         # 序列被整体重写，旧 usage 锚点的「输入量 + 覆盖条数」不再对应现有内容
         self._invalidate_usage_anchor()
@@ -1299,6 +1312,13 @@ class AgentLoop:
                 m.tool_calls = d["tool_calls"]
             if d.get("tool_call_id"):
                 m.tool_call_id = d["tool_call_id"]
+            if d.get("reasoning_content"):
+                m.reasoning_content = d["reasoning_content"]
+            # thinking 块：Anthropic 多轮 tool use 必须原样回传，缺了远端会拒请求
+            if d.get("thinking_blocks"):
+                m.thinking_blocks = d["thinking_blocks"]
+            if d.get("is_error"):
+                m._is_error = True
             messages.append(m)
 
         self._resume_messages = messages
@@ -1775,6 +1795,8 @@ class AgentLoop:
                     content=content,
                     tool_call_id=tc_result.id,
                 ))
+                # 失败标记：落库后恢复历史时要能区分「跑成功了」与「跑挂了」
+                self.messages[-1]._is_error = bool(getattr(tc_result, "error", False))
                 # 旁路落库：存**原始全文**（stream 表是 FTS 可检索的完整存档，
                 # 落盘文件不可检索）。上下文的 preview 与存档的全文互不影响。
                 self.messages[-1]._stream_id = self._persist_stream(

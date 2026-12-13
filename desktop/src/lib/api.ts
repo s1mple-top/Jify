@@ -41,8 +41,10 @@ export interface TeamWorker {
 export type Part =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }
-  /** action：该提示后面挂一个操作按钮。reconnect = 连接断开，点击重连。 */
-  | { kind: 'note'; text: string; error?: boolean; action?: 'reconnect' }
+  /** action：该提示后面挂一个操作按钮。reconnect = 连接断开，点击重连。
+   *  ok：成功态回执（绿色），与 error 互斥。
+   *  tag：提示的分类标记。conn = 连接状态，重连成功时原地改写这一条而不是再堆一条。 */
+  | { kind: 'note'; text: string; error?: boolean; action?: 'reconnect'; ok?: boolean; tag?: 'conn' }
   | { kind: 'diff'; text: string }
   | {
       kind: 'tool'
@@ -57,6 +59,25 @@ export interface Turn {
   /** system：命令回执，不是模型发言，渲染成一条独立的窄行 */
   role: 'user' | 'assistant' | 'system'
   parts: Part[]
+}
+
+/** 历史消息（DB 里存的完整形态，含工具调用与结果，用于回填界面） */
+export interface HistoryMessage {
+  role: string
+  content: string
+  /** assistant 本次发起的工具调用，结构与模型侧一致 */
+  tool_calls?: {
+    id?: string
+    type?: string
+    function?: { name?: string; arguments?: string }
+  }[]
+  /** tool 消息回指哪一次调用 */
+  tool_call_id?: string
+  is_error?: boolean
+  /** OpenAI 兼容思考模型的思考原文 */
+  reasoning_content?: string
+  /** Anthropic thinking 块（含 signature），必须原样回传 */
+  thinking_blocks?: { type: string; thinking?: string; signature?: string; data?: string }[]
 }
 
 /** gateway 的 REST 客户端。token 由 Electron 主进程经 preload 交给渲染进程。 */
@@ -82,9 +103,7 @@ export class Api {
   }
 
   loadMessages(id: string) {
-    return this.request<{ messages: { role: string; content: string }[] }>(
-      `/api/sessions/${id}/messages`,
-    )
+    return this.request<{ messages: HistoryMessage[] }>(`/api/sessions/${id}/messages`)
   }
 
   listSkills() {

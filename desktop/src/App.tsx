@@ -119,24 +119,72 @@ export default function App() {
 
   // 一条 API 错误会同时以 error 事件与最终文本两种形态到达，这里只留一份
   const appendNote = useCallback(
-    (text: string, error = false, action?: 'reconnect') => {
+    (text: string, error = false, action?: 'reconnect', tag?: 'conn') => {
       updateLastAssistant((turn) => {
         const parts = [...turn.parts]
         const tail = parts[parts.length - 1]
         if (tail && tail.kind === 'note' && tail.text.trim() === text.trim()) {
           // 同一条提示重复到达：文本没变就不重画。但按钮可能变过（重连失败后要把
           // 按钮重新挂回去让用户再试），所以 action 不同时仍替换这一条。
-          if (tail.action === action) return turn
-          parts[parts.length - 1] = { kind: 'note', text, error, action }
+          if (tail.action === action && tail.tag === tag) return turn
+          parts[parts.length - 1] = { kind: 'note', text, error, action, tag }
           return { ...turn, parts }
         }
         if (tail && tail.kind === 'text' && tail.text.trim() === text.trim()) parts.pop()
-        parts.push({ kind: 'note', text, error, action })
+        parts.push({ kind: 'note', text, error, action, tag })
         return { ...turn, parts }
       })
     },
     [updateLastAssistant],
   )
+
+  /**
+   * 连接状态提示只有一条：新状态先摘掉旧的，再落一条。
+   * 反复断连不该在对话流里堆一列红字，用户要看到的是「现在连上没有」。
+   */
+  const setConnNote = useCallback(
+    (text: string, error: boolean, action?: 'reconnect') => {
+      setTurns((prev) =>
+        prev
+          .map((turn) => {
+            if (!turn.parts.some((p) => p.kind === 'note' && p.tag === 'conn')) return turn
+            return {
+              ...turn,
+              parts: turn.parts.filter((p) => !(p.kind === 'note' && p.tag === 'conn')),
+            }
+          })
+          .filter((turn) => turn.parts.length > 0),
+      )
+      appendNote(text, error, action, 'conn')
+    },
+    [appendNote],
+  )
+
+  /**
+   * 重连成功：把那条红色的「连接已断开」原地改写成绿色回执。
+   * 不另起一条，是因为提示表达的是「当前连接状态」，两条并存会让用户看不出
+   * 到底连上没有——重连成功却仍留着红色的断开提示，等于没反馈。
+   */
+  const markReconnected = useCallback(() => {
+    const text = t('msg.reconnected')
+    setTurns((prev) => {
+      const next = prev.map((turn) => ({ ...turn, parts: [...turn.parts] }))
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        const parts = next[i].parts
+        for (let j = parts.length - 1; j >= 0; j -= 1) {
+          const part = parts[j]
+          if (part.kind !== 'note' || part.tag !== 'conn') continue
+          parts[j] = { kind: 'note', text, ok: true, tag: 'conn' }
+          return next
+        }
+      }
+      // 没有可改写的连接提示（例如中途清空过会话）：在末尾补一条
+      return [
+        ...next,
+        { id: uid(), role: 'assistant', parts: [{ kind: 'note', text, ok: true, tag: 'conn' }] },
+      ]
+    })
+  }, [t])
 
   // 滚动跟随
   // 目标：有正文时把正文首行顶到窗口最上方，输出再长视线起点也停在开头。
@@ -242,7 +290,12 @@ export default function App() {
             setModels(msg.models || [])
             setModel(msg.active_model || '')
             // 握手真的成功才算重连成功，之后若再断按「新断线」处理，继续给按钮
-            retryingRef.current = false
+            {
+              const wasRetrying = retryingRef.current
+              retryingRef.current = false
+              // 手工点过重连并成功：把断开提示改写成绿色回执
+              if (wasRetrying) markReconnected()
+            }
             refreshSessions()
             break
           case 'session_title':
@@ -366,11 +419,44 @@ export default function App() {
           // 历史写进 B 的画面。
           if (wsRef.current !== ws) return
           const restored: Turn[] = []
+          // 工具结果在 messages 里是独立一条 role="tool"，按 tool_call_id 回填到
+          // 对应调用的卡片上，否则历史里只能看到「调用过」，看不到调用出了什么
+          const resultsById = new Map<string, { content: string; isError: boolean }>()
+          for (const m of messages) {
+            if (m.role === 'tool' && m.tool_call_id) {
+              resultsById.set(m.tool_call_id, {
+                content: m.content || '',
+                isError: !!m.is_error,
+              })
+            }
+          }
           for (const m of messages) {
             if (m.role !== 'user' && m.role !== 'assistant') continue
+            const parts: Part[] = []
+            // 思考段落排在正文之前：与实时流里 thinking 先于 text 的顺序一致
+            const think =
+              m.reasoning_content ||
+              (m.thinking_blocks || [])
+                .filter((b) => b.type === 'thinking')
+                .map((b) => b.thinking || '')
+                .join('\n')
+            if (think.trim()) parts.push({ kind: 'thinking', text: think })
             const text = (m.content || '').trim()
-            if (!text) continue
-            restored.push({ id: uid(), role: m.role, parts: [{ kind: 'text', text }] })
+            if (text) parts.push({ kind: 'text', text })
+            for (const tc of m.tool_calls || []) {
+              const id = tc.id || uid()
+              const hit = resultsById.get(id)
+              parts.push({
+                kind: 'tool',
+                id,
+                name: tc.function?.name || 'tool',
+                // 没有结果说明这一轮被中断，调用没跑完，按失败呈现而不是伪装成完成
+                status: hit ? (hit.isError ? 'error' : 'ok') : 'error',
+                result: hit?.content || '',
+              })
+            }
+            if (!parts.length) continue
+            restored.push({ id: uid(), role: m.role, parts })
           }
           // 期间用户已经在本会话里发出消息：保留屏幕上已有内容。历史回填是
           // 补历史，不能反过来覆盖刚发出的提问。
@@ -391,12 +477,12 @@ export default function App() {
         // token 失效重连也没用，只提示重启；重连本身没连上换成「重试仍失败」的
         // 文案并保留按钮（用户可能只是赶上了内核还在启动的空窗）；
         // 其余断连是普通断线提示 + 重连按钮
-        if (expired) appendNote(t('msg.tokenExpired'), true)
-        else if (failedRetry) appendNote(t('msg.reconnectFailed'), true, 'reconnect')
-        else appendNote(t('msg.wsClosed'), true, 'reconnect')
+        if (expired) setConnNote(t('msg.tokenExpired'), true)
+        else if (failedRetry) setConnNote(t('msg.reconnectFailed'), true, 'reconnect')
+        else setConnNote(t('msg.wsClosed'), true, 'reconnect')
       }
     },
-    [appendNote, appendText, refreshSessions, t, updateLastAssistant, upsertTool],
+    [appendNote, appendText, markReconnected, refreshSessions, setConnNote, t, updateLastAssistant, upsertTool],
   )
 
   /**
@@ -435,7 +521,10 @@ export default function App() {
         if (!turn.parts.some((p) => p.kind === 'note' && p.action)) return turn
         const parts = turn.parts.map((p) => {
           if (p.kind !== 'note' || !p.action) return p
-          return { kind: 'note' as const, text: p.text, error: p.error }
+          // 只摘按钮，其余字段（tag / ok）必须原样带走：tag 是重连成功时
+          // 定位「要改写哪一条」的锚点，丢了就只能再堆一条新提示。
+          const { action: _drop, ...rest } = p
+          return rest
         })
         return { ...turn, parts }
       }),

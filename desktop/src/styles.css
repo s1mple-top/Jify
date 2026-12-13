@@ -1128,6 +1128,15 @@ button {
   border-radius: 0 5px 5px 0;
 }
 
+/* 成功回执（重连成功）：与错误提示同构，换成青苔色 */
+.note.is-ok {
+  color: var(--moss);
+  border-left-color: var(--moss-line);
+  background: var(--moss-wash);
+  padding: 5px 9px 5px 9px;
+  border-radius: 0 5px 5px 0;
+}
+
 /* 断线提示后面的重连按钮：贴着文案内联，不抢主视觉 */
 .note-action {
   margin-left: 8px;

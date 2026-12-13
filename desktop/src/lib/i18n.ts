@@ -104,6 +104,7 @@ const zh: Dict = {
   'msg.wsClosed': '与本地内核的连接已断开',
   'msg.reconnect': '重新连接',
   'msg.reconnectFailed': '重连失败，内核可能尚未就绪',
+  'msg.reconnected': '已重新连接到本地内核',
   'msg.running': '任务运行中',
 
   'cmd.help.label': '列出可用命令',
@@ -205,6 +206,7 @@ const en: Dict = {
   'msg.wsClosed': 'Lost the connection to the local engine',
   'msg.reconnect': 'Reconnect',
   'msg.reconnectFailed': 'Reconnect failed, the engine may still be starting',
+  'msg.reconnected': 'Reconnected to the local engine',
   'msg.running': 'A task is running',
 
   'cmd.help.label': 'List available commands',
@@ -306,6 +308,7 @@ const ja: Dict = {
   'msg.wsClosed': 'ローカルエンジンとの接続が切れました',
   'msg.reconnect': '再接続',
   'msg.reconnectFailed': '再接続に失敗しました。エンジンがまだ起動中かもしれません',
+  'msg.reconnected': 'ローカルエンジンに再接続しました',
   'msg.running': 'タスク実行中',
 
   'cmd.help.label': 'コマンド一覧を表示',
@@ -407,6 +410,7 @@ const ko: Dict = {
   'msg.wsClosed': '로컬 엔진과의 연결이 끊겼습니다',
   'msg.reconnect': '다시 연결',
   'msg.reconnectFailed': '다시 연결하지 못했습니다. 엔진이 아직 시작 중일 수 있습니다',
+  'msg.reconnected': '로컬 엔진에 다시 연결되었습니다',
   'msg.running': '작업 실행 중',
 
   'cmd.help.label': '사용 가능한 명령 목록',
@@ -508,6 +512,7 @@ const ru: Dict = {
   'msg.wsClosed': 'Связь с локальным ядром потеряна',
   'msg.reconnect': 'Переподключиться',
   'msg.reconnectFailed': 'Не удалось переподключиться, возможно ядро ещё запускается',
+  'msg.reconnected': 'Соединение с локальным ядром восстановлено',
   'msg.running': 'Задача выполняется',
 
   'cmd.help.label': 'Список доступных команд',

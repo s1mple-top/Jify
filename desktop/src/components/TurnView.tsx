@@ -84,7 +84,7 @@ function NotePart({
 }) {
   const { t } = useI18n()
   return (
-    <p className={`note${part.error ? ' is-error' : ''}`}>
+    <p className={`note${part.error ? ' is-error' : ''}${part.ok ? ' is-ok' : ''}`}>
       {part.text}
       {part.action === 'reconnect' && (
         <button className="note-action" onClick={onReconnect}>

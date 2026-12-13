@@ -699,7 +699,20 @@ async def api_get_session_messages(session_id: str, token: str = Query(...)):
         messages = []
     return {
         "messages": [
-            {"role": m["role"], "content": m["content"]}
+            {
+                "role": m["role"],
+                "content": m["content"],
+                # tool_calls / tool_call_id 供前端还原工具卡片，缺了它们历史里就只剩
+                # 一段没有出处的正文（模型侧靠 AgentLoop.load_conversation 同理还原）
+                **({"tool_calls": m["tool_calls"]} if m.get("tool_calls") else {}),
+                **({"tool_call_id": m["tool_call_id"]} if m.get("tool_call_id") else {}),
+                **({"is_error": True} if m.get("is_error") else {}),
+                # 思考痕迹：前端按折叠段落展示，模型侧由 load_conversation 还原
+                **({"reasoning_content": m["reasoning_content"]}
+                   if m.get("reasoning_content") else {}),
+                **({"thinking_blocks": m["thinking_blocks"]}
+                   if m.get("thinking_blocks") else {}),
+            }
             for m in messages
         ]
     }

@@ -57,9 +57,24 @@ class ConversationDB:
                     reasoning_content TEXT,
                     created_at        TEXT NOT NULL,
                     seq               INTEGER NOT NULL,
+                    is_error          INTEGER NOT NULL DEFAULT 0,
+                    thinking_blocks   TEXT,
                     FOREIGN KEY (session_id) REFERENCES sessions(id)
                 )
             """)
+            # 老库补列：后加的字段在已存在的库上不会走上面的 CREATE。
+            # 列已存在时 ALTER 抛 OperationalError，忽略即可。
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+            for name, decl in (
+                ("is_error", "INTEGER NOT NULL DEFAULT 0"),
+                ("thinking_blocks", "TEXT"),
+            ):
+                if name in cols:
+                    continue
+                try:
+                    conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
+                except sqlite3.OperationalError:
+                    pass
             # 加速按会话查询消息
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_messages_session
@@ -204,11 +219,14 @@ class ConversationDB:
                     msg.get("reasoning_content"),
                     now,
                     i,
+                    1 if msg.get("is_error") else 0,
+                    json.dumps(msg["thinking_blocks"]) if msg.get("thinking_blocks") else None,
                 ))
             conn.executemany(
                 "INSERT INTO messages "
-                "(session_id, role, content, tool_calls, tool_call_id, reasoning_content, created_at, seq) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(session_id, role, content, tool_calls, tool_call_id, reasoning_content, "
+                " created_at, seq, is_error, thinking_blocks) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             conn.commit()
@@ -217,13 +235,13 @@ class ConversationDB:
         """加载会话的所有消息，按 seq 排序"""
         with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
             rows = conn.execute(
-                "SELECT role, content, tool_calls, tool_call_id, reasoning_content "
-                "FROM messages WHERE session_id = ? ORDER BY seq",
+                "SELECT role, content, tool_calls, tool_call_id, reasoning_content, is_error, "
+                "thinking_blocks FROM messages WHERE session_id = ? ORDER BY seq",
                 (session_id,),
             ).fetchall()
         result = []
         for row in rows:
-            role, content, tc_json, tc_id, reasoning = row
+            role, content, tc_json, tc_id, reasoning, is_error, tb_json = row
             msg: Dict[str, Any] = {
                 "role": role,
                 "content": content,
@@ -234,6 +252,14 @@ class ConversationDB:
                 msg["tool_call_id"] = tc_id
             if reasoning:
                 msg["reasoning_content"] = reasoning
+            if is_error:
+                msg["is_error"] = True
+            if tb_json:
+                try:
+                    msg["thinking_blocks"] = json.loads(tb_json)
+                except (ValueError, TypeError):
+                    # 坏数据不该让整个会话打不开，静默丢弃这一条即可
+                    pass
             result.append(msg)
         return result
 
