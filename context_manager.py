@@ -84,6 +84,15 @@ class ContextManager:
         # 那份基于旧摘要的结果，避免把更新的摘要顶掉（那会丢失刚并入的轮次，
         # 且 pending 已被清空，形成永久缺口）。
         self._summary_version: int = 0
+        # 是否已有一份增量压缩在队列里或正在跑。
+        # 没有它会怎样：pending 只在压缩【成功后】才清空，而触发条件是
+        # `len(pending) >= 4`。若压缩比用户打字慢，pending 一直停留在 >=4，
+        # 于是每多聊一轮就再入队一份快照；每份快照执行时前面的轮次已被上一份
+        # 压掉，实际只剩末尾 1 轮，导致「压 1 轮却要把整段旧摘要重发一遍」，
+        # 12 轮能从 3 次调用涨到 9 次。
+        # 不在 worker 收尾时自动补投一次：摘要熔断冷却期内 summarizer 直接返回
+        # 空串，补投会立刻再次入队，形成不产生任何进展的空转。
+        self._compress_inflight: bool = False
 
         # 单一后台线程串行消费压缩任务，消除并发写入冲突
         self._compress_queue: queue.Queue = queue.Queue()
@@ -128,8 +137,14 @@ class ContextManager:
         # 增量压缩：每 N 轮将缓冲区快照入队
         if len(self._pending_compress) >= self.INCREMENTAL_COMPRESS_INTERVAL:
             if self.summarizer:
-                pending_snapshot = list(self._pending_compress)
-                self._compress_queue.put(("inc", pending_snapshot))
+                # 已有一份在队列里或正在跑就不再投：pending 要等压缩成功才清空，
+                # 期间它会持续停在 >= N，不挡的话每聊一轮都多投一份快照。
+                with self._summary_lock:
+                    need_queue = not self._compress_inflight
+                    if need_queue:
+                        self._compress_inflight = True
+                if need_queue:
+                    self._compress_queue.put(("inc", list(self._pending_compress)))
             else:
                 # 未配置 summarizer 时退化为纯文本拼接（同步，开销极小）
                 for t in self._pending_compress:
@@ -262,23 +277,46 @@ class ContextManager:
                 break
             task_type = item[0]
             if task_type == "inc":
-                self._do_incremental_compress(item[1])
+                progressed = False
+                try:
+                    progressed = self._do_incremental_compress(item[1])
+                finally:
+                    with self._summary_lock:
+                        # 只有「确实压掉了一些轮次」才续投下一批。积压场景（用户
+                        # 打字远快于压缩）下 pending 可能仍 >= N，不续投就只能等
+                        # 下一轮对话来触发，用户停手时这段内容会一直悬着。
+                        # 失败/空返回时 progressed 为 False，绝不续投：摘要熔断
+                        # 冷却期内 summarizer 直接返回空串，续投会立刻再入队，
+                        # 白转一圈却不产生任何进展。
+                        more = (progressed
+                                and len(self._pending_compress)
+                                >= self.INCREMENTAL_COMPRESS_INTERVAL)
+                        # 复位与续投在同一把锁里完成，避免 end_turn 在中间插进来
+                        # 看到 inflight=False 而多投一份重复快照。
+                        self._compress_inflight = more
+                    if more:
+                        self._compress_queue.put(("inc", list(self._pending_compress)))
             elif task_type == "compact":
                 self._do_compact()
 
-    def _do_incremental_compress(self, pending_turns: List[TurnRecord]) -> None:
+    def _do_incremental_compress(self, pending_turns: List[TurnRecord]) -> bool:
         """增量压缩：基于当前 session_summary 追加新轮次信息。成功后从缓冲移除。
 
         LLM 调用放在锁外：主流程的覆盖式压缩需要能立刻拿到锁写入新摘要，否则
         会被这里的同步等待拖住数秒乃至超时。写回前核对版本号 —— 期间若摘要
         已被主流程整体换掉，本次结果基于旧摘要，直接丢弃（pending 保持不动，
         那些轮次的原文已被主流程压缩并入新摘要，不会丢失）。
+
+        Returns:
+            True 表示本轮确实把一些轮次折进了摘要（pending 因此缩短）。
+            调用方（worker）靠它决定是否续投下一批：不能改用「pending 长度变小」
+            来判断 —— 压缩期间用户可能又聊了几轮，pending 反而变长。
         """
         with self._summary_lock:
             # 已被 flush 处理过的轮次可能已不在 pending，过滤掉
             turns = [t for t in pending_turns if t in self._pending_compress]
             if not turns:
-                return
+                return False
             current_summary = self.session_summary
             version = self._summary_version
             new_turns_text = "\n\n".join(self._format_turn(t) for t in turns)
@@ -308,21 +346,22 @@ class ContextManager:
             # 覆盖式压缩。此时再调 LLM 纯属浪费（结果必然被丢弃）。
             with self._summary_lock:
                 if self._summary_version != version:
-                    return
+                    return False
             result = self.summarizer(prompt)
         except Exception:
-            return  # 后台压缩失败不影响主流程，pending 保留待下次重试
+            return False  # 后台压缩失败不影响主流程，pending 保留待下次重试
 
         if not result:
-            return
+            return False
         with self._summary_lock:
             if self._summary_version != version:
-                return  # 摘要已被主流程整体替换，本次结果已过时
+                return False  # 摘要已被主流程整体替换，本次结果已过时
             self.session_summary = result
             self._summary_version += 1
             self._pending_compress = [
                 t for t in self._pending_compress if t not in turns
             ]
+        return True
 
     def _do_compact(self) -> None:
         """二次压缩：对超长的 session_summary 做全量 LLM 压缩。
