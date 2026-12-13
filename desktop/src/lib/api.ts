@@ -41,7 +41,8 @@ export interface TeamWorker {
 export type Part =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }
-  | { kind: 'note'; text: string; error?: boolean }
+  /** action：该提示后面挂一个操作按钮。reconnect = 连接断开，点击重连。 */
+  | { kind: 'note'; text: string; error?: boolean; action?: 'reconnect' }
   | { kind: 'diff'; text: string }
   | {
       kind: 'tool'

@@ -42,6 +42,9 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const apiRef = useRef<Api | null>(null)
+  // 本次建连是不是「用户点了重新连接」：用来区分「连上了又断」和「根本没连上」，
+  // 后者不能再让用户点一次，直接给重启兜底提示
+  const retryingRef = useRef(false)
   // 无会话（或连接未就绪）时用户发出的第一条消息：等连接建立后补投，
   // 否则这条输入只能丢掉，用户会以为发送失败了
   const pendingChatRef = useRef<string | null>(null)
@@ -116,13 +119,19 @@ export default function App() {
 
   // 一条 API 错误会同时以 error 事件与最终文本两种形态到达，这里只留一份
   const appendNote = useCallback(
-    (text: string, error = false) => {
+    (text: string, error = false, action?: 'reconnect') => {
       updateLastAssistant((turn) => {
         const parts = [...turn.parts]
         const tail = parts[parts.length - 1]
-        if (tail && tail.kind === 'note' && tail.text.trim() === text.trim()) return turn
+        if (tail && tail.kind === 'note' && tail.text.trim() === text.trim()) {
+          // 同一条提示重复到达：文本没变就不重画。但按钮可能变过（重连失败后要把
+          // 按钮重新挂回去让用户再试），所以 action 不同时仍替换这一条。
+          if (tail.action === action) return turn
+          parts[parts.length - 1] = { kind: 'note', text, error, action }
+          return { ...turn, parts }
+        }
         if (tail && tail.kind === 'text' && tail.text.trim() === text.trim()) parts.pop()
-        parts.push({ kind: 'note', text, error })
+        parts.push({ kind: 'note', text, error, action })
         return { ...turn, parts }
       })
     },
@@ -232,6 +241,8 @@ export default function App() {
             setTitle(msg.title || '')
             setModels(msg.models || [])
             setModel(msg.active_model || '')
+            // 握手真的成功才算重连成功，之后若再断按「新断线」处理，继续给按钮
+            retryingRef.current = false
             refreshSessions()
             break
           case 'session_title':
@@ -374,7 +385,15 @@ export default function App() {
         if (wsRef.current !== ws) return
         setBusy(false)
         setStatus({ key: 'status.disconnected' })
-        appendNote(t(event.code === 4001 ? 'msg.tokenExpired' : 'msg.wsClosed'), true)
+        const expired = event.code === 4001
+        const failedRetry = retryingRef.current
+        retryingRef.current = false
+        // token 失效重连也没用，只提示重启；重连本身没连上换成「重试仍失败」的
+        // 文案并保留按钮（用户可能只是赶上了内核还在启动的空窗）；
+        // 其余断连是普通断线提示 + 重连按钮
+        if (expired) appendNote(t('msg.tokenExpired'), true)
+        else if (failedRetry) appendNote(t('msg.reconnectFailed'), true, 'reconnect')
+        else appendNote(t('msg.wsClosed'), true, 'reconnect')
       }
     },
     [appendNote, appendText, refreshSessions, t, updateLastAssistant, upsertTool],
@@ -403,6 +422,27 @@ export default function App() {
     setStatus({ key: 'status.idle' })
     pinnedRef.current = true
   }, [])
+
+  /**
+   * 断线后手动重连。
+   * 先把提示上的按钮摘掉，避免连点重复建连；连接再断时 onclose 会重新挂一条。
+   * 注意：断连那一刻后端已对本轮 run_task 执行 cancel，重连只恢复连接，不恢复那一轮回答。
+   */
+  const reconnect = useCallback(() => {
+    // 所有挂在提示上的按钮一并摘掉：重连失败会换一条兜底提示，留旧的会让用户看不出点没点上
+    setTurns((prev) =>
+      prev.map((turn) => {
+        if (!turn.parts.some((p) => p.kind === 'note' && p.action)) return turn
+        const parts = turn.parts.map((p) => {
+          if (p.kind !== 'note' || !p.action) return p
+          return { kind: 'note' as const, text: p.text, error: p.error }
+        })
+        return { ...turn, parts }
+      }),
+    )
+    retryingRef.current = true
+    connect(sessionId || undefined)
+  }, [connect, sessionId])
 
   // 启动：取后端地址并建立第一个会话
 
@@ -763,6 +803,7 @@ export default function App() {
                   turn={turn}
                   streaming={busy && i === turns.length - 1}
                   anchorLast={turn.id === lastAssistantId}
+                  onReconnect={reconnect}
                 />
               ))
             )}

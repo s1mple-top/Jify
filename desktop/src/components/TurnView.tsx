@@ -75,15 +75,38 @@ function ThinkingPart({
   )
 }
 
+function NotePart({
+  part,
+  onReconnect,
+}: {
+  part: Extract<Part, { kind: 'note' }>
+  onReconnect?: () => void
+}) {
+  const { t } = useI18n()
+  return (
+    <p className={`note${part.error ? ' is-error' : ''}`}>
+      {part.text}
+      {part.action === 'reconnect' && (
+        <button className="note-action" onClick={onReconnect}>
+          {t('msg.reconnect')}
+        </button>
+      )}
+    </p>
+  )
+}
+
 function TurnView({
   turn,
   streaming,
   anchorLast = false,
+  onReconnect,
 }: {
   turn: Turn
   streaming: boolean
   /** 是否最后一条回答：为真时把滚动锚点打在本轮最末端那一段上 */
   anchorLast?: boolean
+  /** 断线提示上「重新连接」按钮的回调 */
+  onReconnect?: () => void
 }) {
   if (turn.role === 'user') {
     const text = turn.parts.map((p) => ('text' in p ? p.text : '')).join('')
@@ -100,9 +123,7 @@ function TurnView({
       <div className="turn turn-system">
         {turn.parts.map((part, i) =>
           part.kind === 'note' ? (
-            <p key={i} className={`note${part.error ? ' is-error' : ''}`}>
-              {part.text}
-            </p>
+            <NotePart key={i} part={part} onReconnect={onReconnect} />
           ) : null,
         )}
       </div>
@@ -130,11 +151,7 @@ function TurnView({
           case 'diff':
             return <DiffPart key={i} text={part.text} />
           case 'note':
-            return (
-              <p key={i} className={`note${part.error ? ' is-error' : ''}`}>
-                {part.text}
-              </p>
-            )
+            return <NotePart key={i} part={part} onReconnect={onReconnect} />
           default:
             return null
         }

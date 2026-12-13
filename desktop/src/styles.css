@@ -1128,6 +1128,21 @@ button {
   border-radius: 0 5px 5px 0;
 }
 
+/* 断线提示后面的重连按钮：贴着文案内联，不抢主视觉 */
+.note-action {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--ink);
+  padding: 1px 7px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: transparent;
+}
+
+.note-action:hover {
+  background: var(--paper-sunk);
+}
+
 .caret {
   display: inline-block;
   width: 7px;
