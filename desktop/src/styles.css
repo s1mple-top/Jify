@@ -75,6 +75,11 @@
   --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   --font-prose: "Songti SC", "STSong", Georgia, "Times New Roman", serif;
   --font-mono: "SF Mono", Menlo, Monaco, "Courier New", monospace;
+
+  /* 动效：缓出曲线，起步快、收尾软。时长分两档，全站过渡统一走这两个。 */
+  --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 160ms;
+  --dur-mid: 220ms;
 }
 
 /* 灰白：去掉纸的暖调，换成中性冷灰。只覆盖"底色系"的 token，重音色
@@ -449,13 +454,19 @@ button {
   border-radius: 8px;
   color: var(--ink-soft);
   letter-spacing: 0.02em;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background var(--dur-fast) var(--ease-soft),
+    border-color var(--dur-fast) var(--ease-soft), color var(--dur-fast) var(--ease-soft),
+    transform var(--dur-fast) var(--ease-soft);
 }
 
 .new-chat:hover {
   background: var(--paper-raised);
   border-color: var(--ink-faint);
   color: var(--ink);
+}
+
+.new-chat:active {
+  transform: translateY(1px) scale(0.99);
 }
 
 .session-list {
@@ -480,6 +491,8 @@ button {
   border-radius: 7px;
   cursor: pointer;
   outline: none;
+  transition: background var(--dur-fast) var(--ease-soft),
+    box-shadow var(--dur-fast) var(--ease-soft);
 }
 
 .session:hover {
@@ -699,7 +712,8 @@ button {
   max-width: 220px;
   text-overflow: ellipsis;
   cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  transition: border-color var(--dur-fast) var(--ease-soft),
+    background-color var(--dur-fast) var(--ease-soft);
 }
 
 .model-select:hover:enabled,
@@ -755,6 +769,7 @@ button {
 
 .turn {
   min-width: 0;
+  animation: rise-in var(--dur-mid) var(--ease-soft);
 }
 
 .turn-user {
@@ -1177,12 +1192,13 @@ button {
 
 .caret {
   display: inline-block;
-  width: 7px;
-  height: 14px;
-  margin-left: 3px;
-  vertical-align: -2px;
+  width: 8px;
+  height: 8px;
+  margin-left: 5px;
+  vertical-align: 1px;
+  border-radius: 50%;
   background: var(--ink-soft);
-  animation: blink 1.1s steps(2, start) infinite;
+  animation: breathe 1.2s ease-in-out infinite;
 }
 
 /* 空态 */
@@ -1215,13 +1231,18 @@ button {
   background: var(--paper-raised);
   color: var(--ink-soft);
   font-size: 12.5px;
-  transition: border-color 0.14s ease, color 0.14s ease, transform 0.14s ease;
+  transition: border-color var(--dur-fast) var(--ease-soft),
+    color var(--dur-fast) var(--ease-soft), transform var(--dur-fast) var(--ease-soft);
 }
 
 .example:hover {
   border-color: var(--rule-strong);
   color: var(--ink);
   transform: translateY(-1px);
+}
+
+.example:active {
+  transform: translateY(0) scale(0.99);
 }
 
 /* 审批印章 */
@@ -1234,6 +1255,7 @@ button {
   border: 1px solid var(--seal-border);
   border-radius: 10px;
   box-shadow: 0 10px 26px -22px var(--shadow-seal);
+  animation: seal-stamp var(--dur-mid) var(--ease-soft);
 }
 
 .seal-head {
@@ -1335,10 +1357,25 @@ button {
   border-radius: 7px;
   font-size: 12.5px;
   border: 1px solid transparent;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: background var(--dur-fast) var(--ease-soft),
+    color var(--dur-fast) var(--ease-soft), border-color var(--dur-fast) var(--ease-soft),
+    transform var(--dur-fast) var(--ease-soft);
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+}
+
+/* 行内小按钮：hover 换底色的那一类，补上同一条缓出过渡 */
+.session-del,
+.tool-more,
+.code-copy,
+.note-action {
+  transition: background var(--dur-fast) var(--ease-soft),
+    color var(--dur-fast) var(--ease-soft), border-color var(--dur-fast) var(--ease-soft);
 }
 
 .btn-approve {
@@ -1426,7 +1463,7 @@ button {
   border: 1px solid var(--rule);
   border-radius: 13px;
   padding: 10px 12px 8px;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  transition: border-color var(--dur-mid) var(--ease-soft), box-shadow var(--dur-mid) var(--ease-soft);
 }
 
 .composer:focus-within {
@@ -1477,7 +1514,7 @@ button {
      淡出会卡在 1，切到后台再回来就会看到提示行还挂在输入框上方。
      visibility 是离散属性，不受过渡调度影响。 */
   visibility: hidden;
-  transition: opacity 0.18s ease;
+  transition: opacity var(--dur-mid) var(--ease-soft);
 }
 
 .run-state[data-busy='true'] {
@@ -1605,9 +1642,38 @@ button {
   white-space: pre-wrap;
 }
 
-@keyframes blink {
-  to {
+@keyframes rise-in {
+  from {
     opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 审批卡：像印章按到纸上，从略大处收回到原尺寸，阴影同时收紧 */
+@keyframes seal-stamp {
+  from {
+    opacity: 0;
+    transform: scale(1.04);
+    box-shadow: 0 14px 34px -20px var(--shadow-seal);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    box-shadow: 0 10px 26px -22px var(--shadow-seal);
+  }
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
   }
 }
 
