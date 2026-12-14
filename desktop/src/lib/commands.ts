@@ -9,15 +9,14 @@
 export interface SlashCommand {
   name: string
   /** 是否需要参数（决定补全后是否补一个空格） */
-  arg?: 'model' | 'session' | 'none'
-  run: 'clear' | 'new' | 'model' | 'resume' | 'sessions' | 'skill' | 'help' | 'prompt' | 'reload'
+  arg?: 'session' | 'none'
+  run: 'clear' | 'new' | 'resume' | 'sessions' | 'skill' | 'help' | 'prompt' | 'reload'
 }
 
 export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'help', arg: 'none', run: 'help' },
   { name: 'clear', arg: 'none', run: 'clear' },
   { name: 'new', arg: 'none', run: 'new' },
-  { name: 'model', arg: 'model', run: 'model' },
   { name: 'sessions', arg: 'none', run: 'sessions' },
   { name: 'resume', arg: 'session', run: 'resume' },
   { name: 'skill', arg: 'none', run: 'skill' },

@@ -694,6 +694,7 @@ button {
 }
 
 .model-select,
+.effort-select,
 .lang-select,
 .theme-select {
   -webkit-appearance: none;
@@ -717,6 +718,7 @@ button {
 }
 
 .model-select:hover:enabled,
+.effort-select:hover:enabled,
 .lang-select:hover:enabled,
 .theme-select:hover:enabled {
   border-color: var(--rule-strong);
@@ -724,6 +726,7 @@ button {
 }
 
 .model-select:disabled,
+.effort-select:disabled,
 .lang-select:disabled,
 .theme-select:disabled {
   color: var(--ink-faint);
@@ -732,12 +735,17 @@ button {
 }
 
 .model-select option,
+.effort-select option,
 .lang-select option,
 .theme-select option {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink);
   background: var(--paper-raised);
+}
+
+.effort-select {
+  max-width: 112px;
 }
 
 .lang-select {

@@ -101,7 +101,7 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
                 return
               }
               // 已完整敲出命令名时 Enter 直接执行，不带参数也算合法调用
-              // （/model 空参列出模型、/resume 空参给用法）；Tab 只做补全并等待参数
+              // （如 /resume 空参给用法）；Tab 只做补全并等待参数
               const submitNow = matches.length === 1 && text === `/${matches[0].name}`
               if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing)) {
                 e.preventDefault()

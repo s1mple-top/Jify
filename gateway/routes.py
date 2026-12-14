@@ -16,7 +16,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Quer
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from agent_loop import AgentLoop, AgentConfig
+from agent_loop import AgentLoop, AgentConfig, EFFORT_LEVELS
 from jify_tool import registry
 from tools.registry import build_tool_schemas
 from version_check import get_current_version
@@ -579,6 +579,9 @@ def _apply_config_inplace(target: "AgentConfig", new_cfg: "AgentConfig") -> None
     """
     import dataclasses
     for f in dataclasses.fields(AgentConfig):
+        # 运行时选择的思考强度不来自 config.yaml，reload 时保留当前会话已选档位
+        if f.name == "reasoning_effort_override":
+            continue
         setattr(target, f.name, getattr(new_cfg, f.name))
 
 
@@ -815,6 +818,7 @@ async def websocket_endpoint(ws: WebSocket):
         "title": session.title or "新会话",
         "models": [m.name for m in agent.config.models],
         "active_model": agent.config.active_model_name or (agent.config.models[0].name if agent.config.models else ""),
+        "effort": agent.config.reasoning_effort_override or "",
     })
 
     system_prompt = _build_system_prompt()
@@ -970,6 +974,22 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "model_switched", "name": name, "model": agent.config.model})
                 else:
                     await ws.send_json({"type": "error", "content": f"未找到模型配置: {name}"})
+
+            elif msg_type == "switch_effort":
+                # 运行时切换思考强度档位（不写盘，仅影响本 AgentLoop 实例）
+                raw_effort = str(data.get("effort", "") or "").strip().lower()
+                effort = "" if raw_effort in ("", "default") else raw_effort
+                await _settle_after_interrupt()
+                if run_task and not run_task.done():
+                    await ws.send_json({"type": "error", "content": "任务运行中，无法切换思考强度"})
+                    continue
+                if effort not in EFFORT_LEVELS:
+                    await ws.send_json({"type": "error", "content": f"无效的思考强度档位: {raw_effort}"})
+                    continue
+                agent.config.reasoning_effort_override = effort or None
+                # 思考记录/签名与档位绑定，切换后旧思考块不再回传，避免网关拒收
+                agent.clear_reasoning_content()
+                await ws.send_json({"type": "effort_switched", "effort": effort})
 
             elif msg_type == "interrupt":
                 agent.interrupt()

@@ -198,6 +198,9 @@ class AgentConfig:
     # 全部走过仍被拒即返回 False，天然有界。
     emergency_compress_limit: int = 0
     extra_body: dict = field(default_factory=dict)  # 附加到 API 请求体的参数，按 provider 自行配置
+    # 运行时的思考强度档位（desktop 顶栏选择）。None/空串=跟随模型配置与供应商默认；
+    # 取值 none/low/medium/high。不写入 config.yaml，只作用于当前会话实例。
+    reasoning_effort_override: Optional[str] = None
     plugins_dir: str = "~/.jify/plugins" # 目录
     SelfEvolutionModel: str= ""
     SelfEvolutionTurn: int = 8  # 每 N 轮做一次画像提取
@@ -436,40 +439,217 @@ class AgentConfig:
                 return False, str(e)[:160]
 
 
-def _get_provider_extra_body(config: "AgentConfig") -> dict:
-    """根据 base_url 域名 / model 前缀精确识别供应商，自动选择 API extra_body 参数。"""
-    base = (config.base_url or "").lower()
+# 运行时思考强度档位（空串 = 默认，不覆盖）。desktop 顶栏的选项与 WS 协议取值同源。
+EFFORT_LEVELS = ("", "none", "low", "medium", "high")
+
+# 档位 → 各模型族实际接受的 wire 值。表中没有的族/档位一律不注入参数：
+# 宁可该模型上档位不生效，也不要发出会被远端 400 的字段。
+# 取值依据：各厂商官方文档（DeepSeek/百炼/智谱/Kimi）与 Claude Code、Codex 的请求构造，
+# 并用真实 key 逐个档位实测过（非法取值返回 400/422 的模型按允许列表收敛）。
+_EFFORT_WIRE = {
+    # 官方映射：medium→high、xhigh→high、minimal→low、max/ultra→max，原样传均被接受
+    "deepseek": {"minimal": "low", "low": "low", "medium": "medium", "high": "high",
+                 "xhigh": "high", "max": "max", "ultra": "max"},
+    # 实测允许 none/minimal/low/medium/high/xhigh/max，原样透传即可
+    "glm": {"minimal": "low", "low": "low", "medium": "medium", "high": "high",
+            "xhigh": "xhigh", "max": "max", "ultra": "max"},
+    # Qwen4-Max: low/high/xhigh（medium→high）；Qwen3.8: low/medium/xhigh（high→xhigh）
+    "qwen": {"minimal": "low", "low": "low", "medium": "medium", "high": "high",
+             "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh"},
+    # Kimi K3 官方只支持 low/high/max，medium 落到 high（未知值会被静默忽略，不能原样传）
+    "kimi": {"minimal": "low", "low": "low", "medium": "high", "high": "high",
+             "xhigh": "max", "max": "max", "ultra": "max"},
+    # OpenAI Chat Completions 顶层 reasoning_effort
+    "gpt": {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high",
+            "xhigh": "xhigh", "max": "max"},
+    # Claude 带 effort capability 的模型（sonnet/opus 4-6+、5 系列）
+    "claude": {"low": "low", "medium": "medium", "high": "high",
+               "xhigh": "xhigh", "max": "max"},
+    # MiMo OpenAI 端点：reasoning_effort 枚举 none/low/medium/high（实测，minimal/xhigh 会被 400）
+    "mimo": {"minimal": "low", "low": "low", "medium": "medium", "high": "high"},
+    # MiniMax Anthropic 端点：output_config.effort 实测允许 low/medium/high/xhigh/max
+    "minimax": {"minimal": "low", "low": "low", "medium": "medium", "high": "high",
+                "xhigh": "xhigh", "max": "max", "ultra": "max"},
+}
+
+# 旧 Claude（4-5 及更早）没有 effort 参数，只能用 thinking.budget_tokens 表达档位
+_CLAUDE_BUDGET = {"minimal": 2048, "low": 2048, "medium": 4096, "high": 8192,
+                  "xhigh": 16384, "max": 32768}
+
+_CLAUDE_EFFORT_RE = re.compile(
+    r"^claude-(?:sonnet|opus)-4-(?:6|7|8)(?:-|$)|^claude-(?:opus|sonnet|haiku|fable|mythos)-5",
+    re.IGNORECASE,
+)
+
+
+def _model_family(model: str) -> str:
+    """按模型名前缀识别厂商族；未知返回空串（不注入任何思考参数）。"""
+    m = (model or "").lower()
+    for prefix, family in (
+        ("claude", "claude"), ("deepseek", "deepseek"), ("qwen", "qwen"),
+        ("glm", "glm"), ("kimi", "kimi"), ("moonshot", "kimi"),
+        ("minimax", "minimax"), ("mimo", "mimo"), ("gpt", "gpt"),
+        ("o1", "gpt"), ("o3", "gpt"), ("o4", "gpt"),
+    ):
+        if m.startswith(prefix):
+            return family
+    return ""
+
+
+def _strip_effort_fields(extra: dict) -> None:
+    """去掉 extra_body 中残留的思考强度字段（保留 output_config 的其他键）。"""
+    extra.pop("reasoning_effort", None)
+    oc = extra.get("output_config")
+    if isinstance(oc, dict) and "effort" in oc:
+        oc = dict(oc)
+        oc.pop("effort", None)
+        if oc:
+            extra["output_config"] = oc
+        else:
+            extra.pop("output_config", None)
+
+
+def _apply_thinking_off(extra: dict, family: str, proto: str, model: str) -> bool:
+    """关闭思考。返回是否真的注入了字段（False = 该模型无法关闭，保持原样）。"""
+    if family == "gpt":
+        # GPT-6 系列不支持 reasoning_effort=none；Chat Completions 也无通用关闭字段
+        if model.startswith("gpt-5.1") or model.startswith("gpt-5.2"):
+            _strip_effort_fields(extra)
+            extra["reasoning_effort"] = "none"
+            return True
+        return False
+    if proto == "anthropic":
+        if family not in ("deepseek", "glm", "qwen", "claude", "minimax", "mimo", "kimi"):
+            return False
+        _strip_effort_fields(extra)
+        extra["thinking"] = {"type": "disabled"}
+        return True
+    if family == "qwen":
+        _strip_effort_fields(extra)
+        extra["enable_thinking"] = False
+        return True
+    if family in ("deepseek", "glm", "kimi", "mimo"):
+        _strip_effort_fields(extra)
+        extra["thinking"] = {"type": "disabled"}
+        return True
+    return False
+
+
+def _apply_thinking_level(extra: dict, family: str, proto: str, model: str, effort: str) -> bool:
+    """设置思考强度档位。返回是否真的注入了字段。"""
+    if family == "minimax":
+        # M3 通过 thinking adaptive/disabled 开关；Anthropic 端点支持 output_config.effort
+        _strip_effort_fields(extra)
+        extra["thinking"] = {"type": "adaptive"}
+        wire = _EFFORT_WIRE["minimax"].get(effort)
+        if proto == "anthropic" and wire:
+            oc = dict(extra.get("output_config") or {})
+            oc["effort"] = wire
+            extra["output_config"] = oc
+        return True
+    if family == "mimo":
+        # MiMo 只有 thinking 开关；OpenAI 端点支持顶层 reasoning_effort，Anthropic 端点无 effort
+        _strip_effort_fields(extra)
+        if proto == "anthropic":
+            extra["thinking"] = {"type": "enabled"}
+            return True
+        wire = _EFFORT_WIRE["mimo"].get(effort)
+        if not wire:
+            return False
+        extra["thinking"] = {"type": "enabled"}
+        extra["reasoning_effort"] = wire
+        return True
+    wire = _EFFORT_WIRE.get(family, {}).get(effort)
+    if not wire:
+        return False
+    _strip_effort_fields(extra)
+    if family == "gpt":
+        extra["reasoning_effort"] = wire
+        return True
+    if family == "claude":
+        if _CLAUDE_EFFORT_RE.search(model):
+            extra["thinking"] = {"type": "adaptive"}
+            oc = dict(extra.get("output_config") or {})
+            oc["effort"] = wire
+            extra["output_config"] = oc
+        else:
+            extra["thinking"] = {"type": "enabled",
+                                 "budget_tokens": _CLAUDE_BUDGET.get(effort, 4096)}
+        return True
+    if proto == "anthropic":
+        extra["thinking"] = {"type": "enabled"}
+        oc = dict(extra.get("output_config") or {})
+        oc["effort"] = wire
+        extra["output_config"] = oc
+        return True
+    # openai 协议：百炼/通义的开关字段是 enable_thinking，其余沿用 thinking
+    if family == "qwen":
+        extra["enable_thinking"] = True
+        extra["reasoning_effort"] = wire
+        return True
+    extra["thinking"] = {"type": "enabled"}
+    extra["reasoning_effort"] = wire
+    return True
+
+
+def _merge_extra_body(config: "AgentConfig", apply_effort: bool = True) -> Tuple[dict, bool]:
+    """组装发往 API 的 extra_body，返回 (extra_body, 是否注入了思考强度参数)。
+
+    优先级：运行时档位选择 > config.extra_body 显式配置 > 供应商默认。
+    apply_effort=False 供模型拒收思考参数后的降级重试使用。
+    """
     model = (config.model or "").lower()
-    extra = {}
+    base_url = (config.base_url or "").lower()
+    defaults = {}
+    # GLM 思考默认开启（与原 _get_provider_extra_body 行为一致）
+    if "bigmodel.cn" in base_url or model.startswith("glm"):
+        defaults["thinking"] = {"type": "enabled"}
 
-    # if "minimax" in base or model.startswith("minimax"):
-    #     extra["reasoning_split"] = True
-    #     extra["include_usage"] = True
-    if "bigmodel.cn" in base or model.startswith("glm"):  # GLM think模式默认开启
-        extra["thinking"] = {"type":"enabled"}
-    if "deepseek.com" in base or model.startswith("deepseek"):
-        # DeepSeek 思考档位：服务端默认已开启 high。仅在用户显式配置 reasoning_effort 时，
-        # 按 provider 映射为对应格式（anthropic → thinking(含 budget_tokens)/output_config，
-        # openai → thinking/reasoning_effort）。
-        effort = (config.extra_body or {}).get("reasoning_effort")
-        if effort:
-            if config.provider in ("anthropic", "claude"):
-                if effort == "none":
-                    extra["thinking"] = {"type": "disabled"}
-                else:
-                    # Anthropic 协议要求 budget_tokens 必填且 < max_tokens；
-                    # 这里按档位给初值，最终由 AnthropicClient 依实际 max_tokens 再裁剪。
-                    budget = {"low": 2048, "medium": 4096, "high": 8192}.get(
-                        str(effort).lower(), 4096
-                    )
-                    extra["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                    extra["output_config"] = {"effort": effort}
-            else:
-                extra["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
-                if effort != "none":
-                    extra["reasoning_effort"] = effort
+    cfg_extra = dict(config.extra_body or {})
+    # config 里的 reasoning_effort 走统一映射；原样透传给 anthropic 网关会成未知字段
+    legacy_effort = cfg_extra.pop("reasoning_effort", None)
 
-    return extra
+    extra = dict(defaults)
+    extra.update(cfg_extra)
+
+    if not apply_effort:
+        return extra, False
+
+    override = getattr(config, "reasoning_effort_override", None)
+    effort = override if override not in (None, "", "default") else legacy_effort
+    if effort in (None, "", "default"):
+        return extra, False
+
+    family = _model_family(config.model)
+    if not family:
+        return extra, False
+    proto = "anthropic" if config.provider in ("anthropic", "claude") else "openai"
+
+    if effort == "none":
+        return extra, _apply_thinking_off(extra, family, proto, model)
+    return extra, _apply_thinking_level(extra, family, proto, model, effort)
+
+
+def _is_effort_rejected_error(exc: Exception) -> bool:
+    """判断 4xx 是否由思考强度参数不被模型/网关接受引起（同 Claude Code 的降级判据）。
+
+    实测各家的参数校验状态码不统一：有的 400（glm/kimi/mimo/MiniMax），
+    有的 422（DeepSeek 反序列化校验），故两者都认。
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status not in (400, 422):
+        return False
+    text = str(exc).lower()
+    unsupported = ("not support", "unsupported", "not permitted", "extra inputs",
+                   "unknown", "unknown variant", "invalid", "unexpected",
+                   "非法", "must be one of", "allowed:", "only type=enabled")
+    if "effort" in text and any(k in text for k in unsupported):
+        return True
+    if "thinking" in text and any(k in text for k in unsupported):
+        return True
+    return False
 
 
 
@@ -774,6 +954,8 @@ class AgentLoop:
         self._session_row_created: bool = False
         self._resume_messages: List[Message] = []  # /resume 加载的历史消息
         self._last_api_error: Optional[str] = None
+        # 拒收思考强度参数的模型（400 后 latch，后续请求直接跳过注入，不反复撞错）
+        self._effort_rejected_models: set = set()
         self._emergency_count: int = 0  # 本轮紧急压缩累计次数，run() 开始时复位（见 emergency_compress_limit）
         # 本轮是否已做过「压缩历史」。避免同一次超限里反复调模型压同一段历史。
         self._emergency_history_done: bool = False
@@ -794,6 +976,8 @@ class AgentLoop:
         # 粗略换算逐步贴合该模型真实的 tokenizer 表现。
         self._estimate_ratio: float = 1.0
         self._estimate_ratio_samples: int = 0
+        # 最近一次主对话请求的估算 token 数（含校准），供通用 4xx 的溢出判定兜底
+        self._last_request_est_tokens: int = 0
         self._turn_start_idx: int = 0  # 本轮新增消息的起始索引（折叠前缀时保留尾部）
         self._turn_archived: bool = True  # 本轮消息是否已归档进 _session_messages（True=无待归档）
         self._dirty: bool = False  # 自上次落库后是否有新增归档，False 时 save_conversation 直接跳过
@@ -1055,7 +1239,9 @@ class AgentLoop:
                 return summary
 
             exc = getattr(self._summary_exc_tls, "exc", None)
-            if exc is not None and not self._looks_like_context_overflow(exc):
+            if exc is not None and not self._looks_like_context_overflow(
+                    exc, getattr(self._summary_exc_tls, "tokens", 0),
+                    self._active_context_window()):
                 # 与内容规模无关的错误：丢内容没有意义，原样重试
                 net_retries += 1
                 if net_retries > self._FORCE_NET_RETRY_LIMIT:
@@ -1563,7 +1749,9 @@ class AgentLoop:
                 # 紧急压缩：上下文溢出 → 阶梯压缩后重试。额度默认不限（见
                 # emergency_compress_limit），终止由阶梯自身的 done 标记保证。
                 if (self._emergency_budget_left()
-                        and self._looks_like_context_overflow(e)):
+                        and self._looks_like_context_overflow(
+                            e, self._last_request_est_tokens,
+                            self._active_context_window())):
                     self._emergency_count += 1
                     self._notify("[上下文溢出] 正在压缩上下文...")
                     # 措辞不写「调用模型」：阶梯 0/1 是零 LLM 的本地清理
@@ -1629,7 +1817,9 @@ class AgentLoop:
             if (_stream_error is not None and not _stream_complete
                     and not self._interrupt_requested):
                 if (self._emergency_budget_left()
-                        and self._looks_like_context_overflow(_stream_error)):
+                        and self._looks_like_context_overflow(
+                            _stream_error, self._last_request_est_tokens,
+                            self._active_context_window())):
                     self._emergency_count += 1
                     self._notify("[上下文溢出] 正在压缩上下文...")
                     # 措辞不写「调用模型」：阶梯 0/1 是零 LLM 的本地清理
@@ -2185,14 +2375,20 @@ class AgentLoop:
             # 相邻 user 合并：压缩后「摘要(user) + 本轮提问(user)」会并排出现，
             # 部分网关把连续 user 当非法序列。只改发往 API 的副本。
             api_messages = merge_adjacent_user_messages(api_messages)
+            # 本次请求的估算规模，供通用 4xx 的溢出判定兜底。与主动压缩判定
+            # 共用同一口径：服务端 usage 锚点 + 锚点后新增消息的校准估算
+            # （无锚点时才退回全量估算）。锚点的 input_tokens 本身已包含
+            # system prompt 与工具定义，故不再单独叠加 tool_schemas。
+            self._last_request_est_tokens = self._context_tokens()
 
             # 预检：上下文过大时提前警告（粗估：1 token ≈ 2 chars，128K ≈ 256K chars）
             # if length_ > 500000:
             #     event_bus.put(UIEvent("MESSAGE",
             #         f"⚠ 上下文较大 ({length_} chars, ~{length_ // 2} tokens)，可能导致连接中断。"))
 
-            extra_body = self.config.extra_body.copy()
-            extra_body.update(_get_provider_extra_body(self.config))
+            # 该模型此前拒收过思考强度参数就直接不注入，避免每轮先撞一次 400
+            apply_effort = self.config.model not in self._effort_rejected_models
+            extra_body, effort_injected = _merge_extra_body(self.config, apply_effort=apply_effort)
             # reasoning_content 仅对 OpenAI 兼容供应商有意义；Anthropic 请求体没有该字段，
             # 透传会被当作非法参数拒绝。
             if reasoning_content and self.config.provider not in ("anthropic", "claude"):
@@ -2205,7 +2401,7 @@ class AgentLoop:
                 "tool_schemas": tool_schemas,
             })
 
-            response = self.model_client.chat(
+            chat_kwargs = dict(
                 messages=api_messages,
                 tool_schemas=tool_schemas,
                 model=self.config.model,
@@ -2216,6 +2412,23 @@ class AgentLoop:
                 # 关闭该能力时传 None，走同步调用，Ctrl+C 可直接掐断 socket。
                 should_stop=(lambda: self._interrupt_requested) if self._abortable_request else None,
             )
+            try:
+                response = self.model_client.chat(**chat_kwargs)
+            except Exception as e:
+                # 模型/网关不认思考强度相关字段时降级重试一次（同 Claude Code 的做法），
+                # 并记住该模型，后续请求不再注入。远程 API 不会因此把对话打断。
+                if not (effort_injected and _is_effort_rejected_error(e)):
+                    raise
+                logger.warning(
+                    "model %s rejected effort params, retrying without them: %s",
+                    self.config.model, e,
+                )
+                self._effort_rejected_models.add(self.config.model)
+                extra_body, _ = _merge_extra_body(self.config, apply_effort=False)
+                if reasoning_content and self.config.provider not in ("anthropic", "claude"):
+                    extra_body["reasoning_content"] = reasoning_content
+                chat_kwargs["extra_body"] = extra_body
+                response = self.model_client.chat(**chat_kwargs)
             # 本次请求实际发送的消息条数：usage 锚点的游标。其后新增的工具结果
             # 尚未被服务端计费，压缩判定时需对这部分做本地估算。
             # 取 messages 而非 api_messages 的条数：相邻 user 合并只影响线上形态，
@@ -2339,6 +2552,10 @@ class AgentLoop:
         # should_shed）要靠它判断「本次失败是否与输入体积有关」，残留的旧异常
         # 会让判据错位。
         self._summary_exc_tls.exc = None
+        # 本次摘要请求的估算 token（system + prompt），供通用 4xx 的溢出判定兜底
+        self._summary_exc_tls.tokens = (
+            len(self._SUMMARY_SYSTEM_PROMPT.encode("utf-8"))
+            + len(prompt.encode("utf-8")) + 3) // 4
         box: Dict[str, Any] = {}
 
         def _call():
@@ -3285,6 +3502,23 @@ class AgentLoop:
                 f"{cfg.context_compress_threshold_tokens:,} tok"
                 f"（窗口 {window:,}，{len(self.messages)} 条消息）")
 
+    def _active_context_window(self) -> int:
+        """当前模型窗口（token）。优先取激活模型配置；找不到时按阈值反推兜底。
+
+        压缩阈值由窗口的 85% 派生（见 derive_compress_params），反推只是
+        配置缺模型条目时的保守估计。
+        """
+        cfg = self.config
+        mc = cfg.get_model_config(cfg.active_model_name or "")
+        if mc is None:
+            for m in cfg.models:
+                if m.model == cfg.model:
+                    mc = m
+                    break
+        if mc is not None and mc.context_window:
+            return int(mc.context_window)
+        return int(cfg.context_compress_threshold_tokens / 0.85)
+
     def _shed_regions(self) -> tuple:
         """返回 (摘要之后的起点, 本轮 user 下标)，用于限定工具结果的清理范围。
 
@@ -3397,7 +3631,9 @@ class AgentLoop:
             if exc is None:
                 # 无异常信息（空返回）时无从判断，按旧行为继续降级
                 return True
-            return self._looks_like_context_overflow(exc)
+            return self._looks_like_context_overflow(
+                exc, getattr(self._summary_exc_tls, "tokens", 0),
+                self._active_context_window())
 
         return compress_with_shedding(body, cur_start, _summarize,
                                       notify=self._notify,
@@ -3683,7 +3919,9 @@ class AgentLoop:
         return None
 
     @classmethod
-    def _looks_like_context_overflow(cls, error: Exception) -> bool:
+    def _looks_like_context_overflow(cls, error: Exception,
+                                     estimated_tokens: int = 0,
+                                     window_tokens: int = 0) -> bool:
         """判断 API 错误是否由上下文溢出导致。
 
         两道闸门，缺一不可：
@@ -3692,6 +3930,11 @@ class AgentLoop:
            429 是限流，压缩对它们没有意义，误判会白烧一整轮压缩阶梯。
         2. 关键词闸门 —— 各家报错文案不同且官方/兼容端点混用，按文案召回；
            命中排除表的一律否决，避免把 DLP、字段超长、输出上限当成溢出。
+
+        文案闸门失手时的兜底（可选参数）：部分厂商对超窗只回通用 4xx 文案
+        （如 "Invalid request parameters"），没有任何关键词可判。调用方在能
+        拿到请求规模时传入估算 token 与模型窗口，估算已不小于窗口即按溢出
+        处理 —— 宁可多压一次，也不要把本可恢复的超窗当普通报错抛给用户。
 
         刻意不把裸的 reduce / truncate / too long 放进关键词：过于宽泛，
         任何带这两词的错误都会被误吃。
@@ -3706,7 +3949,10 @@ class AgentLoop:
         # 输出上限类：压缩救不了，先把信号交回给调用方，别白烧阶梯
         if any(kw in msg for kw in cls._OUTPUT_LIMIT_MARKERS):
             return False
-        return any(kw in msg for kw in cls._OVERFLOW_KEYWORDS)
+        if any(kw in msg for kw in cls._OVERFLOW_KEYWORDS):
+            return True
+        return (estimated_tokens > 0 and window_tokens > 0
+                and estimated_tokens >= window_tokens)
 
     @property
     def interrupt_requested(self) -> bool:

@@ -12,6 +12,13 @@ import ApprovalSeal from './components/ApprovalSeal'
 
 const uid = () => Math.random().toString(36).slice(2, 10)
 
+/** 国内模型中无法关闭思考的型号：桌面端「关闭」档位不提供。
+ *  GLM-5.3 起思考强制开启（实测传 disabled 仍可能输出 thinking）；其余国内厂商实测可关。 */
+const cannotDisableThinking = (name: string) => {
+  const m = (name || '').toLowerCase()
+  return /glm-5\.(?:[3-9]|[1-9]\d)/.test(m)
+}
+
 const EXAMPLES = ['empty.ex1', 'empty.ex2', 'empty.ex3']
 
 /** 一个会话的运行状态。前台会话同步落到 React state，后台会话只留在这里。 */
@@ -34,6 +41,7 @@ type Detached = {
   title: string
   models: string[]
   model: string
+  effort: string
   summary: string
   workers: Record<string, TeamWorker>
   todos: TodoItem[]
@@ -56,6 +64,7 @@ export default function App() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   const [models, setModels] = useState<string[]>([])
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [busy, setBusy] = useState(false)
   const [lang, setLang] = useState<Lang>(detectLang)
   const [theme, setTheme] = useState<Theme>(detectTheme)
@@ -378,6 +387,7 @@ export default function App() {
             setTitle(msg.title || '')
             setModels(msg.models || [])
             setModel(msg.active_model || '')
+            setEffort(msg.effort || '')
             // 握手真的成功才算重连成功，之后若再断按「新断线」处理，继续给按钮
             {
               const wasRetrying = retryingRef.current
@@ -512,6 +522,9 @@ export default function App() {
             break
           case 'model_switched':
             if (fg()) setModel(msg.name)
+            break
+          case 'effort_switched':
+            if (fg()) setEffort(msg.effort || '')
             break
           case 'session_saved':
             refreshSessions()
@@ -791,6 +804,7 @@ export default function App() {
       title,
       models,
       model,
+      effort,
       summary,
       workers,
       todos,
@@ -806,7 +820,7 @@ export default function App() {
       }
     }
     bumpDetached()
-  }, [approvals, title, models, model, summary, workers, todos])
+  }, [approvals, title, models, model, effort, summary, workers, todos])
 
   /** 装载某个会话的界面：有后台条目就原样还原（含把连接提回前台），否则重新建连。 */
   const attachView = useCallback(
@@ -826,6 +840,7 @@ export default function App() {
       setTitle('')
       setModels([])
       setModel('')
+      setEffort('')
       setBusy(false)
       setStatus({ key: 'status.idle' })
       setPhase('idle')
@@ -839,6 +854,7 @@ export default function App() {
         setTitle(cached.title)
         setModels(cached.models)
         setModel(cached.model)
+        setEffort(cached.effort)
         setSummary(cached.summary)
         setWorkers(cached.workers)
         setTodos(cached.todos)
@@ -901,6 +917,10 @@ export default function App() {
     wsRef.current?.send(JSON.stringify({ type: 'switch_model', name }))
   }
 
+  const switchEffort = (value: string) => {
+    wsRef.current?.send(JSON.stringify({ type: 'switch_effort', effort: value }))
+  }
+
   const interrupt = () => wsRef.current?.send(JSON.stringify({ type: 'interrupt' }))
 
   /** 斜杠命令分发。命令一律不经模型，避免 "/clear" 被当成提问发出去 */
@@ -934,17 +954,6 @@ export default function App() {
         case 'new':
           if (busy) return showNotice(t('msg.busyNew'), true)
           newChat()
-          break
-
-        case 'model':
-          if (!arg) {
-            const lines = models.map((m) => `${m === model ? '· ' : '  '}${m}`)
-            showNotice(`${t('msg.currentModel', { name: model || t('msg.noModel') })}\n${lines.join('\n')}`)
-            break
-          }
-          if (busy) return showNotice(t('msg.busyModel'), true)
-          if (!ws || ws.readyState !== WebSocket.OPEN) return showNotice(t('msg.disconnected'), true)
-          ws.send(JSON.stringify({ type: 'switch_model', name: arg }))
           break
 
         case 'sessions':
@@ -1007,7 +1016,7 @@ export default function App() {
           break
       }
     },
-    [busy, model, models, newChat, openSession, sessions, sendToModel, showNotice, t, writeTurns],
+    [busy, newChat, openSession, sessions, sendToModel, showNotice, t, writeTurns],
   )
 
   const send = (content: string) => {
@@ -1130,6 +1139,23 @@ export default function App() {
                     {m}
                   </option>
                 ))}
+              </select>
+            )}
+            {models.length > 0 && (
+              <select
+                className="effort-select"
+                value={effort}
+                title={t('effort.name')}
+                disabled={busy}
+                onChange={(e) => switchEffort(e.target.value)}
+              >
+                <option value="">{t('effort.default')}</option>
+                {!cannotDisableThinking(model) && (
+                  <option value="none">{t('effort.none')}</option>
+                )}
+                <option value="low">{t('effort.low')}</option>
+                <option value="medium">{t('effort.medium')}</option>
+                <option value="high">{t('effort.high')}</option>
               </select>
             )}
           </div>

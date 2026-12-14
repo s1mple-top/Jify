@@ -62,6 +62,27 @@ const pickModel = (name) =>
     return true
   })()`)
 
+const effortState = () =>
+  js(`(() => {
+    const sel = document.querySelector('.effort-select')
+    return {
+      exists: !!sel,
+      disabled: sel ? sel.disabled : null,
+      value: sel ? sel.value : null,
+      options: sel ? [...sel.options].map(o => o.value) : [],
+    }
+  })()`)
+
+const pickEffort = (value) =>
+  js(`(() => {
+    const sel = document.querySelector('.effort-select')
+    if (!sel) return false
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set
+    setter.call(sel, ${JSON.stringify(value)})
+    sel.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  })()`)
+
 async function sendPrompt(text) {
   await js(`(() => {
     const ta = document.querySelector('.composer-input')
@@ -120,6 +141,19 @@ async function main() {
   check('启动即建连（已有一个活动会话）', boot0.activeSessions === 1, `activeSessions=${boot0.activeSessions}`)
   check('模型下拉已填充', boot0.options.length >= 2, boot0.options.join(','))
   check('模型下拉可用', boot0.disabled === false, `disabled=${boot0.disabled}`)
+
+  // ---- 思考强度选择器：默认档位 + 可切换 ----
+  const effort0 = await effortState()
+  check('思考强度下拉存在', effort0.exists)
+  check(
+    '思考强度档位齐全',
+    effort0.options.join(',') === ',none,low,medium,high',
+    effort0.options.join(','),
+  )
+  check('思考强度默认档位为空', effort0.value === '', effort0.value)
+  check('能切换思考强度', await pickEffort('high'))
+  await sleep(200)
+  check('选择栏显示已选强度', (await effortState()).value === 'high', (await effortState()).value)
 
   // ---- 空对话直接选模型，应立刻作用于本会话 ----
   check('空对话能选中第二个模型', await pickModel('beta-model'))
