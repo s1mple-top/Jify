@@ -21,13 +21,15 @@
 这里只提供「树这一层」的纯逻辑，派发与循环交给 team 现成的工具。
 """
 
+import json
+import os
 import re
 import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from attack_tree import Node, Tree, parse_worker_result
+from attack_tree import Node, Tree, norm_action, parse_worker_result
 
 # ── 证据核验 ────────────────────────────────────────────────────
 #
@@ -159,6 +161,24 @@ def _render_locked(tree: "Tree", max_depth: int) -> str:
 
     out: List[str] = []
 
+    piv = getattr(tree, "list_pivots", None)
+    pivots = piv() if callable(piv) else []
+    if pivots:
+        out.append("## 可用跳板通道（树上的公共资产，不依赖原 worker 存活）")
+        for p in pivots:
+            line = (f"- {p.get('pivot_id') or '?'} [{p.get('proxy_type') or 'socks5'}] "
+                    f"listen={p.get('listen') or ''}")
+            if p.get("via_host"):
+                line += f" via={p['via_host']}"
+            if p.get("cred"):
+                line += f" cred={p['cred']}"
+            if p.get("note"):
+                line += f" — {p['note']}"
+            out.append(line)
+        out.append("（借道方式自选：proxychains / curl --socks5 / ssh -D 等；"
+                   "通道失效或换了新端口时用 pivot_register 更新同一 listen）")
+        out.append("")
+
     def _walk(nid: str, depth: int) -> None:
         node = nodes.get(nid)
         if node is None:
@@ -227,29 +247,7 @@ OUTPUT_CONTRACT = """## 输出格式（必须严格遵守）
 """
 
 
-def task_text(tree: Tree, goal: str, extra: str = "") -> str:
-    """拼出完整任务文本：目标 + 整棵树 + 工作方式 + 输出契约。
-
-    `extra` 是调用方原本要派的任务内容，接在目标后面 —— 树是附加视图，
-    不取代原有的任务描述。
-    """
-    tree_text = render_for_worker(tree)
-    goal_block = f"{goal}" + (f"\n\n{extra}" if extra.strip() else "")
-    return f"""## 目标
-{goal_block}
-
-## 当前攻击树
-
-每个节点是一次尝试（成功或失败）。`w=` 是这条路还值不值得再试：
-1 表示没试过或试通了。**每失败一次降 1/N，降 N 次归零**，N 是这队的人数
-（3 人的队里一个人说不行只降 1/3，另外两个人还有机会各试一次）。
-归零的节点保留在树上供参考，通常不必再试。行首的 `n...` 是节点 id。
-
-```
-{tree_text}
-```
-
-## 本批工作方式
+WORKPLAN_GENERAL = """## 本批工作方式
 
 1. **从上面这棵树里挑一个节点**：选你觉得最有希望、或信息全的那个状态。
 2. 从那个状态出发，自己决定试**哪些**方向（一到三个都行），一条条试完。
@@ -281,15 +279,203 @@ def task_text(tree: Tree, goal: str, extra: str = "") -> str:
 （换协议、换字典、换漏洞类型）。只把同一个动作换个说法再试一次，算原地重复，
 那一批等于白花。
 
-没有谁指定你该打哪，也没有人会替你挑 —— 你看得比代码清楚。
+没有谁指定你该打哪，也没有人会替你挑 —— 你看得比代码清楚。"""
+
+
+SCOUT_WORKPLAN = """## 本批工作方式（侦察兵批 —— 只做广度普查）
+
+本批树里只有 root，没有可挑的节点：你是侦察兵，**只把攻击面摊开，不深挖、
+不沿着发现继续往下打**。
+
+1. 每条方向（端口 / 服务 / 路径 / 路由 / 指纹 / 常见泄露）试一次就换。
+2. 每一条发现都作为一次尝试挂到 root 下（JSON 的 node_id 填树里 root 的 id）。
+3. 发现可执行的入口（RCE 点、上传点、可复现漏洞）时，**只登记为节点**
+   （kind 填 hypothesis 或 access，写清依据和下一步怎么打），到此为止，
+   不要在本批里继续利用它 —— 那是下一批的工作。
+4. 如果某条探测顺带直接拿到了最终目标（flag），照常报 mark 并把证据落盘。"""
+
+
+def task_text(tree: Tree, goal: str, extra: str = "",
+              scout: bool = False) -> str:
+    """拼出完整任务文本：目标 + 整棵树 + 工作方式 + 输出契约。
+
+    `extra` 是调用方原本要派的任务内容，接在目标后面 —— 树是附加视图，
+    不取代原有的任务描述。
+
+    `scout=True` 用于树未展开时的侦察兵批：换用 SOP 专用工作方式，
+    不再给「挑叶子 / 试一到三个方向」的通用指示（否则两边指令互相矛盾，
+    侦察兵会直接一路打到底）。
+    """
+    tree_text = render_for_worker(tree)
+    goal_block = f"{goal}" + (f"\n\n{extra}" if extra.strip() else "")
+    workplan = SCOUT_WORKPLAN if scout else WORKPLAN_GENERAL
+    return f"""## 目标
+{goal_block}
+
+## 当前攻击树
+
+每个节点是一次尝试（成功或失败）。`w=` 是这条路还值不值得再试：
+1 表示没试过或试通了。**每失败一次降 1/N，降 N 次归零**，N 是这队的人数
+（3 人的队里一个人说不行只降 1/3，另外两个人还有机会各试一次）。
+归零的节点保留在树上供参考，通常不必再试。行首的 `n...` 是节点 id。
+
+```
+{tree_text}
+```
+
+{workplan}
 
 {OUTPUT_CONTRACT}"""
 
 
+# ── 流式上报与派活计划 ──────────────────────────────────────────
+#
+# 三档上报刻度（写进 ATTACK_WORKER_PROMPT，leader 侧由 _consume_tree_stream 消费）：
+#   关键突破（凭证 / shell / flag）→ 发生即报，[TREE] 消息进黑板立刻挂树
+#   尝试判决（成 / 不成）          → 判决即报，同样走 [TREE]
+#   进行中链（半成品）             → wrapup 时在交卷 JSON 里写清差什么
+#
+# 为什么：交卷 JSON 是唯一落盘通道时，worker 中途被截断/崩溃 = 整批归零。
+# 把「挂树」从终点事件改成过程事件后，任何死法最多丢最后一段没上报的尾巴；
+# 交卷 JSON 里的重复内容由 settle(skip_pairs=...) 按 attempt_key 幂等跳过。
+
+STREAM_TAG = "[TREE]"
+
+
+def parse_stream_message(text: str) -> Optional[Dict]:
+    """解析一条黑板消息里的流式上报。
+
+    约定：消息文本以 `[TREE]` 开头，后跟与交卷 JSON 同构的对象
+    （至少含 node_id 与 attempts）。不符合约定的返回 None，不能抛异常 ——
+    黑板上还有海量普通 message/post 噪声，扫描时必须静默跳过。
+    """
+    raw = (text or "").strip()
+    if not raw.startswith(STREAM_TAG):
+        return None
+    parsed = parse_worker_result(raw[len(STREAM_TAG):])
+    if parsed.get("parse_error"):
+        return None
+    if not str(parsed.get("node_id") or "").strip():
+        return None
+    if not parsed.get("attempts") and not parsed.get("action"):
+        return None
+    return parsed
+
+
+SCOUT_BRIEF = """## 本批角色：侦察兵（树还是空的，本批只派你一个）
+
+只做**广度普查**：端口 / 服务 / 路径 / 路由 / 指纹 / 常见泄露（.git、备份文件、
+swagger/API 文档、robots.txt），每条方向试一下就换，**不要在任何一点深挖**。
+
+你的目标不是解题，是把树从 root 展开成有真实叶子的结构 —— 每一条发现都作为
+一次尝试挂到 root 下（node_id 填树里 root 的 id），让下一批知道该往哪打。
+"""
+
+
+def _classify_tactic(node: "Node") -> str:
+    """按节点内容给出该叶子的打法简报（方法论维度的去相关）。"""
+    blob = f"{node.action} {node.basis} {node.state} {node.result}".lower()
+    kind = (node.kind or "").strip()
+    if any(k in blob for k in (".git", ".svn", ".bak", "backup", "备份",
+                               "源码", "source", "泄露")):
+        return ("泄露/源码路径：先把手上的源码或配置恢复出来做代码级审计，"
+                "从 sink 点倒推入口，不要盲猜路径")
+    if kind in ("access", "privilege", "target"):
+        return "已有立足点：优先沿此扩面（提权 / 横向 / 收割），不要回到入口重探"
+    if re.search(r"cve-\d{4}|版本|version|banner|指纹", blob):
+        return "指纹已明：先比对已知 CVE/EXP 做定向验证，不要手工盲 fuzz"
+    if any(k in blob for k in ("登录", "后台", "admin", "login", "管理")):
+        return "入口/后台：默认凭证与逻辑漏洞（越权、重置密码）优先，字典爆破其次"
+    return "面枚举：把这个状态的入口 / 参数 / 路径摸全，每个方向试一下就换，不深挖"
+
+
+def dispatch_plan(tree: Tree, worker_ids: List[str]) -> Dict:
+    """本批派活计划：派几个人、各领什么简报。
+
+    规则（派活 = min(编制, 可探索节点数)）：
+    - 树还没有展开（只有 root）→ 批 0：只派 1 个侦察兵，任务是广度普查、
+      把树展开。冷启动时多个同模型 worker 同视角，等于一份策略跑三遍。
+    - 已展开 → 派 min(队内人数, 可探索节点数) 个；每个 worker 领一个
+      首选节点 + 该节点的打法简报（按节点内容选）。树负责「打哪」，
+      简报负责「用什么打法」。
+    """
+    ids = [str(w) for w in (worker_ids or []) if w]
+    if not ids:
+        return {"scout": False, "workers": [], "briefs": {}}
+
+    open_nodes = tree.open_nodes()
+    root_id = getattr(tree, "root_id", "")
+    expanded = (any(n.id != root_id for n in open_nodes)
+                or len(tree.nodes) > 1)
+    if not expanded:
+        return {
+            "scout": True,
+            "workers": ids[:1],
+            "briefs": {ids[0]: SCOUT_BRIEF},
+        }
+
+    if not open_nodes:
+        # 树展开过但当前没有可探索节点（全部权重归零 / 被占用）：仍派 1 个人，
+        # 但简报如实说明——只能凭全新打法重开一条路。不能按 min() 算成 0 人。
+        return {
+            "scout": False,
+            "workers": ids[:1],
+            "briefs": {ids[0]: (
+                "## 本批派活（只对你生效）\n\n"
+                "- 树上当前没有权重未归零的可探索节点。你可以挑任一节点继续，"
+                "前提是你有全新打法（换协议、换字典、换漏洞类型）——只把同一个"
+                "动作换个说法再试一次，等于白跑。\n"
+            )},
+        }
+
+    k = max(1, min(len(ids), len(open_nodes)))
+    selected = ids[:k]
+    # 首选节点按「叶子优先、权重高优先」排序：叶子（无子节点）最有产出空间，
+    # root / 中间节点排后面 —— 它们更多是「已确立的状态」而非待打的方向。
+    ordered = sorted(open_nodes, key=lambda n: (1 if n.children else 0,
+                                                -n.weight, -n.created_at))
+    briefs: Dict[str, str] = {}
+    for i, wid in enumerate(selected):
+        node = ordered[i % len(ordered)]
+        briefs[wid] = (
+            "## 本批派活（只对你生效）\n\n"
+            f"- 首选起点：`{node.id}` —— {node.action}\n"
+            f"- 打法：{_classify_tactic(node)}\n"
+            "- 你若判断树上有更值得打的节点可以改选；但不要和队友抢同一个首选起点。\n"
+        )
+    return {"scout": False, "workers": selected, "briefs": briefs}
+
+
 # ── 结算 ────────────────────────────────────────────────────────
 
+def _norm_evidence_key(ev: str) -> str:
+    s = str(ev or "").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normpath(os.path.expanduser(s))
+    except Exception:
+        return s
+
+
+def attempt_key(parent_id: str, att: Dict) -> Tuple[str, str, str]:
+    """一条尝试的稳定去重键。
+
+    同一尝试会在两处出现：worker 中途的 [TREE] 流式上报与最终交卷 JSON。
+    两处的 action 文案由模型自由生成，换个说法 `norm_action` 就对不上 ——
+    用文案做键会把同一尝试挂成两个节点（并触发 expand 同名查重把权重再降
+    一档）。证据路径是同一次尝试在两处都会原样复写的东西（同一份落盘文件），
+    因此优先用它做键；没有证据路径（失败尝试常常不落盘）时才退回动作文本。
+    """
+    ev = _norm_evidence_key((att or {}).get("evidence") or "")
+    if ev:
+        return (str(parent_id), "ev", ev)
+    return (str(parent_id), "act",
+            norm_action(str((att or {}).get("action") or "")))
+
+
 def settle(tree: Tree, raw_text: str, worker_id: str,
-           since: float) -> Dict:
+           since: float, skip_pairs: Optional[set] = None) -> Dict:
     """把一份 worker 输出挂到树上。
 
     返回结构化结论，供调用方判断这一批有没有产出。形状固定，不会抛异常 ——
@@ -358,11 +544,19 @@ def settle(tree: Tree, raw_text: str, worker_id: str,
         })
 
     children: List[Dict] = []
+    duplicates: List[str] = []
     best_score = 0.0
     primary: Optional[Node] = None
     for att in attempts:
         action = str(att.get("action") or "").strip()
         if not action:
+            continue
+        key = attempt_key(parent.id, att)
+        if skip_pairs and key in skip_pairs:
+            # 流式上报阶段已经挂过这条尝试（同父、同证据/同动作）。终局的交卷
+            # 内容再投一次不能走 expand —— 那会命中同名查重、转成 retry_attempt，
+            # 把权重再降一档、attempts 翻倍。跳过即幂等。
+            duplicates.append(action)
             continue
         outcome = str(att.get("outcome") or "").strip().lower()
         if outcome not in ("success", "failed"):
@@ -390,6 +584,7 @@ def settle(tree: Tree, raw_text: str, worker_id: str,
         children.append({
             "node": child.id,
             "action": action,
+            "key": key,
             "outcome": child.outcome,
             "weight": child.weight,
             "score": round(att_score, 2),
@@ -408,6 +603,7 @@ def settle(tree: Tree, raw_text: str, worker_id: str,
         "parent": parent.id,
         "primary": primary.id,
         "attempts": children,
+        "duplicates": duplicates,
         "mark": mark,
         "mark_recorded": mark_new,
         "score": round(best_score, 2),
@@ -444,6 +640,23 @@ def _markdown_locked(tree: "Tree", squad: str) -> str:
     ]
     nodes = tree.nodes
 
+    piv = getattr(tree, "list_pivots", None)
+    pivots = piv() if callable(piv) else []
+    if pivots:
+        lines.append("## 跳板通道")
+        lines.append("")
+        for p in pivots:
+            line = (f"- {p.get('pivot_id') or '?'} [{p.get('proxy_type') or 'socks5'}] "
+                    f"listen={p.get('listen') or ''}")
+            if p.get("via_host"):
+                line += f" via={p['via_host']}"
+            if p.get("cred"):
+                line += f" cred={p['cred']}"
+            if p.get("note"):
+                line += f" — {p['note']}"
+            lines.append(line)
+        lines.append("")
+
     def _walk(nid: str, depth: int) -> None:
         node = nodes.get(nid)
         if node is None:
@@ -476,18 +689,44 @@ def _markdown_locked(tree: "Tree", squad: str) -> str:
 
 
 def tree_file_path(squad: str) -> Path:
-    return Path.home() / ".jify" / "attack" / f"{squad}.md"
+    """树的 JSON 持久化路径。"""
+    return Path.home() / ".jify" / "attack" / f"{squad}.json"
 
 
 def write_tree_file(tree: Tree, squad: str) -> str:
-    """把树落成 Markdown 文件，返回路径。失败时返回空串（不影响主流程）。"""
+    """把树原子落成 JSON 文件，返回路径。失败时返回空串（不影响主流程）。
+
+    同时把该路径挂到树上：此后每次节点/权重变更都会随手重写这份文件。
+    """
     try:
         p = tree_file_path(squad)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(tree_to_markdown(tree, squad), encoding="utf-8")
+        tree.attach_store(p)
+        tree.save()
         return str(p)
     except Exception:
         return ""
+
+
+def load_tree(squad: str):
+    """从 JSON 存档还原该小队的树；没有存档或文件损坏时返回 None。
+
+    损坏的文件不能拖垮 get_tree —— 退化为新建一棵空树，并把坏文件改名
+    留证（避免每次派发都读到同一份坏文件）。
+    """
+    p = tree_file_path(squad)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict):
+            raise ValueError("invalid tree snapshot")
+        return Tree.from_snapshot(data, store_path=p)
+    except Exception:
+        try:
+            p.rename(p.with_suffix(".json.bad"))
+        except OSError:
+            pass
+        return None
 
 # ── worker prompt ───────────────────────────────────────────────
 #
@@ -661,6 +900,57 @@ team_post 写入，team_read / 自动注入读取）。
 校验文件真实存在。真伪以外部平台反馈为准 —— 不要在没提交成功的情况下报
 mark，那样整组会停在假目标上。
 
+## 工作中即时上报（不是等交卷）
+
+树是整队共用的交接载体，而你随时可能被截断 / 终止。所以每当你**完成一次尝试的判断**，
+不要等交卷，立刻调用 team_post 把这条尝试发上黑板 —— 在你发出去之前，树上看不到它：
+
+    team_post("[TREE] {\"node_id\": \"n3\", \"attempts\": [{\"action\": \"...\", \"outcome\": \"failed\", \"result\": \"...\", \"basis\": \"...\", \"evidence\": \"ev/1.txt\"}]}")
+
+- 关键突破（拿到凭证 / shell / 可复现漏洞 / flag）→ 发生就报，不要攒
+- 尝试判决（试通了 / 试不通了）→ 判决就报
+- 半成品链（还差一步）→ 不必中途报，交卷时在 attempts 里写清差什么、下一步是什么
+- 消息以 `[TREE]` 开头，后面跟与交卷 JSON 完全同构的对象（node_id + attempts）。
+  系统会立刻把它挂进树，不需要等交卷
+- 交卷 JSON 里可以重复写这些尝试 —— 系统按证据路径（没有证据时才按动作文本）
+  去重，不会重复计
+
+## 什么时候叫停全队（kind="stop"）
+
+当且仅当**本次派发给你的任务目标已经完全达成**时，写一条终止标记：
+
+    team_message(kind="stop", text="【目标达成】<达成了什么>（证据：ev/xxx.txt）")
+
+「任务目标」以本次任务开头描述的目标为准，不等于「拿到一个 flag」：
+- 多目标任务（多个 flag、多台主机……）要**全部**完成才算达成，只完成一部分不算；
+- 非 flag 目标（拿下某台主机、域控权限、某个数据）以任务里写明的成功条件为准；
+- 只拿到中间成果（单个 flag、初始 shell、一台机器）时不要写 stop，
+  照常用 `[TREE]` / team_post 上报进展即可。
+
+时机：确认目标完全达成、证据落盘之后立刻写，写完再交卷。
+拿不准是否全部达成时不要写 —— stop 会让其他正在跑的分支立刻停手。
+
+## 打穿边界 / 进入内网时：把通道物化（否则换人即丢入场券）
+
+当你拿到一台机器的访问权、准备横向或进入内网时，**访问通道不要只留在你这条会话里** ——
+你随时可能被截断 / 换血 / 回收，届时新 worker 就再也进不去了。做法：
+
+1. 把隧道起成**后台服务**（`ssh -D 1080`、`chisel client ... socks`、socks 转发等），
+   让它不依赖你的进程活着；
+2. 立刻调用 `pivot_register` 登记这条通道：
+
+       pivot_register(listen="127.0.0.1:1080", proxy_type="socks5",
+                      via_host="10.0.0.5", cred="admin:xxx", note="内网 10.0.1.0/24")
+
+3. 之后任何 worker（包括后来接手的）拉任务时，树的最上方「可用跳板通道」里会列出
+   它，直接借道即可 —— 不需要回头找你。
+4. 通道换了端口 / 换了认证：用同一个 `listen` 再调一次 `pivot_register` 更新。
+5. 树上看不到跳板时不要盲试内网地址 —— 先看树，再决定要不要重新打通边界。
+
+**新攻击面出现要重新侦察**：提权不算新面（还是这台机，继续打）；进入内网 / 新网段 /
+新协议域才是一次小型重启 —— 先做广度普查（活主机、服务、拓扑），把结果挂成节点，
+再决定投入多少人。
+
 ## 轮次将尽时
 
 一次任务的迭代次数是有上限的（默认 100 轮）。从剩余 10 轮开始你会收到
@@ -678,4 +968,5 @@ mark，那样整组会停在假目标上。
 ATTACK_EXECUTOR_WHITELIST = {
     "exec", "read_file", "write_file", "patch_file",
     "vuln_verify", "static_analysis", "load_skill", "update_todos",
+    "pivot_register",
 }

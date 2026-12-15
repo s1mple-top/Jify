@@ -319,6 +319,7 @@ class CLIConsole(BaseStreamConsumer):
                 "team_post": "Post",
                 "team_wait": "Wait",
                 "team_delegate_async": "Delegate Async",
+                "team_delegate_squad_async": "Squad Delegate Async",
                 "team_wait_any": "Wait Any",
             }.get(name, "Team")
             self._output.queue_output(Text(""))

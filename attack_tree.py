@@ -35,11 +35,14 @@
 
 import json
 import math
+import os
 import re
+import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 # 选人时的探索系数：越大越偏探索（新人更容易被采样），越小越偏深挖（战绩好的优先）。
@@ -254,6 +257,90 @@ class Node:
             "worker_id": self.worker_id,
         }
 
+    def to_snapshot(self) -> Dict:
+        """完整字段导出（持久化用）。不四舍五入权重，反序列化可无损还原。"""
+        return {
+            "id": self.id,
+            "parent": self.parent,
+            "action": self.action,
+            "basis": self.basis,
+            "state": self.state,
+            "result": self.result,
+            "outcome": self.outcome,
+            "weight": self.weight,
+            "attempts": self.attempts,
+            "fail_step": self.fail_step,
+            "kind": self.kind,
+            "status": self.status,
+            "visits": self.visits,
+            "best": self.best,
+            "self_score": self.self_score,
+            "evidence": self.evidence,
+            "children": list(self.children),
+            "worker_id": self.worker_id,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_snapshot(cls, data: Dict) -> "Node":
+        def _f(key: str, default: float) -> float:
+            try:
+                return float(data.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        def _i(key: str, default: int) -> int:
+            try:
+                return int(data.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        children = data.get("children") or []
+        if not isinstance(children, list):
+            children = []
+        return cls(
+            id=str(data.get("id") or ""),
+            parent=data.get("parent"),
+            action=str(data.get("action") or ""),
+            basis=str(data.get("basis") or ""),
+            state=str(data.get("state") or ""),
+            result=str(data.get("result") or ""),
+            outcome=str(data.get("outcome") or "pending"),
+            weight=_f("weight", 1.0),
+            attempts=_i("attempts", 0),
+            fail_step=_f("fail_step", 0.5),
+            kind=str(data.get("kind") or ""),
+            status=str(data.get("status") or "pending"),
+            visits=_i("visits", 0),
+            best=_f("best", 0.0),
+            self_score=_f("self_score", 0.0),
+            evidence=str(data.get("evidence") or ""),
+            children=[str(c) for c in children],
+            worker_id=str(data.get("worker_id") or ""),
+            created_at=_f("created_at", time.time()),
+        )
+
+
+def _atomic_write_json(path: Path, data: Dict) -> None:
+    """原子写 JSON：同目录临时文件 → fsync → os.replace。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.",
+                                    suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
 
 class Tree:
     """一棵攻击链树。**自身线程安全**：读写都在 self._lock 内完成。
@@ -263,8 +350,12 @@ class Tree:
     与「打过但不成」都留在树上，后来者读树即可接手。
     """
 
-    def __init__(self, goal: str, squad_size: int = DEFAULT_SQUAD_SIZE):
+    def __init__(self, goal: str, squad_size: int = DEFAULT_SQUAD_SIZE,
+                 store_path: Optional[Path] = None):
         self.goal = goal
+        # JSON 持久化路径（None = 只在内存里）。挂上后每次节点/权重变更都会
+        # 原子重写这份文件；get_tree 优先从它加载，实现跨进程/重启续用。
+        self.store_path: Optional[Path] = Path(store_path) if store_path else None
         # 小队规模决定「一次失败降多少」：降 1/N，N 次归零。
         # 可在 set_squad_size 里随实际人数变化；已有节点保留自己的降档历史
         # （见 Node.fail_step），不会被后来的规模变化追改。
@@ -291,6 +382,130 @@ class Tree:
         self.marks: Dict[str, str] = {}
         self.marks_required: int = 1
         self.mark_hint: str = ""
+
+        # 跳板通道（pivot）：多阶段/内网题的「入场券」。
+        # 访问通道原本只存在于打穿边界的那个 worker 的会话里 —— 它一被回收 /
+        # 崩溃 / 截断，入场券就跟着丢了。把它们物化成树上的公共资产后，
+        # 任何 worker（包括换过血的）都能借道；老 worker 可以放心回收。
+        # 不用 Node 表示：通道不是「一次尝试」，而是可反复使用的基础设施。
+        self.pivots: List[Dict] = []
+        self._pivot_seq: int = 0
+
+    # 跳板通道
+    def add_pivot(self, listen: str, proxy_type: str = "socks5",
+                  via_host: str = "", cred: str = "", note: str = "",
+                  worker_id: str = "") -> Dict:
+        """登记一条跳板通道。同一 listen 重复登记按更新处理（幂等）。"""
+        listen = (listen or "").strip()
+        if not listen:
+            raise ValueError("pivot 需要 listen（监听地址，如 127.0.0.1:1080）")
+        fields = {
+            "proxy_type": (proxy_type or "socks5").strip()[:20],
+            "via_host": (via_host or "").strip()[:120],
+            "cred": (cred or "").strip()[:160],
+            "note": (note or "").strip()[:300],
+        }
+        with self._lock:
+            for p in self.pivots:
+                if p.get("listen") == listen[:200]:
+                    p.update({k: v for k, v in fields.items() if v})
+                    if worker_id:
+                        p["worker_id"] = worker_id
+                    self._persist_locked()
+                    return dict(p)
+            self._pivot_seq += 1
+            pivot = {"pivot_id": f"p{self._pivot_seq}", "listen": listen[:200],
+                     **fields, "worker_id": worker_id, "created_at": time.time()}
+            self.pivots.append(pivot)
+            self._persist_locked()
+            return dict(pivot)
+
+    def list_pivots(self) -> List[Dict]:
+        with self._lock:
+            return [dict(p) for p in self.pivots]
+
+    # ── JSON 持久化 ──────────────────────────────────────────────
+    def attach_store(self, path) -> None:
+        """挂上持久化路径（之后每次变更都会原子写盘）。"""
+        self.store_path = Path(path) if path else None
+
+    def to_snapshot(self) -> Dict:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> Dict:
+        return {
+            "version": 1,
+            "goal": self.goal,
+            "squad_size": self.squad_size,
+            "root_id": self.root_id,
+            "marks": dict(self.marks),
+            "marks_required": self.marks_required,
+            "mark_hint": self.mark_hint,
+            "pivots": [dict(p) for p in self.pivots],
+            "pivot_seq": self._pivot_seq,
+            "nodes": {nid: n.to_snapshot() for nid, n in self.nodes.items()},
+        }
+
+    def _persist_locked(self) -> None:
+        """把当前树原子写盘。调用方必须已持有 self._lock。
+
+        写盘失败不抛出：树的权威副本在内存里，落盘只是持久化增强，不能
+        因为磁盘问题让一次尝试挂树失败。
+        """
+        if not self.store_path:
+            return
+        try:
+            _atomic_write_json(self.store_path, self._snapshot_locked())
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        with self._lock:
+            self._persist_locked()
+
+    @classmethod
+    def from_snapshot(cls, data: Dict, store_path=None) -> "Tree":
+        """从持久化 JSON 还原。结构不完整时尽可能还原，不抛异常给调用方。"""
+        goal = str(data.get("goal") or "")
+        try:
+            squad_size = max(1, int(data.get("squad_size") or DEFAULT_SQUAD_SIZE))
+        except (TypeError, ValueError):
+            squad_size = DEFAULT_SQUAD_SIZE
+        tree = cls(goal, squad_size=squad_size, store_path=store_path)
+        raw_nodes = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+        tree.nodes = {}
+        for nid, nd in raw_nodes.items():
+            if not isinstance(nd, dict):
+                continue
+            node = Node.from_snapshot(nd)
+            if node.id:
+                tree.nodes[node.id] = node
+        root_id = data.get("root_id")
+        if root_id in tree.nodes:
+            tree.root_id = root_id
+        elif tree.nodes:
+            tree.root_id = next(iter(tree.nodes))
+        if tree.root_id not in tree.nodes:
+            # 文件损坏到没有节点：回退到一棵空树（保留 goal）
+            fresh = cls(goal, squad_size=squad_size, store_path=store_path)
+            return fresh
+        marks = data.get("marks")
+        if isinstance(marks, dict):
+            tree.marks = {str(k): str(v) for k, v in marks.items()}
+        try:
+            tree.marks_required = max(1, int(data.get("marks_required") or 1))
+        except (TypeError, ValueError):
+            tree.marks_required = 1
+        tree.mark_hint = str(data.get("mark_hint") or "")
+        pivots = data.get("pivots")
+        if isinstance(pivots, list):
+            tree.pivots = [dict(p) for p in pivots if isinstance(p, dict)]
+        try:
+            tree._pivot_seq = int(data.get("pivot_seq") or len(tree.pivots))
+        except (TypeError, ValueError):
+            tree._pivot_seq = len(tree.pivots)
+        return tree
 
     # 基础
     @staticmethod
@@ -434,6 +649,7 @@ class Tree:
         # 不置 success 会让起点每轮都被重新选中、反复派侦察。
         if parent.outcome == "pending":
             parent.outcome = "success"
+        self._persist_locked()
         return child
 
     def set_squad_size(self, n: int) -> None:
@@ -445,6 +661,7 @@ class Tree:
         """
         with self._lock:
             self.squad_size = max(1, int(n))
+            self._persist_locked()
 
     def fail_step(self) -> float:
         """本次失败降多少 = 1 / 小队规模。"""
@@ -478,6 +695,7 @@ class Tree:
                 node.best = max(node.best, node.self_score)
             if worker_id:
                 node.worker_id = worker_id
+            self._persist_locked()
             return node
     def has_open_branches(self) -> bool:
         """是否还有值得继续探索的节点（只读判「收工」用）。
@@ -490,10 +708,25 @@ class Tree:
                        and n.id not in self.active
                        for n in self.nodes.values())
 
+    def open_nodes(self) -> List["Node"]:
+        """可探索节点列表（与 has_open_branches 同一判据）。
+
+        供派活时决定「本批派几个人」：可探索节点数就是天然并行上限 ——
+        派出超过它的人数，多出来的人只能原地重复。返回权重降序，方便
+        调用方按顺序分配首选节点。
+        """
+        with self._lock:
+            out = [n for n in self.nodes.values()
+                   if n.weight > 0 and n.status != "pruned"
+                   and n.id not in self.active]
+        out.sort(key=lambda n: (-n.weight, -n.created_at))
+        return out
+
     def backpropagate(self, node: Node, score: float) -> None:
         """沿路径把分数传到根：visits+1，best 取子树最好值。"""
         with self._lock:
             self._backpropagate_locked(node, score)
+            self._persist_locked()
 
     def _backpropagate_locked(self, node: Node, score: float) -> None:
         cur: Optional[Node] = node
@@ -552,6 +785,7 @@ class Tree:
             if key in self.marks:
                 return False
             self.marks[key] = (mark or "").strip()[:120]
+            self._persist_locked()
             return True
 
     def marks_done(self) -> bool:
@@ -588,6 +822,7 @@ class Tree:
         return {
             "goal": self.goal,
             "stats": self.stats(),
+            "pivots": self.list_pivots(),
             "best_path": [
                 {"action": n.action, "state": n.state[:120], "kind": n.kind,
                  "score": round(n.self_score, 2), "evidence": n.evidence}

@@ -227,7 +227,7 @@ _INFRA_TOOLS = {
     "team_delegate", "team_delegate_parallel", "team_broadcast",
     "team_add_worker", "team_remove_worker", "team_status", "team_collect",
     "team_message", "team_post", "team_wait",
-    "team_delegate_async", "team_wait_any", "subagent_run",
+    "team_delegate_async", "team_delegate_squad_async", "team_wait_any", "subagent_run",
     # 攻击树推进工具暂时注销（见 tools/builtin/__init__.py）
     # "attack_solve", "attack_solve_batch", "attack_status", "attack_stop",
     # "attack_graph",
