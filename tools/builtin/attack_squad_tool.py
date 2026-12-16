@@ -16,12 +16,13 @@ import json
 
 from tools.registry import register_tool
 from team import get_leader
+from squad_tree import FAIL_DECAY_DENOM
 
 # squad 名与 worker 名都会拼进 prompt/事件流，只允许安全字符
 import re
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
-MAX_SQUAD_SIZE = 8
+MAX_SQUAD_SIZE = 4
 
 
 def _err(msg: str) -> str:
@@ -53,10 +54,10 @@ def _err(msg: str) -> str:
             "size": {
                 "type": "number",
                 "description": (
-                    "建几个 worker，默认 2。这个数字同时决定降档分母："
-                    "2 人队每次失败降 1/2，3 人队降 1/3，归零 = 全队都试过且都不行。"
+                    "建几个 worker，默认 4，上限 4。每批按可探索节点数动态派 min(人数, 节点数) 个，"
+                    "其余待命。节点失败降档固定为 1/2（失败 2 次归零），与人数无关。"
                 ),
-                "default": 2,
+                "default": 4,
             },
             "system_prompt": {
                 "type": "string",
@@ -75,7 +76,7 @@ def _err(msg: str) -> str:
     },
     parallel_safe=False,
 )
-def attack_squad(squad: str, size: int = 2, system_prompt: str = "",
+def attack_squad(squad: str, size: int = 4, system_prompt: str = "",
                  max_iterations: int = 100) -> str:
     # squad 会作为 dict key 与 prompt 片段，先做字符校验
     squad = (squad or "").strip()
@@ -122,7 +123,7 @@ def attack_squad(squad: str, size: int = 2, system_prompt: str = "",
     # 树在这里先建出来并定好规模：worker 的交卷提醒会用 getter 读它，
     # 树不存在时提醒里就不会带树段（worker 只能凭记忆抄 node_id）。
     tree = leader.get_tree(squad)
-    tree.set_squad_size(len(created) + len(existed))
+    tree.set_squad_size(FAIL_DECAY_DENOM)
     root_id = tree.root_id
 
     out = {
@@ -132,10 +133,10 @@ def attack_squad(squad: str, size: int = 2, system_prompt: str = "",
         "created": created,
         "existed": existed,
         "tree_root": root_id,
-        "tree_workers": tree.squad_size,
+        "tree_workers": len(created) + len(existed),
         "max_iterations": iters,
         "next": (
-            f'team_broadcast(task="<目标>", squad="{squad}", tree=True)'
+            f'team_delegate_squad_async(task="<目标>", squad="{squad}")'
         ),
     }
     if failed:

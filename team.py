@@ -1641,9 +1641,6 @@ class TeamWorker:
             _emit_team_update(self.worker_id, final_info, key=self.team_key)
             self._last_info = final_info
 
-        # 任务结束后压缩跨任务历史：保留尾部往返，走与任务内同一套降级链
-        self._maybe_compress_history(runner)
-
         return json.dumps({
             "task_id": task.id,
             "worker_id": self.worker_id,
@@ -1674,19 +1671,6 @@ class TeamWorker:
     def stats(self) -> Dict:
         with self._lock:
             return dict(self._stats)
-
-    def _maybe_compress_history(self, runner: Optional[SubagentRunner] = None) -> None:
-        """任务结束后压缩跨任务历史（委托给 runner，与任务内同一套降级链）。
-
-        为什么不再全量压成一条：worker 会在同一队里连续接十几个任务，全量压缩
-        等于把之前所有任务的现场一次丢掉；而失败时旧实现静默保留原样，下一轮
-        继续超阈、继续撞。现在改为「保留尾部 8 个完整往返 + 摘要」，并复用
-        清工具结果重试 / 分块 / 规则截断这条链，保证压缩一定收敛。
-        """
-        if runner is None or not self._history:
-            return
-        runner.compact_history(self._history, "团队成员过往任务",
-                               self._effective_system_prompt())
 
 
 # TeamLeader — 编排器
@@ -2395,8 +2379,7 @@ class TeamLeader:
                 }, ensure_ascii=False)
             import squad_tree
             tree_obj = self.get_tree(tree_squad)
-            tree_obj.set_squad_size(
-                max(1, sum(1 for x in self._workers.values() if x.squad == tree_squad)))
+            tree_obj.set_squad_size(squad_tree.FAIL_DECAY_DENOM)
             content = squad_tree.task_text(tree_obj, goal=task_content)
             tree_since = time.time()
             # 先把流式消费状态建好（baseline 定格在此刻），待 wait_any 轮询时
@@ -2469,11 +2452,21 @@ class TeamLeader:
             return json.dumps({"error": "delegate_squad_async 需要指定 squad"},
                               ensure_ascii=False)
         with self._lock:
-            worker_ids = [wid for wid, w in self._workers.items()
-                          if w.squad == squad]
-        if not worker_ids:
+            members = [(wid, w) for wid, w in self._workers.items()
+                       if w.squad == squad]
+            # 忙的 worker 不打扰：只给空闲的派活，避免把新任务塞进正在
+            # 执行的那一轮队列里排队（任务和 brief 都是按当前树算的）。
+            idle_ids = [wid for wid, w in members if not w.busy]
+        if not members:
             return json.dumps({"error": f"小队 '{squad}' 不存在或没有成员"},
                               ensure_ascii=False)
+        if not idle_ids:
+            return json.dumps({
+                "ok": False, "squad": squad, "tree": True,
+                "error": (f"小队 '{squad}' 的 {len(members)} 个 worker 都在执行中，"
+                          "本批未派发；等有 worker 空闲后再派"),
+                "idle": 0, "busy": len(members),
+            }, ensure_ascii=False)
 
         import squad_tree
         tree_obj = self.get_tree(squad)
@@ -2483,14 +2476,13 @@ class TeamLeader:
                 tree_obj.save()
             except (TypeError, ValueError):
                 pass
-        plan = squad_tree.dispatch_plan(tree_obj, worker_ids)
+        plan = squad_tree.dispatch_plan(tree_obj, idle_ids)
         dispatched: List[str] = list(plan.get("workers") or [])
         if not dispatched:
             return json.dumps({"squad": squad, "tree": True,
                                "error": "没有可派的 worker"}, ensure_ascii=False)
-        # 降档分母与广播分支同一口径：侦察兵批用全队人数，其余用实际派出人数。
-        tree_obj.set_squad_size(
-            len(worker_ids) if plan.get("scout") else len(dispatched))
+        # 降档分母固定 2：每个节点失败 2 次归零，不随派出人数/小队人数变化。
+        tree_obj.set_squad_size(squad_tree.FAIL_DECAY_DENOM)
         # 先把流式消费状态建好（baseline 定格在此刻），wait_any 才能消费到
         # 随后写入的 [TREE] 消息。
         self._async_tree_state(squad)
@@ -2534,7 +2526,8 @@ class TeamLeader:
             "dispatch": {
                 "scout": bool(plan.get("scout")),
                 "dispatched": dispatched,
-                "of": len(worker_ids),
+                "of": len(members),
+                "idle": len(idle_ids),
             },
             "tasks": out_tasks,
             "briefs": briefs,
@@ -3401,13 +3394,8 @@ class TeamLeader:
                 "squad": squad, "tree": True, "error": "没有可派的 worker",
             }, ensure_ascii=False)
 
-        # 降档分母 = 本批实际派出去的 worker 数：3 个人的队里一次失败降 1/3，
-        # 「归零」才等价于「全队都试过且都不行」，而不是「某个人试了两次」。
-        # 侦察兵批例外：只派 1 个人但队里仍是 N 人 —— scout 的失败是「采样
-        # 结果，不代表全队都不行」，用 1 做分母会让每条 scout 失败节点
-        # weight 一次就归零，整棵树下一批无路可打。
-        tree_obj.set_squad_size(
-            len(worker_ids) if plan.get("scout") else len(dispatched))
+        # 降档分母固定 2：每个节点失败 2 次归零，不随派出人数/小队人数变化。
+        tree_obj.set_squad_size(squad_tree.FAIL_DECAY_DENOM)
         since = time.time()
         items = []
         for wid in dispatched:

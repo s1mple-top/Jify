@@ -17,7 +17,6 @@
 2. `task_text(tree, goal)`   —— 拼出完整任务文本（树 + 工作方式 + 输出契约）
 3. `settle(tree, parsed, ...)` —— 把一份 worker 结果挂成子节点
 
-与已停用的 attack_tools 的区别：那边自带一套 TeamLeader + 自动推进循环，
 这里只提供「树这一层」的纯逻辑，派发与循环交给 team 现成的工具。
 """
 
@@ -30,6 +29,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from attack_tree import Node, Tree, norm_action, parse_worker_result
+
+# 失败降档分母固定为 2：每个节点失败 2 次权重归零，不随小队人数变化。
+FAIL_DECAY_DENOM = 2
 
 # ── 证据核验 ────────────────────────────────────────────────────
 #
@@ -186,8 +188,8 @@ def _render_locked(tree: "Tree", max_depth: int) -> str:
         if max_depth and depth > max_depth:
             return
         pad = "  " * depth
-        # 权重按 1/N 递降，会出现 0.667 / 0.333 这类值，用 2 位小数显示；
-        # 用 :g 会把 1/3 打成 0.333333，读起来费力。
+        # 权重按 1/2 递降，可能出现 0.5 这类值，用 2 位小数显示；
+        # 用 :g 会把小数打成多位，读起来费力。
         w = f"{node.weight:.2f}".rstrip("0").rstrip(".")
         if node.outcome == "success":
             tag = f"成功 w={w}"
@@ -209,6 +211,8 @@ def _render_locked(tree: "Tree", max_depth: int) -> str:
             out.append(f"{pad}    结果: {node.result}")
         if node.evidence:
             out.append(f"{pad}    证据: {node.evidence}")
+        if node.worker_id:
+            out.append(f"{pad}    由 {node.worker_id} 完成")
         hint = _children_hint(node, nodes)
         if hint:
             out.append(f"{pad}    {hint}")
@@ -315,8 +319,7 @@ def task_text(tree: Tree, goal: str, extra: str = "",
 ## 当前攻击树
 
 每个节点是一次尝试（成功或失败）。`w=` 是这条路还值不值得再试：
-1 表示没试过或试通了。**每失败一次降 1/N，降 N 次归零**，N 是这队的人数
-（3 人的队里一个人说不行只降 1/3，另外两个人还有机会各试一次）。
+1 表示没试过或试通了。**每失败一次降 1/2，失败 2 次归零**。
 归零的节点保留在树上供参考，通常不必再试。行首的 `n...` 是节点 id。
 
 ```
@@ -632,8 +635,7 @@ def _markdown_locked(tree: "Tree", squad: str) -> str:
         f"- 已拿到目标：{len(got)}" + (f"（{'、'.join(got)}）" if got else ""),
         "",
         "每个节点是一次尝试。`w=` 是权重：1 表示没试过或试通了；"
-        "每失败一次降 1/N，降 N 次归零（N = 小队人数，"
-        "即「全队都试过且都不行」才归零）。归零的节点保留但不再推荐。",
+        "每失败一次降 1/2，失败 2 次归零。归零的节点保留但不再推荐。",
         "",
         "## 攻击链",
         "",
