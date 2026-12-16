@@ -476,6 +476,11 @@ export default function App() {
           case 'text':
             appendNote(connSid, String(msg.content ?? ''))
             break
+          case 'message':
+            // 运行期提示（压缩进度 / 工具结果清理 / 上下文溢出等），与 'text' 同样
+            // 落成一条 note。此前没有这个 case，gateway 发来的 MESSAGE 全被静默丢弃。
+            if (msg.content) appendNote(connSid, String(msg.content))
+            break
           case 'status':
             if (msg.phase === 'idle') setRun(connSid, { status: { key: 'status.idle' } })
             break

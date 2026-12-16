@@ -1269,9 +1269,17 @@ body {
 
   function renderTeam(workerId, info, clear) {
     if (clear) {
-      if (teamPanel) { teamPanel.remove(); teamPanel = null; }
-      teamWorkers = {};
-      return;
+      if (!workerId) {
+        if (teamPanel) { teamPanel.remove(); teamPanel = null; }
+        teamWorkers = {};
+        return;
+      }
+      // 单个成员被移除（remove_worker / 销毁小队）：只摘掉这一条，其余成员不动
+      delete teamWorkers[workerId];
+      if (!Object.keys(teamWorkers).length) {
+        if (teamPanel) { teamPanel.remove(); teamPanel = null; }
+        return;
+      }
     }
     if (info) {
       teamWorkers[workerId] = info;

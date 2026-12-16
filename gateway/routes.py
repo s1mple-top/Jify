@@ -839,8 +839,9 @@ async def websocket_endpoint(ws: WebSocket):
         leader = get_leader(session.agent.team_key)
         if leader is not None:
             snap = leader.snapshot()
-            if snap:
-                await ws.send_json({"type": "team_snapshot", "workers": snap})
+            # 空快照也要发：前端是「替换」语义，不发的话断线前残留的面板
+            # （worker 已销毁/已收尾）会一直留在界面上。
+            await ws.send_json({"type": "team_snapshot", "workers": snap})
     except Exception:
         logger.debug("team snapshot failed: %s", session.session_id, exc_info=True)
 

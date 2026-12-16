@@ -1991,6 +1991,14 @@ class TeamLeader:
             t.status = "interrupted"
         if worker:
             worker.shutdown()
+            # 通知前端摘掉该成员：worker 已从 _workers 中移除，本地不清理状态行
+            # 与右栏面板的话，它会一直留在界面上（重连才会被快照覆盖，而快照
+            # 为空时压根不发，见 routes.py）。与 delegate 收尾同一套清理口径。
+            worker._last_info = None
+            engine = get_output_engine()
+            if engine:
+                engine.clear_team_worker(worker_id)
+            _emit_team_update(worker_id, None, clear=True, key=self.team_key)
         # 清掉该 worker 的邮箱游标，避免 worker_id 被复用后读到旧进度
         self.mailbox.forget(worker_id)
         # 小队全员已移除：这块黑板再没有读者，连同记录一起清掉。
