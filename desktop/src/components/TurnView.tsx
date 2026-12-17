@@ -36,7 +36,10 @@ function ToolPart({ part }: { part: Extract<Part, { kind: 'tool' }> }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const result = part.result || ''
+  const args = part.args || ''
   const clipped = result.length > 1200 && !open ? `${result.slice(0, 1200)}\n…` : result
+  const argsClipped = args.length > 400 && !open ? `${args.slice(0, 400)}…` : args
+  const expandable = result.length > 1200 || args.length > 400
 
   return (
     <div className={`tool is-${part.status}`}>
@@ -44,12 +47,15 @@ function ToolPart({ part }: { part: Extract<Part, { kind: 'tool' }> }) {
         <span className="tool-node" aria-hidden />
         <span className="tool-name">{part.name}</span>
         <span className="tool-status">{t(`tool.${part.status}`)}</span>
-        {result.length > 1200 && (
+        {expandable && (
           <button className="tool-more" onClick={() => setOpen((v) => !v)}>
-            {open ? t('tool.collapse') : t('tool.expand', { n: result.length })}
+            {open
+              ? t('tool.collapse')
+              : t('tool.expand', { n: Math.max(result.length, args.length) })}
           </button>
         )}
       </div>
+      {argsClipped && <pre className="tool-args">{argsClipped}</pre>}
       {result && <pre className="tool-result">{clipped}</pre>}
     </div>
   )

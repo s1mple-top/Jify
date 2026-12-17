@@ -51,6 +51,8 @@ export type Part =
       id: string
       name: string
       status: 'running' | 'ok' | 'error'
+      /** 调用参数（JSON 文本预览）：实时流来自 tool_start.args，历史回填来自 tool_calls.arguments */
+      args?: string
       result?: string
     }
 

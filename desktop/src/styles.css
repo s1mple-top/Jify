@@ -1103,6 +1103,23 @@ button {
   color: var(--seal-deep);
 }
 
+/* 调用参数：与结果同样式但更淡，默认折叠在头部下方 */
+.tool-args {
+  margin-top: 6px;
+  padding: 8px 11px;
+  background: var(--well-soft);
+  border: 1px solid var(--rule-soft);
+  border-radius: 7px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-faint);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
 /* unified diff：逐行底色，沿用暖纸色系，绿为青苔、红为朱砂的淡版。
    不使用终端风格的黑底白字，避免与整页纸色割裂。 */
 .diff {
