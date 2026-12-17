@@ -57,8 +57,6 @@ https://github.com/user-attachments/assets/68095fbc-9af2-4019-b8d9-512a754b2d6d
 
 <img width="2856" height="980" alt="image" src="https://github.com/user-attachments/assets/187ccd9d-1831-4f1c-b53a-1cea32750ab1" />
 
-<img width="2746" height="1030" alt="image" src="https://github.com/user-attachments/assets/7450cc75-5e73-4273-9e4d-4d0651e885d0" />
-
 
 ## 安装 / Installation
 
