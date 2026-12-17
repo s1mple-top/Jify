@@ -83,9 +83,12 @@ def _unified_diff(old_content: str, new_content: str, filename: str) -> str:
     )
     diff_lines = list(diff)
 
+    # 文件头（--- a/x / +++ b/x）必须保留：桌面端 diff 卡片靠它显示文件名，
+    # 只发 hunk 的话用户只能看到改动内容、不知道改的是哪个文件。
+    result: list = diff_lines[:2] if len(diff_lines) >= 2 else []
+
     # 解析 hunk header，给每行加上原始/新文件的行号
     hunk_header = re.compile(r'^@@ -(\d+),?(\d*) \+(\d+),?(\d*) @@')
-    result: list = []
     old_lineno = new_lineno = 0
 
     for line in diff_lines[2:]:

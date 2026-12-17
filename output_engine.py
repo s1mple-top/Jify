@@ -1477,14 +1477,16 @@ class OutputEngine:
 
     # Diff
     def output_diff(self, content: str) -> None:
-        lines = content.splitlines()
+        # 文件头两行（--- a/x / +++ b/x）只在桌面端 diff 卡片里当文件名标题用，
+        # CLI 上方已有工具行显示路径，重复展示只会占屏，直接跳过
+        lines = [l for l in content.splitlines()
+                 if not (l.startswith('--- a/') or l.startswith('--- /dev/null')
+                         or l.startswith('+++ b/'))]
         rendered = Text()
         for i, line in enumerate(lines):
             if i > 0:
                 rendered.append("\n")
-            if line.startswith('--- a/') or line.startswith('+++ b/'):
-                rendered.append(line, style="bold cyan")
-            elif line.startswith('@@'):
+            if line.startswith('@@'):
                 rendered.append(line, style="cyan")
             elif line.startswith('-'):
                 rendered.append(line, style="on #3d1515")
