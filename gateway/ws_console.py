@@ -14,6 +14,20 @@ from event_bus import event_bus
 
 # 工具结果回传前端时的截断长度（前端卡片只展示 300 字符）
 _TOOL_RESULT_PREVIEW_CHARS = 4000
+# 工具参数预览的截断长度：write_file 这类参数可能几十 KB，整段塞进 ws 会拖慢前端
+_TOOL_ARGS_PREVIEW_CHARS = 2000
+
+
+def _tool_args_preview(args: Any, args_str: Any) -> str:
+    """工具参数预览（前端卡片展示用）。解析失败时退回模型给的原始参数串。"""
+    if isinstance(args, dict) and args:
+        text = _json.dumps(args, ensure_ascii=False)
+    else:
+        text = str(args_str or "").strip() or "{}"
+    if len(text) > _TOOL_ARGS_PREVIEW_CHARS:
+        text = (text[:_TOOL_ARGS_PREVIEW_CHARS]
+                + f"…（已截断，完整 {len(text)} 字符）")
+    return text
 
 
 class WebSocketConsole(BaseStreamConsumer):
@@ -126,7 +140,8 @@ class WebSocketConsole(BaseStreamConsumer):
                 return None
             return {"type": "text", "content": data_str}
         if ev_type == 'MESSAGE':
-            return {"type": "message", "content": str(ev.data)}
+            return {"type": "message", "content": str(ev.data),
+                    "error": bool(getattr(ev, "error", False))}
         if ev_type == 'ERROR':
             return {"type": "error", "content": str(ev.data)}
         if ev_type == 'team_update':
@@ -176,7 +191,12 @@ class WebSocketConsole(BaseStreamConsumer):
                 block["signature"] = signature
 
     def _prepare_tool_submit(self, tc_id, name, args, args_str, registry):
-        self._send({"type": "tool_start", "tool_name": name, "tool_id": tc_id})
+        msg = {"type": "tool_start", "tool_name": name, "tool_id": tc_id}
+        # 需要审批的工具在审批窗口已经展示过参数，卡片里不再重复一遍
+        tool = registry.get(name) if hasattr(registry, "get") else None
+        if not getattr(tool, "requires_approval", False):
+            msg["args"] = _tool_args_preview(args, args_str)
+        self._send(msg)
 
         def _exec_tool(tid, tname, targs):
             try:

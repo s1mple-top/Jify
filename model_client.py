@@ -651,7 +651,8 @@ def _invoke_abortable(func, kwargs: Dict[str, Any],
 
 def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
            timeout_seq: Optional[List[float]] = None,
-           should_stop: Optional[Callable[[], bool]] = None):
+           should_stop: Optional[Callable[[], bool]] = None,
+           on_retry: Optional[Callable[[int, int, Exception], None]] = None):
     """对可调用对象 func 进行重试，指数退避。
 
     仅对瞬时错误重试（网络、超时、限流、服务端 5xx）。
@@ -667,6 +668,9 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
                      后 5 次 15s 超时。
         should_stop: 返回 True 表示调用方已请求中断。每次尝试前与退避等待期间
                      都会检查，命中即抛 RequestAborted，不再发起下一次请求。
+        on_retry: (attempt, max_attempts, exc)。确认可重试、即将等待重试时回调。
+                  挂起型故障（连接黑洞）最坏要熬 10 次 × 10-15s 才见错误，
+                  没有这条回调，前端全程只能看到「思考中」。
 
     Raises:
         最后一次尝试的异常；should_stop 命中时抛 RequestAborted。
@@ -692,6 +696,11 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
                 raise
             if attempt == max_attempts:
                 raise
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, max_attempts, exc)
+                except Exception:
+                    pass
             if timeout_seq:
                 wait = 0.5 + random.uniform(0, 0.5)  # 固定小抖动，超时本身已足够
             else:
@@ -783,6 +792,8 @@ class OpenAIClient:
         _attempts = len(_timeout_seq)
         # 调用方（AgentLoop）传入中断探针：用户点停止后不再发起下一次重试
         _should_stop = kwargs.pop("should_stop", None)
+        # 每次确认重试时回调调用方（AgentLoop 借此把「正在重试 N/M」提示给前端）
+        _on_retry = kwargs.pop("on_retry", None)
 
         if self._legacy:
             import openai
@@ -795,6 +806,7 @@ class OpenAIClient:
                 max_attempts=_attempts,
                 timeout_seq=_timeout_seq,
                 should_stop=_should_stop,
+                on_retry=_on_retry,
             )
             if extra.get("stream"):
                 # 迭代中若在产出任何内容前中断，用同一组参数重开流
@@ -821,6 +833,7 @@ class OpenAIClient:
                 max_attempts=_attempts,
                 timeout_seq=_timeout_seq,
                 should_stop=_should_stop,
+                on_retry=_on_retry,
             )
             if extra.get("stream"):
                 # 迭代中若在产出任何内容前中断，用同一组参数重开流
@@ -1017,11 +1030,13 @@ class AnthropicClient:
         # 摘要等辅助调用可通过 kwargs 传 retry_timeout_seq 收敛重试（理由同 OpenAIClient）
         _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [10.0] * 5 + [15.0] * 5
         _should_stop = kwargs.pop("should_stop", None)
+        _on_retry = kwargs.pop("on_retry", None)
         raw = _retry(
             lambda timeout: self._client.messages.create(**create_kwargs, extra_body=extra_body, timeout=timeout),
             max_attempts=len(_timeout_seq),
             timeout_seq=_timeout_seq,
             should_stop=_should_stop,
+            on_retry=_on_retry,
         )
 
         if is_stream:

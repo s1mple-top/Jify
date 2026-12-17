@@ -1510,6 +1510,16 @@ class AgentLoop:
         self._resume_messages = messages
         with self._session_id_lock:
             self._session_id = session_id
+        # 旁路摘要回灌：摘要正文只存在于序列里的合成消息（role=user 且以
+        # SUMMARY_HEADER 开头）。不在这里回灌的话，内核重启后恢复会话时
+        # ctx.session_summary 是空的，网关同步给桌面的就是空串 —— 右侧
+        # 摘要栏要等到下一轮对话才重新出现。pending 轮次仍由
+        # _adopt_resume_context 在真正 run 时登记（那时下标已修复）。
+        for m in messages:
+            if m.role == "user" and str(m.content or "").startswith(SUMMARY_HEADER):
+                self.ctx.adopt_resume(
+                    self._strip_summary_wrappers(str(m.content or "")))
+                break
         return messages
 
     def _repair_dangling_tool_calls(self) -> None:
@@ -2411,6 +2421,9 @@ class AgentLoop:
                 # 上层仍判「任务运行中」，切模型/新提问一律被拒。
                 # 关闭该能力时传 None，走同步调用，Ctrl+C 可直接掐断 socket。
                 should_stop=(lambda: self._interrupt_requested) if self._abortable_request else None,
+                # 连接类故障重试期间（挂起型最坏 10 次 × 10-15s ≈ 数分钟）
+                # 前端只有「思考中」。首次重试即提示，让等待可理解。
+                on_retry=self._on_model_retry,
             )
             try:
                 response = self.model_client.chat(**chat_kwargs)
@@ -2804,7 +2817,22 @@ class AgentLoop:
             lines.append(f"[工具调用] {name}")
         return "\n".join(lines)
 
-    def _notify(self, message: str) -> None:
+    def _on_model_retry(self, attempt: int, max_attempts: int, exc: Exception) -> None:
+        """chat() 层重试回调：首次可重试失败时给前端一条提示。
+
+        只报第一次（后续重试不刷屏）：一条「连接失败，正在重试」已足以解释
+        为什么状态停在「思考中」。CLI 走 console.notify 直接打印，
+        桌面端走 event_bus MESSAGE → note 一条，两端同一入口 _notify。
+        """
+        if attempt > 1:
+            return
+        reason = str(exc) or type(exc).__name__
+        reason = reason.splitlines()[0][:120]
+        self._notify(
+            f"模型调用失败（{reason}），正在重试（最多 {max_attempts} 次，"
+            f"每次超时 10-15s）。期间请勿重复发送。", error=True)
+
+    def _notify(self, message: str, error: bool = False) -> None:
         """运行期进度提示（压缩等同步长耗时操作）。
 
         走 console.notify 而非直接 event_bus：CLI 在 run 期间没有 event_bus
@@ -2814,11 +2842,11 @@ class AgentLoop:
         console = getattr(self, "_console", None)
         if console is not None and hasattr(console, "notify"):
             try:
-                console.notify(message)
+                console.notify(message, error=error)
                 return
             except Exception:
                 pass
-        event_bus.put(UIEvent("MESSAGE", message))
+        event_bus.put(UIEvent("MESSAGE", message, error=error))
 
     # 后台完成事件单条输出尾部预算：事件是「通知」不是「结果搬运」，
     # 全文留在日志文件里，模型需要时用 read_file/exec cat 取。

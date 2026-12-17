@@ -247,10 +247,11 @@ class CLIConsole(BaseStreamConsumer):
             Text(f"⚠ {message}", style=JifyTheme.RED, no_wrap=False)
         )
 
-    def notify(self, message: str) -> None:
+    def notify(self, message: str, error: bool = False) -> None:
         """运行期提示直接打印：CLI 在 run 期间没有 event_bus 消费者，
         走事件总线会积压到下一轮流开始才显示（压缩进度/溢出提示等同理）。"""
-        self._output.queue_output(Text(message, style=JifyTheme.SUBTLE))
+        style = JifyTheme.RED if error else JifyTheme.SUBTLE
+        self._output.queue_output(Text(message, style=style))
 
     def _handle_stream_error(self, e: Exception, interrupt_event=None) -> None:
         error_msg = str(e)

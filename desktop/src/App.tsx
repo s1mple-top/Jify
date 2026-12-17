@@ -201,7 +201,7 @@ export default function App() {
         if (idx >= 0) {
           parts[idx] = { ...(parts[idx] as Extract<Part, { kind: 'tool' }>), ...patch } as Part
         } else {
-          parts.push({ kind: 'tool', id, name: patch.name || 'tool', status: 'running' } as Part)
+          parts.push({ kind: 'tool', id, name: patch.name || 'tool', status: 'running', ...patch } as Part)
         }
         return { ...turn, parts }
       })
@@ -288,40 +288,40 @@ export default function App() {
   // 因此从短回答过渡到长回答是连续的，不会跳变。
 
   const ANSWER_HEAD_INSET = 14 // 首行与窗口顶边留一点呼吸，贴边太挤
+  const FOLLOW_RESTORE_EPS = 8 // 用户滚回跟随目标位置这个距离内就恢复跟随
+
+  /** 跟随模式下 StreamView 的滚动目标：有正文锚点时对齐首行，否则贴底。 */
+  const followTarget = useCallback((el: HTMLDivElement) => {
+    const max = el.scrollHeight - el.clientHeight
+    const head = el.querySelector<HTMLElement>('[data-anchor="1"]')
+    if (!head) return max
+    const headTop = el.scrollTop + head.getBoundingClientRect().top - el.getBoundingClientRect().top
+    return Math.max(0, Math.min(headTop - ANSWER_HEAD_INSET, max))
+  }, [])
 
   const pinToAnswerHead = useCallback((el: HTMLDivElement) => {
-    const head = el.querySelector<HTMLElement>('[data-anchor="1"]')
-    const max = el.scrollHeight - el.clientHeight
-    if (!head) {
-      el.scrollTop = max
-      return
-    }
-    const headTop = el.scrollTop + head.getBoundingClientRect().top - el.getBoundingClientRect().top
-    el.scrollTop = Math.max(0, Math.min(headTop - ANSWER_HEAD_INSET, max))
-  }, [])
+    el.scrollTop = followTarget(el)
+  }, [followTarget])
 
   useEffect(() => {
     const el = streamRef.current
     if (!el) return
-    // 用户一旦滚动就交还控制权：滚轮、翻页键、拖滚动条都算，直到下次发送才重新接管
-    const release = () => {
-      pinnedRef.current = false
-    }
+    // 用户滚动就交还控制权（滚轮、翻页键、拖滚动条都走 scroll 事件）。
+    // 但滚回跟随目标位置（贴底时就是最底部，正文锚点时是首行）要重新接管，
+    // 否则上滑看历史 thinking 后就再也回不到跟随状态，直到下次发送。
     const onScroll = () => {
-      if (Math.abs(el.scrollTop - lastSetRef.current) > 6) release()
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) release()
+      if (Math.abs(el.scrollTop - followTarget(el)) <= FOLLOW_RESTORE_EPS) {
+        pinnedRef.current = true
+        lastSetRef.current = el.scrollTop
+        return
+      }
+      if (Math.abs(el.scrollTop - lastSetRef.current) > 6) pinnedRef.current = false
     }
     el.addEventListener('scroll', onScroll, { passive: true })
-    el.addEventListener('wheel', release, { passive: true })
-    el.addEventListener('keydown', onKey)
     return () => {
       el.removeEventListener('scroll', onScroll)
-      el.removeEventListener('wheel', release)
-      el.removeEventListener('keydown', onKey)
     }
-  }, [boot])
+  }, [boot, followTarget, FOLLOW_RESTORE_EPS])
 
   // 流式期间逐帧跟随：文本几十毫秒一批到达，靠 React 渲染时机去定位会漏帧，
   // 每帧同步一次位置最稳（一帧几次布局读取，可忽略）。
@@ -330,8 +330,10 @@ export default function App() {
     if (!el || !busy) return
     let raf = 0
     const tick = () => {
-      if (pinnedRef.current) pinToAnswerHead(el)
-      lastSetRef.current = el.scrollTop
+      if (pinnedRef.current) {
+        pinToAnswerHead(el)
+        lastSetRef.current = el.scrollTop
+      }
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
@@ -415,7 +417,11 @@ export default function App() {
               busy: true,
               status: { key: 'status.tool', vars: { name: String(msg.tool_name) } },
             })
-            upsertTool(connSid, msg.tool_id, { name: msg.tool_name, status: 'running' })
+            upsertTool(connSid, msg.tool_id, {
+              name: msg.tool_name,
+              status: 'running',
+              args: String(msg.args ?? ''),
+            })
             break
           case 'tool_result':
             upsertTool(connSid, msg.tool_id, { status: 'ok', result: String(msg.result ?? '') })
@@ -479,7 +485,7 @@ export default function App() {
           case 'message':
             // 运行期提示（压缩进度 / 工具结果清理 / 上下文溢出等），与 'text' 同样
             // 落成一条 note。此前没有这个 case，gateway 发来的 MESSAGE 全被静默丢弃。
-            if (msg.content) appendNote(connSid, String(msg.content))
+            if (msg.content) appendNote(connSid, String(msg.content), Boolean(msg.error))
             break
           case 'status':
             if (msg.phase === 'idle') setRun(connSid, { status: { key: 'status.idle' } })
@@ -586,6 +592,7 @@ export default function App() {
                 kind: 'tool',
                 id,
                 name: tc.function?.name || 'tool',
+                args: tc.function?.arguments || '',
                 // 没有结果说明这一轮被中断，调用没跑完，按失败呈现而不是伪装成完成
                 status: hit ? (hit.isError ? 'error' : 'ok') : 'error',
                 result: hit?.content || '',

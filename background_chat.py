@@ -84,7 +84,7 @@ class HeadlessConsole(BaseStreamConsumer):
     def drain_events(self) -> None:
         pass
 
-    def notify(self, message: str) -> None:
+    def notify(self, message: str, error: bool = False) -> None:
         pass
 
     def report_api_error(self, message: str) -> None:

@@ -306,14 +306,15 @@ class BaseStreamConsumer:
     def _stall_timeout(self) -> Optional[float]:
         return None
 
-    def notify(self, message: str) -> None:
+    def notify(self, message: str, error: bool = False) -> None:
         """运行期进度/状态提示（压缩等同步长耗时操作）。
 
         默认走 event_bus（WebUI 有常驻 drain_loop，实时可见）；CLI 运行期
         没有 event_bus 消费者（chat() 起始即 stop_p2p_listener），需覆写为
         直接打印，否则提示会积压到下一轮流开始才批量刷出，用户全程看不到。
+        error=True 时前端按错误样式（红色）呈现。
         """
-        event_bus.put(UIEvent("MESSAGE", message))
+        event_bus.put(UIEvent("MESSAGE", message, error=error))
 
     def _first_chunk_stall_timeout(self) -> Optional[float]:
         """首 chunk 前的宽限阈值（服务端 prefill 阶段）。None = 与 stall 一致。"""

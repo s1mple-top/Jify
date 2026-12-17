@@ -11,6 +11,8 @@ class UIEvent:
     type: str
     data: Any = None
     think: Optional[bool] = False
+    # MESSAGE 类提示是否按错误呈现（前端红色 note）；默认普通提示
+    error: bool = False
     # 投递该事件所属的 team 会话 key。空表示「不属于任何会话」，谁都可以消费。
     # 由 _EventBus.put 按当前 ContextVar 自动填充，投递点无需逐个改。
     session: str = ""
