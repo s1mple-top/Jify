@@ -2,8 +2,10 @@
 """
 HookManager — Hook 注册中心（单例）
 
-支持的 8 个 Hook 点：
+支持的 10 个 Hook 点：
 
+    session_start         → 会话开始（新建 / 恢复）
+    session_end           → 会话结束（退出 / 淘汰 / 删除 / 清空）
     before_prompt_build   → system prompt 构建前
     after_prompt_build    → messages 组装完毕
     llm_input             → 每轮迭代发送给模型前
@@ -21,6 +23,8 @@ from event_bus import event_bus, UIEvent
 
 # 合法的 hook 点名称集合
 _VALID_HOOK_POINTS = frozenset({
+    "session_start",
+    "session_end",
     "before_prompt_build",
     "after_prompt_build",
     "llm_input",
@@ -133,3 +137,22 @@ class HookManager:
 
 # 全局单例
 hook_manager = HookManager()
+
+
+def trigger_session_start(session_id, source: str, resumed: bool = False) -> None:
+    """触发 session_start。source: 'cli' / 'gateway'；resumed 表示从历史会话恢复。"""
+    hook_manager.trigger("session_start", {
+        "session_id": session_id,
+        "source": source,
+        "resumed": resumed,
+    })
+
+
+def trigger_session_end(session_id, messages, source: str, reason: str) -> None:
+    """触发 session_end。messages 为会话结束时的消息序列（供插件做提炼 / 留存）。"""
+    hook_manager.trigger("session_end", {
+        "session_id": session_id,
+        "messages": messages,
+        "source": source,
+        "reason": reason,
+    })
