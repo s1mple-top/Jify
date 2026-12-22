@@ -178,6 +178,12 @@ class OpenAIStreamAdapter(_RetryableStreamMixin):
                 yield from self._iter_once()
                 return
             except Exception as exc:
+                if self._closed:
+                    # close() 是在 UI 线程里对读线程正用着的 socket 做
+                    # shutdown；读线程随即抛 BrokenPipe/EBADF 等连接类异常。
+                    # 这是中断的副产物，不是 API 故障：统一转成 RequestAborted，
+                    # 让上层按用户中断静默收尾。
+                    raise RequestAborted("流已被用户中断") from exc
                 if not self._reopen_stream(exc):
                     raise
 
@@ -307,6 +313,10 @@ class AnthropicStreamAdapter(_RetryableStreamMixin):
                 yield from self._iter_once()
                 return
             except Exception as exc:
+                if self._closed:
+                    # 同 OpenAIStreamAdapter：close() 掐断 socket 引起的读异常
+                    # 属于用户中断的副产物，不能当作 API 故障上报。
+                    raise RequestAborted("流已被用户中断") from exc
                 if not self._reopen_stream(exc):
                     raise
 
@@ -377,7 +387,12 @@ class AnthropicStreamAdapter(_RetryableStreamMixin):
                 if usage is not None:
                     get = (usage.get if isinstance(usage, dict)
                            else lambda k, d=0: getattr(usage, k, d))
-                    sc.input_tokens = int(get("input_tokens", 0) or 0)
+                    # Anthropic 口径的 input_tokens 不含缓存命中/写入的部分，
+                    # 必须把 cache_read / cache_creation 加回来才是本次发送的
+                    # 全部输入（否则命中前缀缓存后锚点只剩几十 token）。
+                    sc.input_tokens = (int(get("input_tokens", 0) or 0)
+                                       + int(get("cache_read_input_tokens", 0) or 0)
+                                       + int(get("cache_creation_input_tokens", 0) or 0))
                     sc.output_tokens = int(get("output_tokens", 0) or 0)
 
             self._mark_emitted(sc)
@@ -664,12 +679,12 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
         backoff_base: 退避底数，等待时间 = backoff_base ** (attempt-1) 秒。
                       当传入 timeout_seq 时此参数无效，改为固定小抖动。
         timeout_seq: 每次尝试的 HTTP 超时（秒），长度应等于 max_attempts。
-                     例如 [10,10,10,10,10,15,15,15,15,15] 表示前 5 次 10s 超时、
-                     后 5 次 15s 超时。
+                     例如 [20,20,20,20,20,30,30,30,30,30] 表示前 5 次 20s 超时、
+                     后 5 次 30s 超时。
         should_stop: 返回 True 表示调用方已请求中断。每次尝试前与退避等待期间
                      都会检查，命中即抛 RequestAborted，不再发起下一次请求。
         on_retry: (attempt, max_attempts, exc)。确认可重试、即将等待重试时回调。
-                  挂起型故障（连接黑洞）最坏要熬 10 次 × 10-15s 才见错误，
+                  挂起型故障（连接黑洞）最坏要熬 10 次 × 20-30s 才见错误，
                   没有这条回调，前端全程只能看到「思考中」。
 
     Raises:
@@ -787,8 +802,8 @@ class OpenAIClient:
                 extra[k] = kwargs[k]
 
         # 摘要等辅助调用可通过 kwargs 传 retry_timeout_seq 收敛重试（有规则兜底，
-        # 快速失败优于 10 次 × 10-15s 的长重试阻塞）
-        _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [10.0] * 5 + [15.0] * 5
+        # 快速失败优于 10 次 × 20-30s 的长重试阻塞）
+        _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [20.0] * 5 + [30.0] * 5
         _attempts = len(_timeout_seq)
         # 调用方（AgentLoop）传入中断探针：用户点停止后不再发起下一次重试
         _should_stop = kwargs.pop("should_stop", None)
@@ -1028,7 +1043,7 @@ class AnthropicClient:
         # 否则 reasoning_effort 等扩展字段会被当作 create() 的非法关键字参数。
 
         # 摘要等辅助调用可通过 kwargs 传 retry_timeout_seq 收敛重试（理由同 OpenAIClient）
-        _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [10.0] * 5 + [15.0] * 5
+        _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [20.0] * 5 + [30.0] * 5
         _should_stop = kwargs.pop("should_stop", None)
         _on_retry = kwargs.pop("on_retry", None)
         raw = _retry(
@@ -1452,7 +1467,10 @@ def _anthropic_raw_to_unified(raw) -> UnifiedResponse:
     resp.thinking_blocks = thinking_blocks
     usage = getattr(raw, "usage", None)
     if usage is not None:
-        resp.input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        # 同流式口径：input_tokens 不含缓存命中/写入，需加回缓存字段
+        resp.input_tokens = (int(getattr(usage, "input_tokens", 0) or 0)
+                             + int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+                             + int(getattr(usage, "cache_creation_input_tokens", 0) or 0))
         resp.output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
     return resp
 

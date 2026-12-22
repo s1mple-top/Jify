@@ -444,7 +444,7 @@ EFFORT_LEVELS = ("", "none", "low", "medium", "high")
 
 # 档位 → 各模型族实际接受的 wire 值。表中没有的族/档位一律不注入参数：
 # 宁可该模型上档位不生效，也不要发出会被远端 400 的字段。
-# 取值依据：各厂商官方文档（DeepSeek/百炼/智谱/Kimi）与 Claude Code、Codex 的请求构造，
+# 取值依据：各厂商官方文档（DeepSeek/百炼/智谱/Kimi），并对照 Claude Code、Codex 实际发出的请求做交叉验证，
 # 并用真实 key 逐个档位实测过（非法取值返回 400/422 的模型按允许列表收敛）。
 _EFFORT_WIRE = {
     # 官方映射：medium→high、xhigh→high、minimal→low、max/ultra→max，原样传均被接受
@@ -631,9 +631,7 @@ def _merge_extra_body(config: "AgentConfig", apply_effort: bool = True) -> Tuple
 
 
 def _is_effort_rejected_error(exc: Exception) -> bool:
-    """判断 4xx 是否由思考强度参数不被模型/网关接受引起（同 Claude Code 的降级判据）。
-
-    实测各家的参数校验状态码不统一：有的 400（glm/kimi/mimo/MiniMax），
+    """实测各家的参数校验状态码不统一：有的 400（glm/kimi/mimo/MiniMax），
     有的 422（DeepSeek 反序列化校验），故两者都认。
     """
     status = getattr(exc, "status_code", None)
@@ -1125,10 +1123,20 @@ class AgentLoop:
             raise
 
         if not ok:
-            result["reason"] = (
-                "压缩失败：压缩请求本身超出模型窗口，或摘要模型无返回。"
-                + ("" if force else "可使用 /compact force 允许丢弃最旧内容后重试")
-            )
+            # 只有「确实超窗」才提示 force：网络 / 限流 / 模型空返回这类失败与
+            # 输入体积无关，丢历史换不回摘要，提示 force 只会诱导用户白丢内容。
+            exc = getattr(self._summary_exc_tls, "exc", None)
+            overflow = exc is not None and self._looks_like_context_overflow(
+                exc, getattr(self._summary_exc_tls, "tokens", 0),
+                self._active_context_window())
+            if overflow:
+                result["reason"] = "压缩失败：压缩请求本身超出模型窗口。"
+                if not force:
+                    result["reason"] += "可使用 /compact force 允许丢弃最旧内容后重试"
+            elif exc is not None:
+                result["reason"] = f"压缩失败：摘要模型调用异常（{exc}）"
+            else:
+                result["reason"] = "压缩失败：摘要模型无返回。"
             return result
 
         # 上下文已被整体改写，紧急阶梯的「已做过」标记作废：下一轮若再溢出，
@@ -1683,6 +1691,11 @@ class AgentLoop:
 
         # append-only：历史不再重格式化，用户消息作为真实 message 追加到序列末尾
         self.messages.append(Message(role="user", content=user_message))
+        # 启动跨轮动画（秒数在 _call_model / _execute_tools 期间不再冻结）。
+        # 放在旁路落库之前：_persist_stream 首次调用要懒初始化 SQLite 存储，
+        # 历史库可能借此扫全表判断待迁移行（可达近 1 秒），先点亮状态栏再落库。
+        if hasattr(console, 'start_round'):
+            console.start_round()
         # 旁路落库：写入即持久（P0），stream id 挂在消息上供折叠标记
         self.messages[-1]._stream_id = self._persist_stream("user", user_message)
 
@@ -1702,9 +1715,6 @@ class AgentLoop:
 
         # 注册工具 schema（供模型参考）
         # tool_schemas = self._get_tool_schemas()
-        # 启动跨轮动画（秒数在 _call_model / _execute_tools 期间不再冻结）
-        if hasattr(console, 'start_round'):
-            console.start_round()
         # 主循环
         is_interrupted = False
         final_msg = ""
@@ -1715,6 +1725,16 @@ class AgentLoop:
         # 限制 Loop 轮数
         while self.iteration_count < self.config.max_iterations:
             if self._interrupt_requested:
+                break
+            # 审批选「中断」：立刻退出循环，不再发起下一轮模型请求。
+            # 原先只在模型流结束后检查（下面那个 break_requested 分支），
+            # 导致选完 break 后还要白等一整次请求才显示中断。
+            from tools.approval import break_requested
+            if break_requested.is_set():
+                break_requested.clear()
+                self._notify("[审批] 用户终止当前任务。")
+                # 审批打断不设 is_interrupted，避免产生 TaskCheckpoint 快照
+                final_msg = "任务已被用户中断 (break)。"
                 break
 
             self.iteration_count += 1
@@ -2421,14 +2441,14 @@ class AgentLoop:
                 # 上层仍判「任务运行中」，切模型/新提问一律被拒。
                 # 关闭该能力时传 None，走同步调用，Ctrl+C 可直接掐断 socket。
                 should_stop=(lambda: self._interrupt_requested) if self._abortable_request else None,
-                # 连接类故障重试期间（挂起型最坏 10 次 × 10-15s ≈ 数分钟）
+                # 连接类故障重试期间（挂起型最坏 10 次 × 20-30s ≈ 数分钟）
                 # 前端只有「思考中」。首次重试即提示，让等待可理解。
                 on_retry=self._on_model_retry,
             )
             try:
                 response = self.model_client.chat(**chat_kwargs)
             except Exception as e:
-                # 模型/网关不认思考强度相关字段时降级重试一次（同 Claude Code 的做法），
+                # 模型/网关不认思考强度相关字段时降级重试一次，
                 # 并记住该模型，后续请求不再注入。远程 API 不会因此把对话打断。
                 if not (effort_injected and _is_effort_rejected_error(e)):
                     raise
@@ -2830,7 +2850,7 @@ class AgentLoop:
         reason = reason.splitlines()[0][:120]
         self._notify(
             f"模型调用失败（{reason}），正在重试（最多 {max_attempts} 次，"
-            f"每次超时 10-15s）。期间请勿重复发送。", error=True)
+            f"每次超时 20-30s）。期间请勿重复发送。", error=True)
 
     def _notify(self, message: str, error: bool = False) -> None:
         """运行期进度提示（压缩等同步长耗时操作）。

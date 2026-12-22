@@ -184,6 +184,14 @@ class StreamStore:
         except sqlite3.OperationalError:
             return
 
+        # 部分索引：只收录待迁移行（content_bi IS NULL）。没有它时下面的待迁移
+        # 查询在十万行级别的历史库上要扫全表（可达近 1 秒），而每次进程启动
+        # 首次建 StreamStore 都会跑一遍；迁移完成后索引为空，查询近乎零成本。
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_stream_bi_pending
+            ON stream(id) WHERE content_bi IS NULL
+        """)
+
         # 回填派生列（老库行 content_bi 为 NULL；新库无行，此段为空操作）
         pending = conn.execute(
             "SELECT id, content_fts FROM stream WHERE content_bi IS NULL"
