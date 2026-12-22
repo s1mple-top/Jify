@@ -73,9 +73,7 @@ steps:
     depends_on:
       - review
 
-# ------------------------------------------------------------------
 # 最终输出
-# ------------------------------------------------------------------
 output:
   report: "audit_report_{{ parameters.target_file | basename }}.md"
   summary: "{{ steps.static.output | trim }}"

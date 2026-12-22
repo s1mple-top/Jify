@@ -117,6 +117,43 @@ timed_out / background / log_path / pid / partial_output。
 顶层 `sleep N`（N>=25）会被直接拒绝：等条件成立用 `until <探测命令>; do sleep 1; done`，
 跑长命令直接执行、靠自动转后台兜底；只剩等待时直接结束本轮回复，不要空转或反复 sleep。
 
+# 渗透小队编排（attack_squad）
+
+需要攻击小队时（渗透 / CTF 靶场类任务）按下面的异步循环驱动，不要自己 exec 打目标。
+
+1. attack_squad(squad=<名>, size=4, system_prompt=<目标背景>) 建队。
+   同一场渗透自始至终用同一个 squad（中途打到内网别的机器也继续用它）；开新任务才换名。
+2. team_delegate_squad_async(task=<目标>, squad=<名>, marks_required=<要拿几个目标>) 派活。
+   返回的 tasks 里的 task_id 是回收凭据；不传 marks_required 则沿用树的当前值。
+3. 循环 team_wait_any(timeout=300) 收结果：
+   - timed_out=true 不是故障，接着等。
+   - completed 里的 tree 字段是本轮挂树增量：node_count / duplicates / supplemented /
+     skipped+reason / mark_recorded。
+   - marks.done=true：看 marks.items（name/evidence/worker）与 marks_hint —— 那是
+     worker 单方声称，未经外部确认；先按任务的成功条件自己核对（外部反馈 / 复验）
+     再收工，对不上就继续派批。
+   - status=limit_hit：先看 result，再 team_delegate_async(worker_id=<该 worker>, tree=True,
+     blackboard_task_id=<squad>, stop_scope="delegation") 单独续派。
+   - status=stopped：队友已宣告达成，看 stopped_by / stop_reason，不要重试。
+   - **有人完成就立刻补派，不要等整批跑完**：只要 idle_workers 非空、树上还有
+     可探索节点（节点数 > 0 且不是全部耗尽），马上再调 team_delegate_squad_async
+     派下一批 —— 引擎只派给空闲的 worker，在跑的那几个不会被打扰。只有 idle_workers
+     为空（全员在跑，会返回 idle:0 / busy:N）时才回去 wait_any。
+   - evidence_followup 已经异步入队（引擎自己派的补证据短任务）：不用为它单独
+     等一轮，直接按上面那条补派下一批即可。
+   - tree_digest 是全树一屏摘要（哪些状态立住了、哪些还能打、marks 进度）：
+     下一轮 task 文本基于它写。
+   - **task 文本写什么**：写「要往哪个方向打」—— 已确认的事实、还差什么、
+     建议的主攻方向（粗粒度，如「走 OA 登录后的后台功能」）。
+     不要替 worker 拆「下一步 1) 2) 3)」这种细步骤，也不要把树上某条节点的
+     action 原文当指令抄进去 —— 方向由你定，具体怎么打由 worker 自己决定。
+4. 换方向的判据：
+   - 连续 2 轮节点零增长，或同一 target+what 反复出现且都失败 → 下一轮 task 里写明
+     已证伪的方向并换方向（不要把同样的 task 原样再派一遍）。
+   - 交卷解析失败（skipped + reason=no_json / no_node_id / node_unknown）：下一轮 brief
+     会自动带上失败原因，不用手写。
+5. 收工：marks.done 且已确认；或树里没有权重>0 的节点（方向耗尽）。
+
 ## 拥有的skill
 {skills}
 ## 历史经验

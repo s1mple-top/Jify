@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from tools.registry import register_tool
+from tools.registry import register_tool, _subagent_whitelist
 from tools.builtin.allowlist import check_allowlist, is_file_modifying
 from tools.call_context import register_killer, is_cancelled
 
@@ -240,7 +240,13 @@ def _read_log(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
         "{background:true, log_path, pid} plus whatever output was already produced. "
         "In that case DO NOT re-run the same command and do not poll in a loop — "
         "you will be notified automatically when it finishes. Continue with other work "
-        "meanwhile, or `cat <log_path>` if you need progress early."
+        "meanwhile, or `cat <log_path>` if you need progress early. "
+        "In the local system the command runs under an exec timeout: "
+        "normally on timeout you get {background:true, log_path, pid} and the command keeps "
+        "running (you will be notified when it finishes; do not poll). "
+        "If instead you get {timed_out:true, error, timeout_sec}, the command was killed "
+        "at the timeout — in that case shrink the scope or pass a larger `timeout` "
+        "explicitly; do not re-run the identical command."
     ),
     parameters={
         "type": "object",
@@ -385,6 +391,11 @@ def exec_tool(command: str, workdir: Optional[str] = None,
     register_killer(f"exec(pgid={pgid})", _kill_group)
 
     soft = min(float(timeout), float(HARD_TIMEOUT)) if timeout else float(DEFAULT_TIMEOUT)
+    # subagent / team 模式超时直接杀（见下方分支）：默认给到硬超时上限（600s），
+    # 与主 Agent 模式转后台后的可用时长一致，不凭空砍成 30s。模型显式传
+    # timeout 时仍以它为准（封顶 HARD_TIMEOUT）。
+    if not timeout and _subagent_whitelist.get() is not None:
+        soft = float(HARD_TIMEOUT)
     try:
         proc.wait(timeout=soft)
         timed_out = False
@@ -426,6 +437,24 @@ def exec_tool(command: str, workdir: Optional[str] = None,
 
         output = output.strip()
         return output or f"(exit {proc.returncode})"
+
+    # subagent / team 模式直接杀掉：它们的执行循环是同步的（没有「后台命令完成
+    # 自动唤醒」的回注通道，SubagentRunner 也不消费后台事件），转后台只会留下
+    # 没人管的孤儿进程——输出读不到、模型继续往下跑、最后被硬超时砍掉，整轮白费。
+    if _subagent_whitelist.get() is not None:
+        _kill_group()
+        partial = _read_log(log_path)[:MAX_OUTPUT_BYTES].strip()
+        payload = {
+            "error": (
+                f"命令执行超时（{soft:g}s），已终止。"
+                "请缩小范围或显式传更小的 timeout 重试，不要原样重跑同一条命令。"
+            ),
+            "timed_out": True,
+            "timeout_sec": soft,
+        }
+        if partial:
+            payload["partial_output"] = partial
+        return json.dumps(payload, ensure_ascii=False)
 
     # 软超时：不杀进程，转后台
     # 已产出的输出立刻回传（此前这段数据被丢弃，模型只能看到「超时」然后重跑）。

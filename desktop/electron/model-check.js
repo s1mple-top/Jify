@@ -136,13 +136,13 @@ async function main() {
   await waitFor("document.querySelector('.model-select')", 20_000, 'model select')
   await sleep(400)
 
-  // ---- 启动即建连：默认空对话 ----
+  // 启动即建连：默认空对话
   const boot0 = await modelState()
   check('启动即建连（已有一个活动会话）', boot0.activeSessions === 1, `activeSessions=${boot0.activeSessions}`)
   check('模型下拉已填充', boot0.options.length >= 2, boot0.options.join(','))
   check('模型下拉可用', boot0.disabled === false, `disabled=${boot0.disabled}`)
 
-  // ---- 思考强度选择器：默认档位 + 可切换 ----
+  // 思考强度选择器：默认档位 + 可切换
   const effort0 = await effortState()
   check('思考强度下拉存在', effort0.exists)
   check(
@@ -155,13 +155,13 @@ async function main() {
   await sleep(200)
   check('选择栏显示已选强度', (await effortState()).value === 'high', (await effortState()).value)
 
-  // ---- 空对话直接选模型，应立刻作用于本会话 ----
+  // 空对话直接选模型，应立刻作用于本会话
   check('空对话能选中第二个模型', await pickModel('beta-model'))
   await sleep(300)
   const picked = await modelState()
   check('选择栏显示已选模型', picked.value === 'beta-model', picked.value)
 
-  // ---- 发第一条消息，会话应当用选中的模型 ----
+  // 发第一条消息，会话应当用选中的模型
   await sendPrompt('空状态选的模型要生效')
   check('消息已提交', await waitFor("document.querySelector('.btn-stop') || document.querySelector('.prose')", 40_000, 'sent'))
   await waitFor("document.querySelector('.prose')", 40_000, 'reply')
@@ -174,7 +174,7 @@ async function main() {
     `收到 ${JSON.stringify(seen)}，期望 beta-model`,
   )
 
-  // ---- 建连后仍能切模型 ----
+  // 建连后仍能切模型
   check('有会话后能切回第一个模型', await pickModel('alpha-model'))
   await sleep(500)
   const after = await modelState()

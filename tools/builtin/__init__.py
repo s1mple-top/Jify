@@ -15,7 +15,7 @@ from tools.builtin.skill_experience import skill_experience_add
 from tools.builtin.vuln_verify import vuln_verify
 # from tools.builtin.workflow_tool import run_workflow # workflow 暂时摒弃
 from tools.builtin.subagent import subagent_run
-from tools.builtin.team_tools import team_delegate, team_broadcast, team_delegate_parallel, team_status, team_collect, team_add_worker, team_remove_worker, team_assign_squad, team_leave_squad, team_disband_squad, team_message, team_post, team_wait, team_delegate_async, team_wait_any, team_read, pivot_register
+from tools.builtin.team_tools import team_delegate, team_broadcast, team_delegate_parallel, team_status, team_collect, team_add_worker, team_remove_worker, team_assign_squad, team_leave_squad, team_disband_squad, team_message, team_post, team_wait, team_delegate_async, team_wait_any, team_read, pivot_register, attack_tree_reset_failures
 # 建队入口：拉起渗透小队（建人 + 开树），不含推进逻辑；攻击树由
 # team_broadcast(tree=True) 驱动。
 from tools.builtin.attack_squad_tool import attack_squad, attack_squad_destroy

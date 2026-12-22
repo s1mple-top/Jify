@@ -120,7 +120,7 @@ async function main() {
   )
   check('启动无页面错误', logs.length === 0, logs.join(' | '))
 
-  // ---- A. 交互中切走，连接保活 ----
+  // A. 交互中切走，连接保活
   await clickNew()
   await sleep(200)
   await sendPrompt(ASK_A)
@@ -155,7 +155,7 @@ async function main() {
   )
   check('后台跑完后自动断开（working 点消失）', doneDetached)
 
-  // ---- B. 切回已收尾的会话 ----
+  // B. 切回已收尾的会话
   check('侧栏找到已切走的会话', await clickSession('慢速测试甲'))
   await waitFor("document.querySelectorAll('.prose').length > 0", 10_000, 'restore prose')
   await sleep(500)
@@ -164,7 +164,7 @@ async function main() {
   check('切回还原出完整回答', fullA, `len=${restored.prose.length}`)
   check('切回后状态为空闲', restored.busy === false)
 
-  // ---- C. 交互中切走再立刻切回，复用连接继续上屏 ----
+  // C. 交互中切走再立刻切回，复用连接继续上屏
   // 注意：标题只在会话首条消息时生成，所以始终按 A 的标题定位
   await sendPrompt(ASK_B)
   check('C 进入流式', await waitFor("document.querySelector('.btn-stop')", 20_000, 'streaming C'))
@@ -191,7 +191,7 @@ async function main() {
     await waitFor("!(document.querySelector('.btn-stop'))", 40_000, 'C finished'),
   )
 
-  // ---- D. 空闲时切走直接断连，再切回从 DB 恢复 ----
+  // D. 空闲时切走直接断连，再切回从 DB 恢复
   await sleep(400)
   const beforeLeaveD = await probe()
   const segBeforeD = (beforeLeaveD.prose.match(/第 \d+ 段/g) || []).length
@@ -214,7 +214,7 @@ async function main() {
     `${segBeforeD} -> ${segRestoredD}`,
   )
 
-  // ---- E. 后台弹审批：红点提示，切回能点，放行后跑完 ----
+  // E. 后台弹审批：红点提示，切回能点，放行后跑完
   await sendPrompt('审批测试：这条会调用需要审批的写文件工具')
   check('E 审批面板在前台弹出', await waitFor("document.querySelector('.btn-approve')", 20_000, 'E seal'))
   await clickNew() // 带着未处理的审批切走
@@ -240,7 +240,7 @@ async function main() {
   )
   check('E 收尾后不再有等审批标记', (await probe()).sessions.every((s) => !s.waiting))
 
-  // ---- F. 连点「新对话」不应堆出一串空会话 ----
+  // F. 连点「新对话」不应堆出一串空会话
   // 前置：前台是 E 那个有内容的会话
   await clickSession('审批测试')
   await sleep(600)

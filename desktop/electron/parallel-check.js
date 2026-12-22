@@ -126,7 +126,7 @@ async function main() {
   const bootErr = await js("document.querySelector('.boot-error pre')?.textContent || ''")
   check('后端启动无错误', !bootErr, bootErr)
 
-  // ================= A. 真并行 =================
+  // A. 真并行
   process.stdout.write('\n--- A 真并行：两个会话各跑一条 12 秒的 exec ---\n')
   await clickNew()
   await sleep(300)
@@ -190,7 +190,7 @@ async function main() {
 
   process.stdout.write(`  两轮会话标题: ${JSON.stringify(aAfter.sessions.map((s) => s.title.slice(0, 24)))}\n`)
 
-  // ================= B. 审批不串 =================
+  // B. 审批不串
   process.stdout.write('\n--- B 审批不串：两个会话各挂一条写文件审批 ---\n')
   await clickNew()
   await sleep(300)
