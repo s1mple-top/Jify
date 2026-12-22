@@ -130,7 +130,7 @@ HOOK_DEMO_PLUGIN_JSON = """\
 {
   "name": "hook_demo",
   "version": "1.0.0",
-  "description": "演示 hook 插件系统：在所有 8 个 hook 点打印日志",
+  "description": "演示 hook 插件系统：在所有 10 个 hook 点打印日志",
   "author": "s1mple",
   "type": ["hook"]
 }
@@ -142,6 +142,18 @@ HOOK_DEMO_HOOKS_PY = """\
 '''
 Hook 注册函数
 '''
+
+
+def session_start(context):
+    \"\"\"会话开始触发（新建 / 恢复）\"\"\"
+    # print("session_start", context.get("session_id"), context.get("resumed"))
+    pass
+
+
+def session_end(context):
+    \"\"\"会话结束触发（退出 / 淘汰 / 删除 / 清空）\"\"\"
+    # print("session_end", context.get("reason"), len(context.get("messages", [])))
+    pass
 
 
 def before_prompt_build(context):

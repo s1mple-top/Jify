@@ -1,0 +1,724 @@
+"""常驻底部 chrome 的 REPL UI（prompt_toolkit Application）。
+
+线程模型：
+    主线程跑 Application.run()，独占终端（raw mode + 重绘）；
+    worker 线程跑原 REPL 主循环（斜杠命令 / chat / 工具），通过
+    read_line() 阻塞等用户提交；console.print 经 patch_stdout 的
+    StdoutProxy 输出到 chrome 上方的 scrollback（可回滚可复制）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import threading
+import time
+from typing import Any, Callable, List, Optional
+
+from prompt_toolkit.application import Application
+from prompt_toolkit.application.current import get_app
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.filters import Condition, has_focus
+from prompt_toolkit.formatted_text import ANSI, FormattedText
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import Float, FloatContainer, Layout
+from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, VSplit, Window
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.layout.menus import CompletionsMenu
+from prompt_toolkit.styles import Style
+from rich.console import Console as RichConsole
+
+from theme import JifyTheme
+
+
+_REPL_STYLE = Style.from_dict({
+    "": "#ffffff",
+    "prompt": f"bold {JifyTheme.ACCENT}",
+    "pending": "bg:#45475a #ffffff",
+    "pending.prompt": f"bg:#45475a bold {JifyTheme.ACCENT}",
+    "rule": JifyTheme.SUBTLE,
+    "hint": JifyTheme.SUBTLE,
+    "picker": JifyTheme.SUBTLE,
+    "picker.sel": f"bold {JifyTheme.ACCENT}",
+    "submit-button": f"bold #1e1e2e bg:{JifyTheme.ACCENT}",
+    "completion-menu.completion": "bg:#1e1e2e #ffffff",
+    "completion-menu.completion.current": "bg:#45475a #ffffff",
+    "completion-menu.meta.completion": "bg:#1e1e2e #585b70",
+    "completion-menu.meta.completion.current": "bg:#45475a #ffffff",
+})
+
+
+class ReplUI:
+    """常驻底部 chrome + 向 worker 线程投递输入。"""
+
+    # 选择器按键提示（无标题时显示在底部提示行，有标题时并入标题行）
+    _PICK_KEY_HINT = "↑/↓ 选择 · Enter 确认 · Esc 取消"
+    # 唤醒检查节拍（秒）
+    _WAKE_INTERVAL = 0.2
+    # 首帧保护 / 打字宽限期
+    _WAKE_START_DELAY = 0.8
+    _WAKE_GRACE = 3.0
+
+    def __init__(self, completer=None, wake_provider: Optional[Callable[[], Any]] = None,
+                 echo_fn: Optional[Callable[[str, str], None]] = None,
+                 hint_provider: Optional[Callable[[], Optional[str]]] = None,
+                 on_interrupt: Optional[Callable[[], None]] = None,
+                 command_names=None) -> None:
+        self._wake_provider = wake_provider
+        self._echo_fn = echo_fn
+        self._hint_provider = hint_provider
+        self._on_interrupt = on_interrupt
+        # 可执行斜杠命令名（不含前导 /），用于判断何时显示回车按钮
+        self._command_names = set(command_names or ())
+
+        # worker <-> UI 的输入信箱
+        self._cond = threading.Condition()
+        self._inbox: List[Any] = []
+        self._pending_input: List[str] = []  # 无等待者时用户提交的输入，只交给下一次普通提示
+        self._waiting = False      # worker 正阻塞在 read_line 等提交
+        self._modal = False        # 审批这类一次性问答：不接受后台唤醒
+
+        # 选择器（/model 等）：输入框下方弹出列表，↑↓ 选、Enter 确认、Esc 取消
+        self._pick_cond = threading.Condition()
+        self._picker_active = False
+        self._picker_options: List[str] = []
+        self._picker_current: Optional[int] = None
+        self._picker_index = 0
+        self._picker_done = False
+        self._picker_result: Optional[int] = None
+        self._picker_label: Optional[str] = None  # 首行标题（如审批的 Approve:）
+        # 选择器同一时刻只服务一个调用方：后到的 pick 等前一个收尾再接管
+        self._pick_gate = threading.Lock()
+
+        # 底部输入框
+        self._prompt_text = "> "
+        self._paste_buffers: list = []  # 大段粘贴遮蔽：(占位符, 原文)
+        self._buffer = Buffer(
+            history=InMemoryHistory(),
+            completer=completer,
+            complete_while_typing=False,
+            multiline=False,
+            read_only=Condition(lambda: self._picker_active),
+        )
+
+        # 状态行（由 OutputEngine 动画线程推入，None = 不占行）
+        self._status_lock = threading.Lock()
+        self._status: Any = None
+
+        # 唤醒节流
+        self._prompt_started = 0.0
+        self._had_text = False
+        self._wake_after = 0.0
+        self._last_wake_check = 0.0
+
+        self._stopped = threading.Event()
+        # worker 首次进入 read_line（banner 已打完）时置位，用于延后启动 UI
+        self._first_prompt = threading.Event()
+
+        self._app = Application(
+            layout=self._build_layout(),
+            key_bindings=self._build_keybindings(),
+            style=_REPL_STYLE,
+            full_screen=False,
+            mouse_support=False,
+            min_redraw_interval=1 / 30,
+        )
+        # 单独按 Esc 时：输入层先等 ttimeoutlen(0.5s) 确认不是转义序列前缀，
+        # 按键层再等 timeoutlen(1s) 确认后续无组合键；默认加起来 1.5s，取消
+        # 选择器会明显迟滞，这里压低两段等待
+        self._app.ttimeoutlen = 0.05
+        self._app.timeoutlen = 0.2
+        self._clamp_min_available_height()
+        self._last_hint: Optional[str] = None
+
+    def _clamp_min_available_height(self) -> None:
+        """CPR 回包给出的 min_available_height 夹到布局自身期望高度以内。
+
+        renderer 取高 = max(min_available_height, last_height, preferred)，
+        CPR 回报的是「光标下方剩余行数」，常常大于 chrome 需要的高度；
+        不夹住的话布局会被撑高，HSplit 把多出的行摊给可伸缩子项，
+        表现为分隔线之间夹空行。
+        """
+        renderer = self._app.renderer
+        orig = renderer.report_absolute_cursor_row
+
+        def _report(row: int) -> None:
+            orig(row)
+            try:
+                size = self._app.output.get_size()
+                pref = self._app.layout.container.preferred_height(
+                    size.columns, size.rows).preferred
+            except Exception:
+                return
+            if pref > 0:
+                renderer._min_available_height = min(renderer._min_available_height, pref)
+
+        renderer.report_absolute_cursor_row = _report
+
+    # 布局
+    def _build_layout(self) -> Layout:
+        status_window = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_status),
+                dont_extend_height=True,
+            ),
+            filter=Condition(lambda: self._status is not None),
+        )
+        pending_window = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_pending),
+                wrap_lines=True,
+                dont_extend_height=True,
+                style="class:pending",
+            ),
+            filter=Condition(self._has_pending_input),
+        )
+        top_rule = Window(
+            FormattedTextControl(self._render_rule), height=1, dont_extend_height=True,
+        )
+        buffer_control = BufferControl(buffer=self._buffer)
+        input_window = Window(
+            buffer_control,
+            wrap_lines=True,
+            get_line_prefix=self._line_prefix,
+        )
+        # 斜杠命令输入时，输入行右端显示一个回车按钮提示
+        submit_button = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_submit_button),
+                dont_extend_width=True,
+                height=1,
+            ),
+            filter=Condition(self._shows_submit_button),
+        )
+        input_row = VSplit([input_window, submit_button])
+        bottom_rule = Window(
+            FormattedTextControl(self._render_rule), height=1, dont_extend_height=True,
+        )
+        picker_window = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_picker),
+                dont_extend_height=True,
+            ),
+            filter=Condition(lambda: self._picker_active),
+        )
+        hint_window = Window(
+            FormattedTextControl(self._render_hint), height=1, dont_extend_height=True,
+        )
+
+        root = FloatContainer(
+            content=HSplit([
+                status_window,
+                pending_window,
+                top_rule,
+                input_row,
+                bottom_rule,
+                picker_window,
+                hint_window,
+            ]),
+            floats=[
+                Float(
+                    xcursor=True,
+                    ycursor=True,
+                    transparent=True,
+                    content=CompletionsMenu(
+                        max_height=12, scroll_offset=1,
+                        extra_filter=has_focus(self._buffer),
+                    ),
+                ),
+            ],
+        )
+        return Layout(root, focused_element=buffer_control)
+
+    def _line_prefix(self, line_number: int, wrap_count: int):
+        # 前缀只加在首行第一个折行段上：prompt_toolkit 的 line_number 只区分
+        # 逻辑行（单行输入恒为 0），折回来的行同样传 (0, wrap_count>0)，
+        # 只判 line_number 会让折行也带前缀。续行用等宽空格缩进对齐正文。
+        if line_number == 0 and wrap_count == 0:
+            return FormattedText([("class:prompt", self._prompt_text)])
+        return " " * len(self._prompt_text)
+
+    # 渲染回调（UI 线程）
+    def _render_rule(self):
+        width = max(10, get_app().output.get_size().columns)
+        return FormattedText([("class:rule", "─" * width)])
+
+    def _hint_text(self) -> str:
+        text = None
+        if self._hint_provider is not None:
+            try:
+                text = self._hint_provider()
+            except Exception:
+                text = None
+        return text or ""
+
+    def _render_hint(self):
+        # 带标题的选择器（审批）把按键提示写在标题行里，底部恢复常规提示
+        if self._picker_active and not self._picker_label:
+            return FormattedText([("class:hint", "  " + self._PICK_KEY_HINT)])
+        return FormattedText([("class:hint", "  " + self._hint_text())])
+
+    def _shows_submit_button(self) -> bool:
+        """输入已精确匹配到一条可执行斜杠命令（可带参数）时才显示回车按钮。
+
+        只输入 "/" 或 "/User/Downloads" 这类路径（不是命令）不显示。
+        """
+        if not self._command_names:
+            return False
+        text = self._buffer.text.strip()
+        if not text.startswith("/"):
+            return False
+        rest = text[1:]
+        if not rest:
+            return False
+        name = rest.split(None, 1)[0]
+        return name in self._command_names
+
+    def _render_submit_button(self):
+        return FormattedText([("class:submit-button", " ↵ Enter ")])
+
+    def _render_picker(self):
+        with self._pick_cond:
+            if not self._picker_active:
+                return FormattedText([])
+            options = list(self._picker_options)
+            index = self._picker_index
+            current = self._picker_current
+            label = self._picker_label
+        frags = []
+        if label:
+            title = label.rstrip(":").rstrip()
+            frags.append(("class:prompt", f"{title}({self._PICK_KEY_HINT}) :\n"))
+        for i, opt in enumerate(options):
+            if i:
+                frags.append(("", "\n"))
+            selected = i == index
+            text = ("  ❯ " if selected else "    ") + opt
+            if current is not None and i == current:
+                text += "  ← 当前"
+            frags.append(("class:picker.sel" if selected else "class:picker", text))
+        return FormattedText(frags)
+
+    def _refresh_hint(self) -> None:
+        """提示行内容变化时才触发重绘（后台任务起止由它显形）。"""
+        text = self._hint_text()
+        if text != self._last_hint:
+            self._last_hint = text
+            self._invalidate()
+
+    async def _ticker(self) -> None:
+        """UI 线程定时任务：唤醒检查 + 提示行刷新（替代旧的 refresh_interval）。"""
+        while True:
+            await asyncio.sleep(self._WAKE_INTERVAL)
+            try:
+                self._maybe_wake()
+            except Exception:
+                pass
+            try:
+                self._refresh_hint()
+            except Exception:
+                pass
+            try:
+                self._shrink_layout_if_needed()
+            except Exception:
+                pass
+
+    def _shrink_layout_if_needed(self) -> None:
+        """输入/状态行/选择器回落后收缩 chrome 高度。
+
+        prompt_toolkit 渲染时长按 max(min_available_height, last_height, preferred)
+        取，last_height 只增不减：删掉折行内容/关掉选择器后仍留着空行不回落。
+        发现 preferred 小于上次渲染高度时 erase 一次重锚，下一帧从原布局顶部
+        （紧贴上方输出）按新高度重画。
+        """
+        app = self._app
+        if not app.is_running:
+            return
+        renderer = app.renderer
+        last = renderer._last_screen
+        if last is None:
+            return
+        size = app.output.get_size()
+        try:
+            need = app.layout.container.preferred_height(size.columns, size.rows).preferred
+        except Exception:
+            return
+        if need < last.height:
+            # 擦除 + 重画这一段把多次 flush 合并成一次写出，并包上同步输出
+            # 序列（DEC 2026）：flash 来自「擦除后立刻 flush」那帧被终端画出。
+            # 支持的终端（iTerm2 3.4+、kitty、WezTerm、Alacritty、foot、
+            # Windows Terminal 1.16+、Ghostty、新版 tmux 等）靠同步序列缓存
+            # 中间态；不支持的终端（如 macOS 自带 Terminal.app）靠合并写出
+            # 一次画完，同样不再闪。不支持的终端把序列当普通控制符忽略，无副作用。
+            out = app.output
+            real_flush = out.flush
+            out.flush = lambda: None
+            try:
+                out.write_raw("\x1b[?2026h")
+                renderer.erase(leave_alternate_screen=False)
+                # 用同步 _redraw 而不是 invalidate（异步）：擦除与重画必须在
+                # 同一个同步块里，终端才只提交最终画面。
+                app._redraw()
+            finally:
+                out.write_raw("\x1b[?2026l")
+                out.flush = real_flush
+                real_flush()
+
+    def _render_status(self):
+        with self._status_lock:
+            renderable = self._status
+        if renderable is None:
+            return FormattedText([])
+        cols = max(20, get_app().output.get_size().columns)
+        buf = io.StringIO()
+        # color_system 保持 auto：与主 console 共用同一色深。写死 truecolor 会让
+        # 共享的 Style 缓存固化 24 位 ANSI 码（style._ansi），256 色终端下其他
+        # console 复用同一 Style 时会把 38;2;… 吐给不识真彩的终端（被误读成红字）。
+        console = RichConsole(
+            file=buf, force_terminal=True,
+            width=cols, legacy_windows=False, highlight=False,
+        )
+        try:
+            console.print(renderable, end="")
+        except Exception:
+            return FormattedText([])
+        text = buf.getvalue().rstrip("\n")
+        if not text:
+            return FormattedText([])
+        # 上下各留一行空白：隔开上方回显的输入行与下方输入框上分隔线
+        return ANSI("\n" + text + "\n")
+
+    def _has_pending_input(self) -> bool:
+        with self._cond:
+            return bool(self._pending_input)
+
+    def _render_pending(self):
+        """运行中提交、尚未被下一轮取走的输入：灰底块贴在状态区与输入框之间。"""
+        with self._cond:
+            msgs = list(self._pending_input)
+        frags = []
+        for i, msg in enumerate(msgs):
+            if i:
+                frags.append(("", "\n"))
+            frags.append(("class:pending.prompt", "  " + self._prompt_text))
+            frags.append(("class:pending", msg.strip()))
+        return FormattedText(frags)
+
+    # 状态行推送（worker / 动画线程）
+    def set_status(self, renderable: Any) -> None:
+        with self._status_lock:
+            if self._status is renderable:
+                return
+            self._status = renderable
+        self._invalidate()
+
+    @property
+    def prompt_ready(self) -> bool:
+        return self._first_prompt.is_set()
+
+    # 选择器（输入框下方列表：↑↓ 选、Enter 确认、Esc 取消）
+    def pick(self, options: List[str], current: Optional[int] = None,
+             timeout: Optional[float] = None,
+             label: Optional[str] = None) -> Optional[int]:
+        """弹出选项列表并阻塞等用户选择（仅 worker 线程调用）。
+
+        返回选中下标；Esc / Ctrl+C 取消、Application 退出或超时返回 None。
+        超时与取消同返回 None：需要区分的调用方（审批）用外部 deadline 判定。
+        label 渲染为列表首行标题（如审批的 "Approve:"），仅本调用方可见。
+
+        选择器同一时刻只服务一个调用方：已有选择器在跑时，后到的调用等它收尾
+        再接管（受自己的 timeout 约束）。否则后一个会覆盖前一个的选项与结果，
+        两个调用方等的是同一个 _picker_done，一次确认会被同时消费。
+        """
+        if not options:
+            return None
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if deadline is None:
+            acquired = self._pick_gate.acquire()
+        else:
+            remain = deadline - time.monotonic()
+            acquired = remain > 0 and self._pick_gate.acquire(timeout=remain)
+        if not acquired:
+            return None
+        try:
+            if self._stopped.is_set():
+                return None
+            with self._pick_cond:
+                self._picker_options = list(options)
+                self._picker_current = current
+                self._picker_index = (current if current is not None and 0 <= current < len(options) else 0)
+                self._picker_result = None
+                self._picker_done = False
+                self._picker_label = label
+                self._picker_active = True
+            self._invalidate()
+            with self._pick_cond:
+                while not self._picker_done and not self._stopped.is_set():
+                    if deadline is not None:
+                        remain = deadline - time.monotonic()
+                        if remain <= 0:
+                            break
+                        self._pick_cond.wait(remain)
+                    else:
+                        self._pick_cond.wait(0.2)
+                result = self._picker_result
+                self._picker_active = False
+                self._picker_options = []
+                self._picker_current = None
+                self._picker_label = None
+            self._invalidate()
+            return result
+        finally:
+            self._pick_gate.release()
+
+    def _move_picker(self, delta: int) -> None:
+        with self._pick_cond:
+            if not self._picker_active or not self._picker_options:
+                return
+            self._picker_index = (self._picker_index + delta) % len(self._picker_options)
+        self._invalidate()
+
+    def _finish_picker(self, result: Optional[int]) -> None:
+        with self._pick_cond:
+            if not self._picker_active or self._picker_done:
+                return
+            self._picker_result = result
+            self._picker_done = True
+            # 这里（UI 线程）就关掉激活态并立即收缩：否则下一帧会用旧的
+            # last_height 先渲染一帧撑高的布局，留给下一次 ticker 收缩，
+            # 那帧的空行会残在屏上
+            self._picker_active = False
+            self._pick_cond.notify_all()
+        self._shrink_layout_if_needed()
+
+    # 输入通道（worker 线程阻塞等待）
+    def _normalize_prompt(self, prompt: str) -> str:
+        s = (prompt or "").rstrip()
+        if s in ("", ">", "❯"):
+            return "> "
+        return prompt
+
+    def read_line(self, prompt: str = "> ",
+                  timeout: Optional[float] = None) -> Optional[Any]:
+        """阻塞等 UI 提交一行（或唤醒哨兵）。timeout 秒内没提交返回 None。
+
+        仅由 worker 线程调用。返回的可能是字符串，也可能是调用方投进来的哨兵对象。
+        """
+        display = self._normalize_prompt(prompt)
+        with self._cond:
+            self._prompt_text = display
+            self._waiting = True
+            self._first_prompt.set()
+            self._modal = timeout is not None
+            self._prompt_started = time.monotonic()
+            self._had_text = False
+            deadline = None if timeout is None else time.monotonic() + timeout
+            # 置 _waiting 与检查 _pending_input 必须在同一把锁内：
+            # 否则中间的 _invalidate() 放锁期间 _submit 会看到 _waiting=True
+            # 而把消息投进 _inbox，旧暂存消息的顺序就乱了；反过来若是
+            # 先看到 _waiting=False 把消息放进来，这里又查不到，消息滞留。
+            # 模态（审批）不读暂存输入：用户此前提交的消息不能当作审批回答
+            if not self._modal and self._pending_input:
+                early = self._pending_input.pop(0)
+                self._waiting = False
+                self._modal = False
+            else:
+                early = None
+        if early is not None:
+            # 灰底块撤掉的同时把这条消息落进 scrollback（与运行中直接提交的回显一致）
+            if isinstance(early, str) and self._echo_fn is not None:
+                try:
+                    self._echo_fn(display, early)
+                except Exception:
+                    pass
+            self._invalidate()
+            return early
+        self._invalidate()
+        with self._cond:
+            try:
+                while not self._inbox:
+                    remain = None if deadline is None else deadline - time.monotonic()
+                    if remain is not None and remain <= 0:
+                        # 模态超时：清掉输入的草稿，否则会滞留到下一次普通提示，
+                        # 用户一按回车就把半截审批输入当正常提问发出去
+                        self._buffer.reset()
+                        self._paste_buffers = []
+                        self._invalidate()
+                        return None
+                    self._cond.wait(timeout=remain)
+                return self._inbox.pop(0)
+            finally:
+                self._waiting = False
+                self._modal = False
+
+    def _deliver(self, value: Any) -> None:
+        with self._cond:
+            self._inbox.append(value)
+            self._cond.notify_all()
+
+    # 按键绑定
+    def _build_keybindings(self) -> KeyBindings:
+        kb = KeyBindings()
+        picker_active = Condition(lambda: self._picker_active)
+
+        @kb.add(Keys.Up, filter=picker_active)
+        def _picker_up(event) -> None:
+            self._move_picker(-1)
+
+        @kb.add(Keys.Down, filter=picker_active)
+        def _picker_down(event) -> None:
+            self._move_picker(1)
+
+        @kb.add(Keys.Escape, filter=picker_active)
+        def _picker_cancel(event) -> None:
+            self._finish_picker(None)
+
+        @kb.add(Keys.Enter)
+        def _submit(event) -> None:
+            if self._picker_active:
+                self._finish_picker(self._picker_index)
+                return
+            buf = event.app.current_buffer
+            text = buf.text
+            for placeholder, content in self._paste_buffers:
+                text = text.replace(placeholder, content, 1)
+            self._paste_buffers = []
+            buf.append_to_history()
+            buf.reset()
+            prompt_text = self._prompt_text
+            queued = False
+            with self._cond:
+                if self._waiting:
+                    # 判断与投递在同一把锁内完成：否则「读 _waiting」与
+                    # 「投递」之间 worker 可能刚进入 read_line，消息会
+                    # 落到 _pending_input 且无人再检查，导致这一轮不启动
+                    if self._echo_fn is not None and text.strip():
+                        try:
+                            self._echo_fn(prompt_text, text)
+                        except Exception:
+                            pass
+                    self._inbox.append(text)
+                    self._cond.notify_all()
+                elif text.strip():
+                    # 无等待者（agent 运行中）提交：暂存给下一次普通提示，
+                    # 模态（审批）不读这里，空输入直接丢弃。这里不回显到
+                    # scrollback，改由灰底暂存区展示，等下一轮取走时才回显
+                    self._pending_input.append(text)
+                    queued = True
+            if queued:
+                self._invalidate()
+
+        @kb.add(Keys.BracketedPaste)
+        def _on_paste(event) -> None:
+            paste_data = event.data
+            if not paste_data:
+                return
+            buf = event.app.current_buffer
+            if buf.selection_state:
+                buf.cut_selection()
+            if len(paste_data) > 100 or "\n" in paste_data:
+                idx = len(self._paste_buffers)
+                placeholder = f"[Parse text {idx}:{len(paste_data)}]"
+                self._paste_buffers.append((placeholder, paste_data))
+                buf.insert_text(placeholder)
+            else:
+                buf.insert_text(paste_data)
+
+        @kb.add("c-c")
+        def _ctrl_c(event) -> None:
+            if self._picker_active:
+                self._finish_picker(None)
+                return
+            if self._modal:
+                # 审批这类一次性问答：Ctrl+C 等价拒绝（与旧实现 KeyboardInterrupt 路径一致）
+                self._buffer.reset()
+                self._deliver("n")
+                return
+            if not self._waiting:
+                # 一轮正在跑：中断 agent 本身
+                if self._on_interrupt is not None:
+                    try:
+                        self._on_interrupt()
+                    except Exception:
+                        pass
+                return
+            if self._buffer.text:
+                self._buffer.reset()
+
+        return kb
+
+    # 唤醒（审批 / 后台事件）
+    def _maybe_wake(self) -> None:
+        now = time.monotonic()
+        if now - self._last_wake_check < self._WAKE_INTERVAL:
+            return
+        self._last_wake_check = now
+        if not self._waiting or self._modal or self._picker_active or self._wake_provider is None:
+            return
+        if now - self._prompt_started < self._WAKE_START_DELAY:
+            return
+        if self._buffer.text:
+            # 用户在打字：不抢占，把唤醒推迟到停笔后的宽限期结束
+            self._had_text = True
+            self._wake_after = now + self._WAKE_GRACE
+            return
+        if self._had_text and now < self._wake_after:
+            return
+        try:
+            sentinel = self._wake_provider()
+        except Exception:
+            return
+        if sentinel is not None:
+            self._deliver(sentinel)
+
+    # 生命周期
+    def _invalidate(self) -> None:
+        try:
+            self._app.invalidate()
+        except Exception:
+            pass
+
+    def _exit_app(self) -> None:
+        try:
+            self._app.exit()
+        except Exception:
+            pass
+
+    def request_exit(self) -> None:
+        """线程安全地请求退出 Application（不等待）。"""
+        app = self._app
+        loop = getattr(app, "loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(self._exit_app)
+                return
+            except Exception:
+                pass
+        try:
+            self._exit_app()
+        except Exception:
+            pass
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """请求退出并等主线程把终端恢复完（raw mode 复位后才能 os._exit）。"""
+        self.request_exit()
+        self._stopped.wait(timeout)
+
+    def run(self, pre_run: Optional[Callable[[], None]] = None) -> None:
+        """主线程执行：初始化并进入 Application 主循环（阻塞直到 exit）。"""
+        def _on_pre_run() -> None:
+            if pre_run is not None:
+                pre_run()
+            self._app.create_background_task(self._ticker())
+
+        try:
+            self._app.run(pre_run=_on_pre_run)
+        except (EOFError, KeyboardInterrupt):
+            pass
+        finally:
+            self._stopped.set()
+            with self._pick_cond:
+                self._picker_done = True
+                self._pick_cond.notify_all()

@@ -343,7 +343,7 @@ class CLIConsole(BaseStreamConsumer):
             self._output.queue_output(Text(""))
             self._output.queue_output(Text(f"• Read({display_path})", style="bold white"))
             self._output.queue_output(Text(
-                f"  ⎿  Read {limit} lines", style=JifyTheme.SUBTLE
+                f"    ⎿  Read {limit} lines", style=JifyTheme.SUBTLE
             ))
         elif args_str:
             name_line, detail_line = OutputEngine.format_tool_call(

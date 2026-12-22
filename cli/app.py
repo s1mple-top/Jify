@@ -17,6 +17,7 @@ import threading
 import sys
 import unicodedata
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -56,6 +57,16 @@ except Exception:
 
 console = JifyTheme.create_console()
 
+# 常驻 REPL UI（main_loop 启动时注入；None 表示走旧的 PromptSession 回退路径）
+_repl_ui = None
+# 当前会话的 JifyCLI（worker 线程创建；UI 线程的 Ctrl+C 中断回调要用）
+_repl_agent = None
+
+
+def set_repl_ui(ui) -> None:
+    global _repl_ui
+    _repl_ui = ui
+
 
 # Slash 命令系统 — 输入 "/" 自动补全
 SLASH_COMMANDS: Dict[str, str] = {
@@ -77,84 +88,85 @@ SLASH_COMMANDS: Dict[str, str] = {
 }
 
 
-class SlashCompleter(Completer):
-    """
-    专为 / 命令设计的补全器。
-
-    WordCompleter 默认 WORD=False，会把 /model 的 / 当作分隔符，
-    只拿到 "model" 去匹配，导致 /m 无法补全 /model。
-    这里用 sentence=True 模式，直接对整段文本做前缀匹配。
-
-
-    A completer designed specifically for `/` commands.
-
-    By default, `WordCompleter` sets `WORD=False`, treating the `/` in `/model` as a delimiter;
-    it only uses "model" for matching, meaning `/m` fails to complete `/model`.
-    Here, the `sentence=True` mode is used to perform prefix matching against the entire text string.
-    """
-
-    def __init__(self, commands: Dict[str, str]) -> None:
-        self._words = ["/" + cmd for cmd in commands]
-        self._wc = WordCompleter(self._words, sentence=True)
-
-    def get_completions(self, document, complete_event):
-        text = document.text
-        # /model <name> 子命令补全：输入空格后列出可用模型名，直接 Tab 选择
-        if text.startswith("/model"):
-            rest = text[len("/model"):]
-            if rest.startswith(" "):
-                prefix = rest[1:].lstrip()
-                for name in _get_model_names():
-                    if name.startswith(prefix):
-                        yield Completion(name, start_position=-len(prefix))
-                return
-        # /approve <yes|no> 子命令补全
-        if text.startswith("/approve"):
-            rest = text[len("/approve"):]
-            if rest.startswith(" "):
-                prefix = rest[1:].lstrip()
-                for name in ("yes", "no"):
-                    if name.startswith(prefix):
-                        yield Completion(name, start_position=-len(prefix))
-                return
-        # /tools <full|brief> 子命令补全
-        if text.startswith("/tools"):
-            rest = text[len("/tools"):]
-            if rest.startswith(" "):
-                prefix = rest[1:].lstrip()
-                for name in ("full", "brief"):
-                    if name.startswith(prefix):
-                        yield Completion(name, start_position=-len(prefix))
-                return
-        # /compact <force> 子命令补全
-        if text.startswith("/compact"):
-            rest = text[len("/compact"):]
-            if rest.startswith(" "):
-                prefix = rest[1:].lstrip()
-                for name in ("force",):
-                    if name.startswith(prefix):
-                        yield Completion(name, start_position=-len(prefix))
-                return
-        if text.startswith("/"):
-            yield from self._wc.get_completions(document, complete_event)
-
-
-# 动态提供可用模型名（由 main_loop 在加载配置后注入），供 /model 补全使用
-_model_names_provider: Optional[Callable[[], List[str]]] = None
-
-
-def _set_model_names_provider(fn: Optional[Callable[[], List[str]]]) -> None:
-    global _model_names_provider
-    _model_names_provider = fn
-
-
-def _get_model_names() -> List[str]:
-    if _model_names_provider is None:
-        return []
-    try:
-        return list(_model_names_provider())
-    except Exception:
-        return []
+# 2026-12-19 注释掉：/ 命令的 Tab 补全能力已下线（用户要求取消），代码保留备查
+# class SlashCompleter(Completer):
+#     """
+#     专为 / 命令设计的补全器。
+#
+#     WordCompleter 默认 WORD=False，会把 /model 的 / 当作分隔符，
+#     只拿到 "model" 去匹配，导致 /m 无法补全 /model。
+#     这里用 sentence=True 模式，直接对整段文本做前缀匹配。
+#
+#
+#     A completer designed specifically for `/` commands.
+#
+#     By default, `WordCompleter` sets `WORD=False`, treating the `/` in `/model` as a delimiter;
+#     it only uses "model" for matching, meaning `/m` fails to complete `/model`.
+#     Here, the `sentence=True` mode is used to perform prefix matching against the entire text string.
+#     """
+#
+#     def __init__(self, commands: Dict[str, str]) -> None:
+#         self._words = ["/" + cmd for cmd in commands]
+#         self._wc = WordCompleter(self._words, sentence=True)
+#
+#     def get_completions(self, document, complete_event):
+#         text = document.text
+#         # /model <name> 子命令补全：输入空格后列出可用模型名，直接 Tab 选择
+#         if text.startswith("/model"):
+#             rest = text[len("/model"):]
+#             if rest.startswith(" "):
+#                 prefix = rest[1:].lstrip()
+#                 for name in _get_model_names():
+#                     if name.startswith(prefix):
+#                         yield Completion(name, start_position=-len(prefix))
+#                 return
+#         # /approve <yes|no> 子命令补全
+#         if text.startswith("/approve"):
+#             rest = text[len("/approve"):]
+#             if rest.startswith(" "):
+#                 prefix = rest[1:].lstrip()
+#                 for name in ("yes", "no"):
+#                     if name.startswith(prefix):
+#                         yield Completion(name, start_position=-len(prefix))
+#                 return
+#         # /tools <full|brief> 子命令补全
+#         if text.startswith("/tools"):
+#             rest = text[len("/tools"):]
+#             if rest.startswith(" "):
+#                 prefix = rest[1:].lstrip()
+#                 for name in ("full", "brief"):
+#                     if name.startswith(prefix):
+#                         yield Completion(name, start_position=-len(prefix))
+#                 return
+#         # /compact <force> 子命令补全
+#         if text.startswith("/compact"):
+#             rest = text[len("/compact"):]
+#             if rest.startswith(" "):
+#                 prefix = rest[1:].lstrip()
+#                 for name in ("force",):
+#                     if name.startswith(prefix):
+#                         yield Completion(name, start_position=-len(prefix))
+#                 return
+#         if text.startswith("/"):
+#             yield from self._wc.get_completions(document, complete_event)
+#
+#
+# # 动态提供可用模型名（由 main_loop 在加载配置后注入），供 /model 补全使用
+# _model_names_provider: Optional[Callable[[], List[str]]] = None
+#
+#
+# def _set_model_names_provider(fn: Optional[Callable[[], List[str]]]) -> None:
+#     global _model_names_provider
+#     _model_names_provider = fn
+#
+#
+# def _get_model_names() -> List[str]:
+#     if _model_names_provider is None:
+#         return []
+#     try:
+#         return list(_model_names_provider())
+#     except Exception:
+#         return []
 
 
 # 粘贴遮蔽全局缓冲区
@@ -203,13 +215,13 @@ def _create_cli_keybindings() -> KeyBindings:
 
 
 _cli_session = PromptSession(
-    completer=SlashCompleter(SLASH_COMMANDS),
+    # completer=SlashCompleter(SLASH_COMMANDS),  # 2026-12-19 注释掉：Tab 补全下线
     key_bindings=_create_cli_keybindings(),
     history=InMemoryHistory(),
     style=PTStyle.from_dict({
-        "": "#cdd6f4",
-        "completion-menu.completion": "bg:#1e1e2e #cdd6f4",
-        "completion-menu.completion.current": "bg:#45475a #cdd6f4",
+        "": "#ffffff",
+        "completion-menu.completion": "bg:#1e1e2e #ffffff",
+        "completion-menu.completion.current": "bg:#45475a #ffffff",
         # 覆盖 prompt_toolkit 默认的 bottom-toolbar=reverse，否则整个 toolbar
         # 行（含填充空格）都是反色块。注意必须写 noreverse：空字符串不产生
         # 任何属性覆盖，合并 default_ui_style 后 reverse 仍为 True。
@@ -228,7 +240,7 @@ _INFRA_TOOLS = {
     "team_add_worker", "team_remove_worker", "team_status", "team_collect",
     "team_message", "team_post", "team_wait",
     "team_delegate_async", "team_delegate_squad_async", "team_wait_any", "subagent_run",
-    "attack_squad", "attack_squad_destroy",
+    "attack_squad", "attack_squad_destroy", "attack_tree_reset_failures",
     "update_todos", "mcp_reload", "mcp_list",
     "load_skill", "skill_create",
 }
@@ -298,10 +310,13 @@ class JifyCLI:
 
 
         # AgentLoop
-        # 关闭「放弃等待」：CLI 的 run() 在主线程跑，Ctrl+C 能让 KeyboardInterrupt
-        # 直接从阻塞读里抛出，socket 当场断开。若改走后台线程，中断只会让主线程
-        # 撒手，连接要等自身超时才释放——CLI 没有必要付这个代价。
-        self.agent = AgentLoop(agent_config=self.config, abortable_request=False)
+        # abortable_request 保持默认开启：常驻 UI 下 chat() 跑在 worker 线程，
+        # Ctrl+C 由 UI 线程调 interrupt()（没有 KeyboardInterrupt 可用），
+        # 阻断阻塞中的 API 请求只能靠 should_stop 这条路。
+        self.agent = AgentLoop(agent_config=self.config, abortable_request=True)
+        # Hook session_start：会话从此刻开始（首次对话前 session_id 尚未分配，按需为 None）
+        from plugins.hook_manager import trigger_session_start
+        trigger_session_start(getattr(self.agent, "_session_id", None), source="cli")
         # CLIConsole
         self.cli_console = CLIConsole(think_stream, show_think)
 
@@ -546,11 +561,17 @@ class JifyCLI:
             from subagent import reset_subagent_stats
             reset_subagent_stats()
 
-            # 开始执行的时候暂停监听
-            self.cli_console.stop_p2p_listener()
-
             result = None
             try:
+                # 状态栏立即点亮，不等下面 stop_p2p_listener 的 join（监听线程阻塞在
+                # event_bus.get(timeout=0.3)，等它退出最长 0.3s）；否则用户回车后
+                # 先看到回显、停一下才出现状态栏。loop 内还会再调一次 start_round，
+                # 由 OutputEngine 自身幂等兜住。放在 try 内，异常时 finalize 仍会
+                # 被 finally 调到并复位状态栏。
+                self.cli_console.start_round()
+                # 开始执行的时候暂停监听
+                self.cli_console.stop_p2p_listener()
+
                 result = self.agent.run(
                     message_id="cli",
                     user_message=user_input,
@@ -596,23 +617,25 @@ class JifyCLI:
             console.print()
 
             if result:
-                # 不给 Text 设基础 style，避免子段继承斜体
-                is_en = _system_lang() == "en"
-                iters, elapsed, tokens = (result.get('iterations', 0), result.get('elapsed', 0),
-                                          result.get('total_tokens', 0) // 2)
-                line = Text()
-                if is_en:
-                    line.append(f"✓ Done — {iters} iteration{'s' if iters != 1 else ''}, "
-                                f"{elapsed:.1f}s elapsed, {tokens:,} tokens used",
-                                style=f"italic {JifyTheme.SUBTLE}")
-                else:
-                    line.append(f"✓ 完成 — {iters} 轮迭代, 总耗时 {elapsed:.1f}s, 总消耗 token {tokens}",
-                                style=f"italic {JifyTheme.SUBTLE}")
-                hour = datetime.now().hour
-                if hour >= 23 or hour < 5:
-                    line.append("  It's late, get some rest" if is_en else "  夜深了，注意休息",
-                                style=JifyTheme.YELLOW)
-                console.print(line)
+                # 暂时注释掉
+                # # 不给 Text 设基础 style，避免子段继承斜体
+                # is_en = _system_lang() == "en"
+                # iters, elapsed, tokens = (result.get('iterations', 0), result.get('elapsed', 0),
+                #                           result.get('total_tokens', 0) // 2)
+                # line = Text()
+                # if is_en:
+                #     line.append(f"✓ Done — {iters} iteration{'s' if iters != 1 else ''}, "
+                #                 f"{elapsed:.1f}s elapsed, {tokens:,} tokens used",
+                #                 style=f"italic {JifyTheme.SUBTLE}")
+                # else:
+                #     line.append(f"✓ 完成 — {iters} 轮迭代, 总耗时 {elapsed:.1f}s, 总消耗 token {tokens}",
+                #                 style=f"italic {JifyTheme.SUBTLE}")
+                # hour = datetime.now().hour
+                # if hour >= 23 or hour < 5:
+                #     line.append("  It's late, get some rest" if is_en else "  夜深了，注意休息",
+                #                 style=JifyTheme.YELLOW)
+                # console.print(line)
+                pass
         finally:
             self._agent_lock.release()
 
@@ -667,12 +690,32 @@ class JifyCLI:
 
 
 # 辅助函数
-def divider() -> None:
-    console.print(Rule(style="dim #585b70", characters="─"))
+# def divider() -> None:
+#     console.print(Rule(style="dim #585b70", characters="─"))
 
 
 def meta(text: str) -> None:
     console.print(Text(text, style=f"italic {JifyTheme.SUBTLE}"))
+
+
+@contextmanager
+def busy(text: str):
+    """阻塞等待提示。
+
+    常驻 UI 下推到 chrome 的状态行（输入框上分隔线的上一行），不能用 Rich
+    的 console.status：spinner 帧不带换行直接写终端，会和 chrome 的渲染区域
+    抢同一行，表现为提示文字与上分隔线糊在一起。
+    """
+    ui = _repl_ui
+    if ui is None:
+        with console.status(text, spinner="dots", spinner_style=JifyTheme.SUBTLE):
+            yield
+        return
+    ui.set_status(Text(text, style=JifyTheme.SUBTLE))
+    try:
+        yield
+    finally:
+        ui.set_status(None)
 
 
 def _system_lang() -> str:
@@ -934,7 +977,7 @@ def _show_low_usage_warning() -> None:
     console.print()
 
 
-def _hard_exit() -> None:
+def _hard_exit(farewell: str = "") -> None:
     """
     退出统一收口：显式清理全部完成后，绕过 atexit 的线程 join 直接终止进程。
 
@@ -942,12 +985,54 @@ def _hard_exit() -> None:
     threading._shutdown join 卡死（表现为退出时挂起，需二次 Ctrl+C）。
     调用前提：会话保存、P2P 关闭、evolution 关闭、MCP 子进程关闭等关键清理
     已在 finally 里显式执行完毕，此处只补 stdio flush。
+
+    farewell 非空时在常驻 UI 停止后再打印：UI 运行期间经 patch_stdout 写出的
+    文本落在输入框上方还是下方取决于写线程与退出的竞速；停掉 UI 后直接写原始
+    stdout，输出稳定落在输入框下方。
     """
+    ui = _repl_ui
+    if ui is not None:
+        # 先让主线程的 Application 退出并恢复终端（raw mode 复位）再 os._exit，
+        # 否则进程直接消失会把终端留在 raw 模式里
+        try:
+            ui.shutdown(timeout=5.0)
+        except Exception:
+            pass
+    # 后台 exec 命令是独立会话（start_new_session），不会随本进程退出；
+    # watchdog 又是 daemon 线程，不在这里收掉就会变孤儿继续跑
+    try:
+        from tools.builtin.exec_tool import kill_all_background
+        kill_all_background()
+    except Exception:
+        pass
     try:
         from tools.mcp.manager import mcp_manager
         mcp_manager.shutdown()
     except Exception:
         pass
+    if farewell:
+        try:
+            # 先等 patch_stdout 代理把已排队的输出（如刚提交的 /exit 回显）写完，
+            # 否则退出消息可能抢在它们前面，顺序颠倒
+            proxy = sys.stdout
+            q = getattr(proxy, "_flush_queue", None)
+            if q is not None:
+                try:
+                    proxy.flush()
+                except Exception:
+                    pass
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and not q.empty():
+                    time.sleep(0.01)
+                time.sleep(0.05)
+            # 绕过 patch_stdout 代理的异步队列，直接写原始终端
+            out = getattr(proxy, "original_stdout", None) or sys.__stdout__
+            c = Console(file=out, theme=JifyTheme.MARKDOWN)
+            c.print(Text(farewell, style=f"italic {JifyTheme.SUBTLE}"))
+            c.print()
+            out.flush()
+        except Exception:
+            pass
     try:
         sys.stdout.flush()
         sys.stderr.flush()
@@ -1110,9 +1195,153 @@ def _bg_toolbar_with_wake():
     return _bg_toolbar()
 
 
+# 常驻 chrome 的三个回调（UI 线程调用）
+
+def _wake_sentinel():
+    """有审批 → _APPROVAL_WAKE；有后台完成 → _BG_WAKE；否则 None。"""
+    try:
+        from tools.approval import has_pending_approval
+        if has_pending_approval():
+            return _APPROVAL_WAKE
+    except Exception:
+        pass
+    try:
+        if _has_bg_events():
+            return _BG_WAKE
+    except Exception:
+        pass
+    return None
+
+
+def _echo_submitted(prompt_text: str, text: str) -> None:
+    """把提交的输入回显进 scrollback（输入框清空后这一行留在上方）。
+
+    按显示宽度逐字符折行，续行用空格缩进到与正文对齐（同输入框内的续行）。
+    不能交给 rich 自动折行：它只在空格处断词，中文整段会被当成一个超长
+    word 整体挪到下一行，首行只剩 `> `，且续行不带缩进。
+    """
+    from rich.cells import cell_len
+
+    prompt_style = f"bold {JifyTheme.ACCENT}"
+    prefix_w = cell_len(prompt_text)
+    cont = " " * prefix_w
+    avail = max(1, console.width - prefix_w)
+
+    out = Text()
+    first = True
+    for para in text.strip().split("\n"):
+        line, used = [], 0
+        for ch in para:
+            w = cell_len(ch)
+            if line and used + w > avail:
+                if first:
+                    out.append(prompt_text, prompt_style)
+                    first = False
+                else:
+                    out.append(cont)
+                out.append("".join(line), "bold")
+                out.append("\n")
+                line, used = [], 0
+            line.append(ch)
+            used += w
+        if first:
+            out.append(prompt_text, prompt_style)
+            first = False
+        else:
+            out.append(cont)
+        out.append("".join(line), "bold")
+        out.append("\n")
+    if out.plain.endswith("\n"):
+        out.rstrip()
+    console.print()
+    console.print(out)
+
+
+_ctx_hint_cache = {"t": 0.0, "text": ""}
+
+
+def _context_usage_hint() -> str:
+    """上下文用量条：分段进度条拉满整行，右端是占总窗口的百分比。"""
+    agent_cli = _repl_agent
+    agent = getattr(agent_cli, "agent", None) if agent_cli is not None else None
+    if agent is None:
+        return ""
+    now = time.monotonic()
+    if now - _ctx_hint_cache["t"] < 0.3:   # ticker 每 0.2s 刷新，估算不必每次都跑
+        return _ctx_hint_cache["text"]
+    try:
+        used = int(agent._context_tokens())
+        window = int(agent._active_context_window())
+    except Exception:
+        return ""
+    if window <= 0:
+        return ""
+    ratio = max(0.0, min(1.0, used / window))
+    bar_w = 8
+    filled = int(round(ratio * bar_w))
+    filled = max(1 if ratio > 0 else 0, min(bar_w, filled))
+    pct_val = int(round(ratio * 100))
+    if filled > 0:
+        pct_val = max(1, pct_val)
+    pct = f"{pct_val}%"
+    text = f"ctx: {'█' * filled}{'░' * (bar_w - filled)} {pct}"
+    _ctx_hint_cache.update(t=now, text=text)
+    return text
+
+
+_tip_state = {"idx": 0, "t": 0.0}
+_TIP_INTERVAL = 10.0
+
+
+def _current_tip() -> str:
+    """底部提示行的轮播 tips（原文来自 OutputEngine.TIPS），每 5 秒切一条。"""
+    from output_engine import OutputEngine
+    tips = OutputEngine.TIPS
+    if not tips:
+        return ""
+    now = time.monotonic()
+    if now - _tip_state["t"] >= _TIP_INTERVAL:
+        if _tip_state["t"] > 0:
+            _tip_state["idx"] = (_tip_state["idx"] + 1) % len(tips)
+        _tip_state["t"] = now
+    return tips[_tip_state["idx"]]
+
+
+def _hint_text() -> str:
+    """提示行：有后台任务时显示进度，否则显示上下文用量条。"""
+    tb = _bg_toolbar() or []
+    for _style, fragment in tb:
+        fragment = (fragment or "").strip("\n")
+        if fragment and not fragment.startswith("─"):
+            return fragment
+    ctx = _context_usage_hint()
+    # 暂时注释掉
+    # tip = _current_tip()
+    # if ctx and tip:
+    #     return f"{ctx}   tips: {tip}"
+    return ctx
+
+
+def _on_ui_interrupt() -> None:
+    """UI 线程 Ctrl+C：中断正在跑的一轮（等价旧的 KeyboardInterrupt 路径）。"""
+    agent_cli = _repl_agent
+    if agent_cli is not None:
+        agent_cli.interrupt()
+
+
 # 主 REPL
 def read_input(prompt: str = "> "):
+    """读一行用户输入。
+
+    常驻 chrome 模式：由 ReplUI 的输入信箱接管（read_line）。
+    无 ReplUI（非 TTY 管道/重定向回退）时走 prompt_toolkit 传统 prompt，
+    即旧版「分隔线 + > 提示符」样式 —— 仅作兜底，正常终端启动不走这里。
+    """
     global _paste_buffers, _prompt_had_text
+    ui = _repl_ui
+    if ui is not None:
+        # 常驻 chrome 模式：从 UI 的输入信箱取提交 / 唤醒哨兵
+        return ui.read_line(prompt)
     # 进 prompt 前已有积压事件（上一轮 chat 期间完成）：先让 toolbar 亮出来，
     # 由 0.2s 重绘节奏触发唤醒检查——用户至少能看到一眼「任务完成」提示，
     # 而不是提示符闪都不闪就被拿走。打字场景 watcher 自会放行。
@@ -1198,16 +1427,65 @@ def _flush_bg_chat_prints(agent_cli: "JifyCLI") -> bool:
              f"{ev.get('elapsed', 0.0):.1f}s · ≈{ev.get('tokens', 0)} tokens")
         # 与正常轮一致：一轮回答结束后打一条全宽分隔线收尾。
         # 每个事件各打一条，多条同时完成时不会糊成一段。
-        divider()
+        # divider()
     return True
 
 
-def _cli_approval_renderer(req: dict) -> str:
-    """主线程渲染一个审批请求并读取用户选择。
+_APPROVAL_OPTIONS = [
+    "Yes, allow this operation",
+    "No, do not allow this operation",
+    "Interrupt—directly interrupt this Loop and return to the input state",
+    "Shift, approve the rest of this round automatically",
+]
 
-    由 tools.approval.service_pending_approval 调用，调用时已保证：
-    当前是主线程，且它此刻独占终端（rich Live 已停或本就未启动、
-    prompt_toolkit 已退出）。工具线程永远不经过这里。
+
+def _cli_choice_reader(tool_name: str, timeout: float) -> bool:
+    """通过底部选择列表读审批选择（与 /model 同一套交互：↑↓ 选、Enter 确认）。
+
+    旧实现把选择做成输入框的一次模态提问（回车 / n / b / s）。
+    这里改为 ReplUI.pick 弹出选项列表，语义与旧实现一一对应：
+      Yes      → 批准本次调用（旧 Enter，光标默认停在这项）
+      No       → 拒绝本次调用，返回错误供 LLM 调整方案（旧 n）
+      Interrupt → 中断整个 agent loop（旧 b）
+      Shift    → 本轮后续审批自动批准（旧 s）
+    Esc / Ctrl+C 视为拒绝（与旧模态路径 Ctrl+C → n 一致）；
+    超时与旧实现一致，抛 ApprovalBreak 中断循环。
+    """
+    from tools.approval import set_auto_approve, ApprovalBreak
+
+    ui = _repl_ui
+    deadline = time.monotonic() + timeout
+    idx = ui.pick(_APPROVAL_OPTIONS, current=None, timeout=timeout,
+                  label="Approve:")
+    if idx == 0:
+        console.print(Text("  [approval] ✓ approved", style=JifyTheme.GREEN))
+        return True
+    if idx == 1:
+        console.print(Text("  [approval] ✗ rejected", style=JifyTheme.RED))
+        return False
+    if idx == 2:
+        console.print(Text("  [approval] ⊘ breaking the loop", style=JifyTheme.RED))
+        raise ApprovalBreak(tool_name)
+    if idx == 3:
+        set_auto_approve(True)
+        console.print(Text("  [approval] ⇧ approved by default for this round",
+                           style=JifyTheme.YELLOW))
+        return True
+    # None：超时按中断处理（与旧实现一致），取消（Esc / Ctrl+C）按拒绝处理
+    if time.monotonic() >= deadline:
+        console.print(Text("  [approval] ⊘ timeout, breaking the loop",
+                           style=JifyTheme.SUBTLE))
+        raise ApprovalBreak(tool_name)
+    console.print(Text("  [approval] ✗ rejected", style=JifyTheme.RED))
+    return False
+
+
+def _cli_approval_renderer(req: dict) -> str:
+    """渲染一个审批请求并读取用户选择（在跑 agent 的那个线程里调用）。
+
+    常驻 UI 模式下终端不再由本线程独占：面板经 console.print 进 scrollback，
+    选择走底部输入框（见 _cli_choice_reader）。回退模式（非 TTY）仍沿用
+    「停 Live → 独占终端读键盘 → 恢复 Live」的老路径。
 
     Returns:
         "approve" / "reject" / "break"
@@ -1218,14 +1496,19 @@ def _cli_approval_renderer(req: dict) -> str:
     )
 
     engine = _engine
+    chrome = engine is not None and getattr(engine, "_chrome", None) is not None
     # 只在 Live 原本活跃时才恢复它：prompt 期间 Live 必然已停，
     # 贸然 restart_live 会凭空在 prompt 之上开一个 Live，又把终端搞乱。
-    was_live = bool(getattr(engine, "_live_active", False)) if engine is not None else False
+    was_live = (not chrome) and bool(
+        getattr(engine, "_live_active", False)) if engine is not None else False
     if was_live:
         engine.stop_live()
     try:
         # 排除掉当前这一个，只报后面还在排队的人数（与原 consumer 的 qsize 语义一致）
-        _render_approval_panel(req, queue_len=pending_approval_count())
+        # picker_mode：常驻 chrome（底部选择列表读选择）时面板不显示按键提示，
+        # 按键只在回退模式（termios 直读）下有效。
+        _render_approval_panel(req, queue_len=pending_approval_count(),
+                               picker_mode=chrome)
         # 略短于工具线程的 f.result(timeout)：让渲染侧先超时返回，
         # 避免工具线程已经放弃、主线程还卡在读键盘上。
         total = float(req.get("timeout") or 120.0)
@@ -1241,9 +1524,11 @@ def _cli_approval_renderer(req: dict) -> str:
 
 
 def _install_cli_approval_renderer() -> None:
-    """把主线程渲染器注册进审批模块（CLI 启动时调用一次）。"""
-    from tools.approval import set_cli_renderer
+    """把审批渲染器 + 选择读取器注册进审批模块（CLI 启动时调用一次）。"""
+    from tools.approval import set_cli_renderer, set_cli_choice_reader
     set_cli_renderer(_cli_approval_renderer)
+    # 常驻 UI 模式下选择走底部输入框；回退模式置空，走旧的 termios 直读
+    set_cli_choice_reader(_cli_choice_reader if _repl_ui is not None else None)
 
 
 def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
@@ -1267,6 +1552,11 @@ def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
             pass
         console.print()
         meta("  [已中断]")
+    else:
+        # 常驻 UI 下 Ctrl+C 走的是 agent.interrupt()（不再有 KeyboardInterrupt），
+        # chat() 会正常返回并把 interrupted 标在 agent 上，这里补同样的提示
+        if getattr(agent_cli.agent, "interrupt_requested", False):
+            meta("  [已中断]")
 
 
 def _disp_width(s: str) -> int:
@@ -1418,18 +1708,149 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
               show_think: bool = True, no_approve: bool = False) -> None:
     console.clear()
 
-    # 启动风险提示：banner 输出前要求用户确认授权
+    # 启动风险提示：banner 输出前要求用户确认授权（自己在主线程起过一个
+    # full_screen Application，必须在常驻 UI 之前跑完）
     if not _show_trust_prompt(os.getcwd()):
         console.print(Text("  已取消启动，Jify 未运行。", style=JifyTheme.SUBTLE))
         return
 
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # 非终端（管道/重定向）：常驻 prompt_toolkit 起不来，回退旧的 REPL
+        _repl_main(think_stream, safe_exec, show_think, no_approve)
+        return
 
+    _run_repl_with_chrome(think_stream, safe_exec, show_think, no_approve)
+
+
+_SYNC_BEGIN = "\x1b[?2026h"   # 开始同步输出（终端缓存绘制，直到 end 才上屏）
+_SYNC_END = "\x1b[?2026l"
+
+
+@contextmanager
+def _batched_output(output):
+    """把一段时间内的多次 flush 合并成一次写出，并包上同步输出序列。
+
+    patch_stdout 每次向上方输出一行，都会走「擦掉 chrome → 写文本 → 重画」
+    多步，每步各自 flush —— 终端每收到一次 flush 就画一帧，中间那帧被擦空
+    的界面就会闪一下。
+
+    这里做两件事：
+    1. 整段期间把 output.flush 压住（写进 Output 自己的缓冲区），最后一次性
+       flush 出去 —— 单次写入终端一帧画完，不出现中间态。这对不支持同步
+       输出序列的终端（如 macOS 自带 Terminal.app）也有效。
+    2. 外面包 DEC 2026 同步输出序列：支持的终端（iTerm2 3.4+、kitty、
+       WezTerm、Alacritty、foot、Windows Terminal 1.16+、Ghostty、新版
+       tmux 等）会再把整段缓存到收到结束序列才上屏；不支持的终端把它当
+       普通控制序列忽略，无副作用。
+    """
+    real_flush = output.flush
+    output.flush = lambda: None
+    try:
+        output.write_raw(_SYNC_BEGIN)
+        yield
+    finally:
+        output.write_raw(_SYNC_END)
+        output.flush = real_flush
+        real_flush()
+
+
+def _install_sync_output_patch() -> None:
+    """给 patch_stdout 的 run_in_terminal 包一层 _batched_output。
+
+    一次输出里的多次 flush 合成一次写出（同时带 DEC 2026 同步输出序列），
+    消除「擦掉 chrome 那帧」被终端画出来造成的抖动。
+    """
+    import asyncio
+    import prompt_toolkit.patch_stdout as _ps
+
+    if getattr(_ps, "_jify_sync_patched", False):
+        return
+    orig = _ps.run_in_terminal
+
+    def _wrapped(func, render_cli_done=False, in_executor=False):
+        async def run():
+            output = _ps.get_app_session().output
+            with _batched_output(output):
+                await orig(func, render_cli_done=render_cli_done,
+                           in_executor=in_executor)
+        return asyncio.ensure_future(run())
+
+    _ps.run_in_terminal = _wrapped
+    _ps._jify_sync_patched = True
+
+
+def _run_repl_with_chrome(think_stream: bool, safe_exec: bool,
+                          show_think: bool, no_approve: bool) -> None:
+    """起常驻底部 chrome：UI 跑在主线程，REPL 主循环跑在 worker 线程。
+
+    patch_stdout 把 worker / 工具线程的 console.print 路由到 chrome 上方的
+    scrollback；worker 通过 ReplUI.read_line() 阻塞等提交。
+    """
+    from prompt_toolkit.patch_stdout import patch_stdout
+    from cli.repl_ui import ReplUI
+
+    _install_sync_output_patch()
+
+    ui = ReplUI(
+        # completer=SlashCompleter(SLASH_COMMANDS),  # 2026-12-19 注释掉：Tab 补全下线
+        wake_provider=_wake_sentinel,
+        echo_fn=_echo_submitted,
+        hint_provider=_hint_text,
+        on_interrupt=_on_ui_interrupt,
+        command_names=SLASH_COMMANDS,
+    )
+    set_repl_ui(ui)
+
+    def _worker() -> None:
+        try:
+            _repl_main(think_stream, safe_exec, show_think, no_approve)
+        except BaseException:
+            pass
+        finally:
+            # 正常收尾路径 _repl_main 会进 _hard_exit（那里已 shutdown UI）；
+            # 这里兜住异常提前退出的情形，避免主线程的 app.run() 一直挂着
+            ui.request_exit()
+
+    worker = threading.Thread(target=_worker, daemon=True, name="jify-repl")
+    # 先起 worker 打 banner（此时还没有 patch_stdout/UI，直接写终端），
+    # 等它进到第一次 read_line 阻塞后再起 UI，避免输入框先于 banner 出现
+    worker.start()
+    deadline = time.monotonic() + 30
+    while worker.is_alive() and not ui.prompt_ready and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not ui.prompt_ready:
+        # worker 在进入输入前就退出了（启动失败等），别让主线程卡在 app.run()
+        worker.join(timeout=1.0)
+        return
+    with patch_stdout(raw=True):
+        ui.run()
+        # 阻塞等 worker 收尾：_hard_exit 在 UI 停止后还要排空输出队列并打印退出消息，
+        # 用超时 join 会让主线程先退出、进程结束把 daemon worker 杀掉，退出消息丢失。
+        # worker 正常路径以 os._exit 收尾，异常路径也会自行结束，不会卡住。
+        worker.join()
+
+
+def _repl_main(think_stream: bool = False, safe_exec: bool = False,
+               show_think: bool = True, no_approve: bool = False) -> None:
+    """REPL 主循环本体（常驻 UI 模式下跑在 worker 线程）。
+
+    同时承担非 TTY 回退：stdin/stdout 非终端（管道/重定向）时由
+    main_loop 直接调用，此时没有 ReplUI —— read_input 走传统 prompt
+    （旧「分隔线 + >」样式），审批也走 termios 直读而非选择列表。
+    正常终端启动永远是 worker 线程 + 常驻输入框形态。
+    """
     # 初始化 Agent
     agent_cli = JifyCLI(think_stream, safe_exec, show_think, no_approve)
+    global _repl_agent
+    _repl_agent = agent_cli
+    ui = _repl_ui
+    if ui is not None:
+        # 输出与状态栏交给常驻 chrome（不再起 Rich Live）
+        agent_cli.cli_console._output.attach_chrome(ui)
     agent_cli.start_mcp_async()
 
-    # 注入可用模型名，供 /model 命令 Tab 补全
-    _set_model_names_provider(lambda: agent_cli.config.model_names)
+    # 注入可用模型名，供 /model 命令 Tab 补全（2026-12-19 注释掉：Tab 补全下线）
+    # _set_model_names_provider(lambda: agent_cli.config.model_names)
 
     # 同步 skill 使用记录（启动时确保 usage.json 覆盖所有已安装 skill）
     _sync_usage_file()
@@ -1495,7 +1916,6 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
         console.print()
         console.print(Text(f"New version v{latest_version} available! Run \"jify update\" to use the newest version", style=JifyTheme.YELLOW))
     console.print()
-    divider()
 
     # 启动 JifyP 协议后台监听output展示
     agent_cli.cli_console.start_p2p_listener()
@@ -1507,6 +1927,8 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
     # REPL
     _conversation_saved = False  # 防止 finally 重复保存
     _back_pending = False  # /back 已输入、等待下一条 prompt
+    _farewell = ""  # 常驻 UI 下延迟到 UI 停止后打印的退出消息
+    _end_reason = "eof"  # session_end hook 的结束原因：exit / eof / error
     try:
         while True:
             # console.print()
@@ -1558,7 +1980,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta(f"  ✗ 已拒绝 {len(pending)} 个 skill")
                     else:
                         meta("  ⏳ 已推迟，下次对话前会再次提醒")
-                    divider()
+                    # divider()
 
             if _early_wake is not None:
                 # 直接复用哨兵，跳过本次输入：下方分支会处理审批或消费后台事件
@@ -1592,7 +2014,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                     continue
                 meta(f"Jify · {datetime.now().strftime('%H:%M')} · 后台任务完成")
                 _chat_with_interrupt(agent_cli, _BG_WAKE_PROMPT)
-                divider()
+                # divider()
                 continue
 
             if not user_input.strip():
@@ -1605,7 +2027,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                 if not user_input.strip().startswith("/"):
                     console.print()
                     _start_back_chat(agent_cli, user_input.strip())
-                    divider()
+                    # divider()
                     continue
 
             # Slash 命令处理
@@ -1615,7 +2037,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                 arg = parts[1] if len(parts) > 1 else ""
 
                 if cmd == "exit":
-                    divider()
+                    # divider()
                     # 退出前把在途审批判为中断，否则等审批的工具线程会一直挂到超时
                     try:
                         from tools.approval import cancel_pending_approvals
@@ -1624,11 +2046,15 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         pass
                     session_id = agent_cli.agent.save_conversation()
                     _conversation_saved = True
-                    if session_id:
-                        meta(f"  再见！本次全程对话已保存，使用 /resume {session_id} 可恢复")
+                    _end_reason = "exit"
+                    text = (f"  再见！本次全程对话已保存，使用 /resume {session_id} 可恢复"
+                            if session_id else "  再见！")
+                    if ui is not None:
+                        # 常驻 UI 下延迟到 UI 停止后再打印，保证固定落在输入框下方
+                        _farewell = text
                     else:
-                        meta("  再见！")
-                    console.print()
+                        meta(text)
+                        console.print()
                     break
                 elif cmd == "clear":
                     console.clear()
@@ -1638,9 +2064,14 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         cancel_pending_approvals()
                     except Exception:
                         pass
+                    from plugins.hook_manager import trigger_session_end, trigger_session_start
+                    _old_sid = getattr(agent_cli.agent, "_session_id", None)
+                    _old_msgs = list(agent_cli.agent.messages)
                     agent_cli.agent.clear_history()
+                    trigger_session_end(_old_sid, _old_msgs, source="cli", reason="clear")
+                    trigger_session_start(getattr(agent_cli.agent, "_session_id", None), source="cli")
                     meta("  对话历史已清除")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "back":
                     if arg.strip():
@@ -1648,7 +2079,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                     else:
                         _back_pending = True
                         meta("  下一条输入将转入后台执行（输入 / 开头的命令可取消）")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "help":
                     items = []
@@ -1659,7 +2090,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                     for name, label, usage in items:
                         pad = " " * (width - _disp_width(label) + 2)
                         meta(f"  /{name:<15} {label}{pad}—  {usage}")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "hook":
                     from plugins.hook_manager import hook_manager
@@ -1681,19 +2112,33 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                             meta("  🔌 Hook 插件:")
                             for p in hook_plugins:
                                 meta(f"    • {p}")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "skill":
                     # 子命令: /skill remove <name>（delete 为别名）
                     sub, _, sub_arg = arg.partition(" ")
                     if sub.strip() in ("remove", "delete"):
                         target_name = sub_arg.strip()
+                        if not target_name and _repl_ui is not None:
+                            names, options = [], []
+                            for s in JifyCLI._get_skills():
+                                if isinstance(s, dict):
+                                    for name, desc in s.items():
+                                        names.append(name)
+                                        options.append(_fit(f"{name}  {desc or '(无描述)'}", 60))
+                            if not options:
+                                meta("  (无)")
+                                continue
+                            idx = _repl_ui.pick(options)
+                            if idx is None:
+                                continue
+                            target_name = names[idx]
                         if not target_name:
                             meta("  用法: /skill remove <name>")
                         else:
                             for line in _remove_skill(target_name):
                                 meta(line)
-                        divider()
+                        # divider()
                         continue
 
                     # 列出所有 skill
@@ -1731,29 +2176,47 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                             meta(f"    ⚠ 读取失败: {e}")
                     else:
                         meta("    (无)")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "model":
                     if not arg:
-                        meta(f"  当前模型: {agent_cli.config.model}")
                         names = agent_cli.config.model_names
-                        if names:
+                        ui = _repl_ui
+                        if names and ui is not None:
+                            # 常驻 chrome：弹出选择列表（↑↓ 选、Enter 确认、Esc 取消）
                             # active_model_name 仅在 /model 切换后才有值；启动时为 None，
                             # 此时实际用的是 models[0]，需回退到首项才能标出当前。
                             active = agent_cli.config.active_model_name or names[0]
-                            meta("  已配置模型:")
+                            options = []
                             for n in names:
                                 mc = agent_cli.config.get_model_config(n)
-                                # 按 name 判定而非 model 字段：不同配置项可能指向同一个
-                                # 实际模型 ID（如两个 glm-5.4 走不同 base_url），
-                                # 按 model 比较会让多项同时显示为当前
-                                marker = " ← 当前" if n == active else ""
-                                meta(f"    {n}  ({mc.provider if mc else '?'}){marker}")
+                                options.append(f"{n}  ({mc.provider if mc else '?'})")
+                            cur = names.index(active) if active in names else 0
+                            idx = ui.pick(options, current=cur)
+                            if idx is None:
+                                continue
+                            arg = names[idx]
+                            if arg == active:
+                                meta(f"  已是当前模型: {active}")
+                                # divider()
+                                continue
                         else:
-                            meta("  (未配置多模型，使用顶层 provider/model 字段)")
-                        meta(f"  用法: /model <model_name>")
-                        divider()
-                        continue
+                            meta(f"  当前模型: {agent_cli.config.model}")
+                            if names:
+                                active = agent_cli.config.active_model_name or names[0]
+                                meta("  已配置模型:")
+                                for n in names:
+                                    mc = agent_cli.config.get_model_config(n)
+                                    # 按 name 判定而非 model 字段：不同配置项可能指向同一个
+                                    # 实际模型 ID（如两个 glm-5.4 走不同 base_url），
+                                    # 按 model 比较会让多项同时显示为当前
+                                    marker = " ← 当前" if n == active else ""
+                                    meta(f"    {n}  ({mc.provider if mc else '?'}){marker}")
+                            else:
+                                meta("  (未配置多模型，使用顶层 provider/model 字段)")
+                            meta(f"  用法: /model <model_name>")
+                            # divider()
+                            continue
                     # 先校验模型名：不存在的名字不该闪一下 spinner
                     if not agent_cli.config.get_model_config(arg):
                         names = agent_cli.config.model_names
@@ -1763,39 +2226,43 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         else:
                             meta(f"  ✗ 未配置多模型列表，无法切换")
                             meta(f"  请在 config.yaml 的 models 字段中配置模型")
-                        divider()
+                        # divider()
                         continue
                     # 先同步确认目标模型此刻可连通，通了才真的切：切到一个连不通
                     # 的端点上，当前这轮对话直接废掉，派生参数也一起被改成错的。
                     # 这一步只判连通性（单次、极小输出），不推断窗口 —— 窗口
                     # 只来自 name 标注与系列映射。
-                    with console.status(
-                        "  正在检查模型连通性... (checking connectivity)",
-                        spinner="dots",
-                        spinner_style=JifyTheme.SUBTLE,
-                    ):
+                    with busy("  正在检查模型连通性 (checking connectivity)..."):
                         ok = agent_cli.config.activate_model(arg, verify=True)
                     if not ok:
                         reason = (agent_cli.config.last_activate_error
                                   or "连通性检查失败 (connectivity check failed)")
                         meta(f"  ✗ 未切换，仍使用当前模型 (not switched, keeping current model)")
                         meta(f"    {reason}")
-                        divider()
+                        # divider()
                         continue
                     agent_cli.agent.clear_reasoning_content()
                     meta(f"  已切换模型 → {arg}")
                     meta(f"    provider: {agent_cli.config.provider}")
                     meta(f"    base_url: {agent_cli.config.base_url}")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "refresh_config":
                     for line in agent_cli.refresh_config():
                         meta(line)
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "approve":
                     from tools.approval import set_no_approve, is_no_approve
                     val = arg.strip().lower()
+                    if not val and _repl_ui is not None:
+                        opts = [("yes", "开启审批（工具调用前需确认）"),
+                                ("no", "关闭审批（免审批模式，工具直接放行）")]
+                        cur = 1 if is_no_approve() else 0
+                        idx = _repl_ui.pick([f"{k}  {d}" for k, d in opts], current=cur)
+                        if idx is None:
+                            continue
+                        val = opts[idx][0]
                     if val == "no":
                         set_no_approve(True)
                         meta("  ✓ 已关闭审批（免审批模式，工具直接放行）")
@@ -1809,11 +2276,19 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta(f"  当前审批: {state}")
                         meta("  用法: /approve no  关闭审批")
                         meta("        /approve yes 重新开启")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "tools":
                     engine = agent_cli.cli_console._output
                     val = arg.strip().lower()
+                    if not val and _repl_ui is not None:
+                        opts = [("full", "参数完整展示（不截断）"),
+                                ("brief", "参数摘要展示（长参数折成短预览）")]
+                        cur = 0 if engine.show_tool_full else 1
+                        idx = _repl_ui.pick([f"{k}  {d}" for k, d in opts], current=cur)
+                        if idx is None:
+                            continue
+                        val = opts[idx][0]
                     if val in ("full", "on", "yes"):
                         engine.show_tool_full = True
                         meta("  ✓ 工具参数完整展示（不截断）")
@@ -1827,7 +2302,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                         meta(f"  当前工具展示: {state}")
                         meta("  用法: /tools full   参数完整展示")
                         meta("        /tools brief  参数折成短预览")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "compact":
                     # 手动压缩：不检查阈值，用户要求压就压。同步调用摘要模型，
@@ -1835,24 +2310,20 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                     # force = 允许丢弃最旧内容：只在压缩请求本身超窗时生效，
                     # 这是「宁可有损也要压下」的显式授权。
                     force = arg.strip().lower() in ("force", "-f", "--force", "yes", "on")
-                    with console.status(
-                        "  正在压缩上下文..." + ("（允许丢弃最旧内容）" if force else ""),
-                        spinner="dots",
-                        spinner_style=JifyTheme.SUBTLE,
-                    ):
+                    with busy("  正在压缩上下文..." + ("（允许丢弃最旧内容）" if force else "")):
                         try:
                             info = agent_cli.agent.compact_now(force=force)
                         except KeyboardInterrupt:
                             meta("  ✗ 压缩已取消，上下文保持原样")
-                            divider()
+                            # divider()
                             continue
                         except Exception as e:
                             meta(f"  ✗ 压缩失败: {e}")
-                            divider()
+                            # divider()
                             continue
                     if not info["ok"]:
                         meta(f"  ✗ 未压缩: {info['reason']}")
-                        divider()
+                        # divider()
                         continue
                     saved = info["before_tokens"] - info["after_tokens"]
                     pct = (saved / info["before_tokens"] * 100
@@ -1864,7 +2335,7 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                          f"{info['after_tokens']:,}（省 {saved:,}, 约 {pct:.0f}%）")
                     if info["after_tokens"] >= info["before_tokens"]:
                         meta("    注: 摘要比原文更长，历史已折叠但总量未降")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "sessions":
                     try:
@@ -1893,30 +2364,56 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                                          f"{_fit(last, 24)}")
                     except Exception as e:
                         meta(f"  ⚠ 加载失败: {e}")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "resume":
+                    if not arg and _repl_ui is not None:
+                        try:
+                            sessions = agent_cli.agent.list_sessions(limit=20)
+                        except Exception as e:
+                            meta(f"  ⚠ 加载失败: {e}")
+                            continue
+                        if not sessions:
+                            meta("  (无历史会话)")
+                            continue
+                        options = []
+                        for s in sessions:
+                            sid = s.get("id", "?")
+                            created = _short_time(s.get("created_at", "?"))
+                            model = s.get("model", "?")
+                            count = s.get("message_count", 0)
+                            first = " ".join((s.get("first_user_message") or "").split())
+                            options.append(f"{sid}  {created}  {model}  ({count} 条)  {_fit(first, 40)}")
+                        idx = _repl_ui.pick(options)
+                        if idx is None:
+                            continue
+                        arg = sessions[idx].get("id", "")
                     if not arg:
                         meta("  用法: /resume <session_id>")
                         meta("  先用 /sessions 查看可用会话")
-                        divider()
+                        # divider()
                         continue
                     try:
+                        from plugins.hook_manager import trigger_session_end, trigger_session_start
+                        _old_sid = getattr(agent_cli.agent, "_session_id", None)
+                        _old_msgs = list(agent_cli.agent.messages)
                         agent_cli.agent.load_conversation(arg)
+                        trigger_session_end(_old_sid, _old_msgs, source="cli", reason="resume")
+                        trigger_session_start(arg, source="cli", resumed=True)
                         meta(f"  已加载会话 {arg}")
                     except Exception as e:
                         meta(f"  ⚠ 加载失败: {e}")
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "learn":
                     history = _extract_session_history(agent_cli.agent)
                     if not history.strip():
                         meta("  当前会话暂无内容可学习")
-                        divider()
+                        # divider()
                         continue
                     _chat_with_interrupt(
                         agent_cli, _LEARN_PROMPT.format(history=history))
-                    divider()
+                    # divider()
                     continue
                 elif cmd == "jify":
                     try:
@@ -1925,36 +2422,32 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                             "浏览当前目录下的项目，了解下整体的架构，把最终的理解生成Jify.md写在当前目录下")
                     except Exception as e:
                         meta(f"  ⚠ 了解项目失败: {e}")
-                    divider()
+                    # divider()
                     continue
 
                 else:
                     meta(f"  未知命令: /{cmd}，输入 /help 查看可用命令")
-                    divider()
+                    # divider()
                     continue
 
-            console.print() # 空行
-
-            # 显示用户消息
-            meta(f"You · {datetime.now().strftime('%H:%M')}")
-            console.print(Text(f"{user_input.strip()}", style="bold"))
-
-            # AI 回复
-            meta(f"Jify · {datetime.now().strftime('%H:%M')}")
+            # 用户消息已在提交时由输入框回显进 scrollback（❯ ...，见 _echo_submitted），
+            # 这里直接起一轮回复；回答结束不再打分隔线，下一行直接是底部输入框。
             _chat_with_interrupt(agent_cli, user_input)
-            divider()
 
     except (EOFError, KeyboardInterrupt):
-        console.print()
-        divider()
+        # divider()
         session_id = agent_cli.agent.save_conversation()
         _conversation_saved = True
-        if session_id:
-            meta(f"  再见！本次全程对话已保存，使用 /resume {session_id} 可恢复")
+        text = (f"  再见！本次全程对话已保存，使用 /resume {session_id} 可恢复"
+                if session_id else "  再见！")
+        if ui is not None:
+            _farewell = text
         else:
-            meta("  再见！")
-        console.print()
+            console.print()
+            meta(text)
+            console.print()
     except Exception as e:
+        _end_reason = "error"
         console.print()
         console.print(Text(f"  ⚠ 错误: {e}", style=JifyTheme.RED))
     finally:
@@ -1963,10 +2456,20 @@ def main_loop(think_stream: bool = False, safe_exec: bool = False,
                 agent_cli.agent.save_conversation()
             except Exception:
                 pass  # 静默忽略保存失败
+        # Hook session_end：进程退出前触发一次（/exit、EOF、Ctrl+C、异常都走到这里）
+        try:
+            from plugins.hook_manager import trigger_session_end
+            trigger_session_end(
+                getattr(agent_cli.agent, "_session_id", None),
+                list(agent_cli.agent.messages),
+                source="cli", reason=_end_reason,
+            )
+        except Exception:
+            pass
         agent_cli.cli_console.stop_p2p_listener()
         JifyCLI.cleanup_p2p()
         agent_cli.evolution.shutdown(wait=False)
-        _hard_exit()
+        _hard_exit(_farewell)
 
 
 def single_turn(user_input: str, think_stream: bool = False, safe_exec: bool = False,
@@ -1988,6 +2491,15 @@ def single_turn(user_input: str, think_stream: bool = False, safe_exec: bool = F
         console.print()
         meta("  [已中断]")
     finally:
+        try:
+            from plugins.hook_manager import trigger_session_end
+            trigger_session_end(
+                getattr(agent_cli.agent, "_session_id", None),
+                list(agent_cli.agent.messages),
+                source="cli", reason="exit",
+            )
+        except Exception:
+            pass
         agent_cli.cli_console.stop_p2p_listener()
         JifyCLI.cleanup_p2p()
         agent_cli.evolution.shutdown(wait=False)
@@ -1995,6 +2507,8 @@ def single_turn(user_input: str, think_stream: bool = False, safe_exec: bool = F
 
 def main() -> None:
     ensure_jify_home()
+    from logging_setup import setup_logging
+    setup_logging(debug=os.environ.get("JIFY_DEBUG") == "1")
 
     parser = argparse.ArgumentParser(description="Jify CLI", allow_abbrev=False)
     subparsers = parser.add_subparsers(dest="command", help="子命令")
@@ -2067,6 +2581,8 @@ def _reject_unknown_args(unknown: List[str]) -> None:
 
 def _run_gateway(args: argparse.Namespace) -> None:
     """启动 Jify Gateway 服务。"""
+    from logging_setup import setup_logging
+    setup_logging(debug=os.environ.get("JIFY_DEBUG") == "1")
     from gateway import app as gw_app
     import uvicorn
 

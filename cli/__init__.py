@@ -2,9 +2,9 @@
 from .console import CLIConsole
 from .app import (
     JifyCLI,
-    SlashCompleter,
+    # SlashCompleter,  # 2026-12-19 注释掉：Tab 补全下线
     SLASH_COMMANDS,
-    divider,
+    # divider,
     meta,
     read_input,
     main_loop,
@@ -15,9 +15,9 @@ from .app import (
 __all__ = [
     "CLIConsole",
     "JifyCLI",
-    "SlashCompleter",
+    # "SlashCompleter",  # 2026-12-19 注释掉：Tab 补全下线
     "SLASH_COMMANDS",
-    "divider",
+    # "divider",
     "meta",
     "read_input",
     "main_loop",

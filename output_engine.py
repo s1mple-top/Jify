@@ -24,6 +24,7 @@ from rich.markup import escape, MarkupError
 from rich.text import Text
 from rich.cells import cell_len
 from rich.markdown import Heading, HorizontalRule
+from rich.segment import Segment
 
 # rich 上游把 H1 硬编码为居中（LEVEL_ALIGN h1=center，h2-h6 全左对齐）。CLI 对话
 # 输出里正文全左对齐，唯独 H1 居中会打断视觉动线，这里统一改为左对齐。
@@ -47,6 +48,31 @@ class _AnswerMarkdown(Markdown):
     """正文用 Markdown：仅替换 hr 元素，其余解析行为与 upstream 一致。"""
 
     elements = {**Markdown.elements, "hr": _SilentRule}
+
+
+class _AnswerBlock:
+    """助手正文块：渲染子 renderable 并裁掉行尾空白（Rich 会把段落/表格行
+    补到整宽，直接进 scrollback 会拖一串空格）。
+    """
+
+    def __init__(self, child) -> None:
+        self.child = child
+
+    def __rich_console__(self, console, options):
+        segments = console.render(self.child, options)
+        for line in Segment.split_lines(segments):
+            while line and not line[-1].text.strip():
+                line.pop()
+            if line:
+                last = line[-1]
+                stripped = last.text.rstrip()
+                if stripped != last.text:
+                    line = line[:-1]
+                    if stripped:
+                        line.append(Segment(stripped, last.style, last.control))
+            if line:
+                yield from line
+            yield Segment("\n")
 
 # Team 状态栏框线：仅保留列间竖线（│），无顶部/底部横线、无左右边框，
 # 用于把多个 worker 的实时细节在状态栏里竖线分割并列展示。
@@ -216,11 +242,13 @@ class OutputEngine:
         "Use /model <name> to switch language models",
         "Use /sessions to list recent conversations",
         "Use /resume <id> to continue a past session",
-        "Use /compact to compress the conversation into a summary",
+        "Context auto-compacts near the limit; /compact lets you do it manually anytime",
         "Use /clear to reset conversation history",
         "Use /jify to analyze the project in your current directory",
         "Use /exit to quit Jify",
     ]
+
+    SHOW_TIPS = False  # 状态栏下方 tips 行暂不展示（TIPS 轮播能力保留，改 True 恢复）
 
     _TOOL_DISPLAY_KEY = {
         "read_file": "path",
@@ -278,6 +306,22 @@ class OutputEngine:
 
         self._input_active = threading.Event()  # 初始 cleared = 非活跃
         self._pending_output: list = []
+
+        # 常驻 REPL chrome（cli.repl_ui.ReplUI）。装上后不再起 Rich Live：
+        # 状态行交给 chrome 渲染、输出直接 print（由 patch_stdout 打到 chrome 上方）。
+        self._chrome: Any = None
+        # chrome 路径的状态栏推送节流基准（30fps，见 _tick_frame）
+        self._chrome_last_push: float = 0.0
+        # chrome 路径的输出合批：每次 console.print 经 patch_stdout 走一次
+        # run_in_terminal（擦掉 chrome → 写文本 → 整块重画输入区）。一行一
+        # print 就会一行一抖，所以先攒 ~60ms 再合并成一次写出。
+        self._chrome_pending: list = []
+        self._chrome_flush_lock = threading.Lock()
+        self._chrome_flush_timer: Any = None
+
+    def attach_chrome(self, host: Any) -> None:
+        """接管状态栏与输出通道（常驻 UI 模式）。host 需实现 set_status(renderable|None)。"""
+        self._chrome = host
 
     # Properties
     @property
@@ -849,11 +893,21 @@ class OutputEngine:
 
     # Lifecycle
     def start_round(self) -> None:
+        # 本轮已经点亮（调用方在进入 loop 前先调过一次，loop 内再调一次）：
+        # 不重掷文案、不重启动画线程，否则状态栏文案会在同一轮里跳变一次
+        if self._live_active:
+            return
         if self._session_start_time == 0.0:
             self._session_start_time = time.time()
 
         self._phrase = random.choice(self.THINK_PHRASES)
         self._model_phase = "idle"
+
+        if self._chrome is not None:
+            # 常驻 UI 模式：状态行由 chrome 渲染，不起 Rich Live（会和 prompt_toolkit 抢终端）
+            self._live_active = True
+            self._start_animation()
+            return
 
         if self._live is None or not self._live_active:
             self._live = Live(
@@ -881,6 +935,10 @@ class OutputEngine:
 
     def stop_live(self) -> None:
         self._stop_animation()
+        if self._chrome is not None:
+            self._live_active = False
+            self._chrome.set_status(None)
+            return
         with self._anim_lock:
             if self._live and self._live_active:
                 self._live.update("")
@@ -889,6 +947,10 @@ class OutputEngine:
                 self._live_active = False
 
     def restart_live(self) -> None:
+        if self._chrome is not None:
+            self._live_active = True
+            self._start_animation()
+            return
         # 与 stop_live / 动画线程共用 _anim_lock，串行化对 _live 的替换，
         # 防止审批恢复动画与中断清理并发时出现两个 Live 并存导致终端状态错乱。
         with self._anim_lock:
@@ -909,16 +971,19 @@ class OutputEngine:
 
     def finalize(self) -> None:
         self.stop_live()
+        self._flush_chrome_pending()
         self._flush_pending()
-        import sys
-        self._console.file.flush()
-        sys.stdout.flush()
-        try:
-            termios.tcdrain(sys.stdout.fileno())
-        except termios.error:
-            pass
-        # 中断/结束统一恢复终端到 sane 状态，防止 exec 子进程或审批遗留 raw/-echo
-        restore_terminal_sane()
+        if self._chrome is None:
+            # 常驻 UI 模式下终端由 Application 独占：碰 termios / tcdrain 会把它打乱
+            import sys
+            self._console.file.flush()
+            sys.stdout.flush()
+            try:
+                termios.tcdrain(sys.stdout.fileno())
+            except termios.error:
+                pass
+            # 中断/结束统一恢复终端到 sane 状态，防止 exec 子进程或审批遗留 raw/-echo
+            restore_terminal_sane()
         # _input_active 由 main_loop 唯一控制，finalize 不再越权重置
         self._stream_buffer = ""
         self._session_start_time = 0.0
@@ -1002,7 +1067,28 @@ class OutputEngine:
             if now_tip - self._tip_last_tick > 5.0:
                 self._tip_index = (self._tip_index + 1) % len(self.TIPS)
                 self._tip_last_tick = now_tip
-            tip_text = self.TIPS[self._tip_index] if not team_snapshot and not todos_snapshot and not wf_status and not subagent_snapshot else ""
+            tip_text = self.TIPS[self._tip_index] if (self.SHOW_TIPS and not team_snapshot
+                                                       and not todos_snapshot and not wf_status
+                                                       and not subagent_snapshot) else ""
+
+            if self._chrome is not None:
+                if self._live_active:
+                    # 常驻 UI 模式：状态行推给 chrome 渲染（不碰终端）。
+                    # 30fps 上限：每次 set_status 都会触发 chrome 整帧重绘，
+                    # 60fps 全额推送在流式高峰会把帧预算挤爆掉成不均匀的
+                    # 低帧率；计时/计数/wave（绝对时间驱动相位）在 30fps 下
+                    # 感知不到差别。缓动仍在下方按 60fps 推进，这里只是屏幕采样变稀。
+                    now_push = time.monotonic()
+                    if now_push - self._chrome_last_push < 1 / 30:
+                        return
+                    self._chrome_last_push = now_push
+                    self._chrome.set_status(
+                        self.status_line(phrase, elapsed, sent, recv,
+                                         time.monotonic() * 3.0, phase,
+                                         wf_status, team_snapshot, todos_snapshot,
+                                         subagents=subagent_snapshot or None,
+                                         tip=tip_text))
+                return
 
             if self._live is not None and self._live_active:
                 wave = time.monotonic() * 3.0
@@ -1042,6 +1128,9 @@ class OutputEngine:
                 self._anim_recv_target = recv
 
     def update_status(self, phrase: str, elapsed: float, sent: int, recv: int) -> None:
+        if self._chrome is not None:
+            # 状态行由动画线程按当前状态重画，这里不用另行触发
+            return
         # 必须与动画线程 / queue_output 共用 _anim_lock：Rich 的
         # process_renderables 在 Live._lock 内算完「光标上移 N 行」就释放锁，
         # 真正写终端时已无保护（见 start_round 处注释）。不加锁的 refresh
@@ -1054,6 +1143,18 @@ class OutputEngine:
 
     # Output
     def queue_output(self, renderable) -> None:
+        if self._chrome is not None:
+            # 常驻 UI 模式：输出由 patch_stdout 路由到 chrome 上方的 scrollback，
+            # 输入期间也能直接打（不再需要 _pending_output 压着）。
+            # 合批：先入队，~60ms 后合并成一次 console.print（减少 chrome 重绘）。
+            with self._chrome_flush_lock:
+                self._chrome_pending.append(renderable)
+                if self._chrome_flush_timer is None:
+                    t = threading.Timer(0.06, self._flush_chrome_pending)
+                    t.daemon = True
+                    self._chrome_flush_timer = t
+                    t.start()
+            return
         # append 与 _flush_pending 必须共用 _anim_lock：后者是「遍历完再
         # clear()」，若生产者在遍历结束、clear() 之前落进来，该条会被一并
         # 清掉且从未打印（静默丢失）。
@@ -1073,7 +1174,28 @@ class OutputEngine:
             else:
                 self._console.print(renderable)
 
+    def _flush_chrome_pending(self) -> None:
+        """把攒下的 chrome 输出合并成一次 console.print。
+
+        多条时用 rich.Group 直接拼（一次 run_in_terminal，只擦一次 chrome），
+        渲染结果与逐条 print 一致。
+        """
+        with self._chrome_flush_lock:
+            items = self._chrome_pending
+            self._chrome_pending = []
+            self._chrome_flush_timer = None
+        if not items:
+            return
+        if len(items) == 1:
+            self._console.print(items[0])
+            return
+        from rich.console import Group
+        self._console.print(Group(*items))
+
     def set_input_active(self, active: bool) -> None:
+        if self._chrome is not None:
+            # 常驻 UI 下 chrome 一直在，输出无需按输入态攒批
+            return
         if active:
             self._input_active.set()
             return
@@ -1086,6 +1208,9 @@ class OutputEngine:
             self._flush_pending()
 
     def prepare_for_input(self) -> None:
+        if self._chrome is not None:
+            # 终端由常驻 Application 独占，这里碰 termios / 光标会把它打乱
+            return
         # prompt_toolkit 进入前先恢复终端到 sane 状态，兜底修复上次交互遗留的
         # raw / -echo 等异常模式，确保本次输入可正常回显与读取。
         restore_terminal_sane()
@@ -1125,11 +1250,13 @@ class OutputEngine:
             self._tool_gap_pending = False
             self.queue_output(Text(""))
         if self._has_table(text):
-            for renderable in self._render_table_segments(text):
-                self.queue_output(renderable)
+            renderables = self._render_table_segments(text)
         else:
-            md = self.cached_markdown(text)
-            self.queue_output(md)
+            renderables = [self.cached_markdown(text)]
+        if not renderables:
+            return
+        # 整段回答一起渲染（表格分段也是同一块正文的延续），行尾空白统一裁掉
+        self.queue_output(_AnswerBlock(Group(*renderables)))
 
     # Table rendering
     @staticmethod
@@ -1449,9 +1576,9 @@ class OutputEngine:
         """按「最终回答」的管线输出一段完整文本。
 
         与正常回复收尾走同一条路（flush_stream_buffer(is_final=True)）：
-        分隔线、表格分段渲染、ANSI 清理全部一致。供 /back 这类
+        行尾空白裁切、表格分段渲染、ANSI 清理全部一致。供 /back 这类
         「不在流式轮内、但要按正常回答排版」的输出使用 —— 直接
-        console.print(Markdown(text)) 会漏掉分隔线与表格处理。
+        console.print(Markdown(text)) 会漏掉行尾裁切与表格处理。
         """
         if not text.strip():
             return
@@ -1466,8 +1593,7 @@ class OutputEngine:
     def flush_stream_buffer(self, is_final: bool = False) -> None:
         if self._stream_buffer.strip():
             if is_final:
-                # 这里已经会插一个空行；顺手消费掉工具后的待补空行，
-                # 否则最终回答前会出现「空行 + --- + 空行」两段留白。
+                # 正文前留一个空行，隔开上一条工具行 / 用户输入行。
                 self._tool_gap_pending = False
                 self.queue_output(Text(""))
                 # 固定长度分隔线：用 Text 直出，避免交给 Markdown 解析成整行 hr
