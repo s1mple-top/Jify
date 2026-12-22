@@ -80,6 +80,11 @@ STALE_IDLE_SECONDS = 600
 # 第二次起改走 error 分支，语义上不给「再等等」的解读空间。
 WAIT_ANY_IDLE_LIMIT = 2
 
+# 异步小队任务时长上限到点后的收尾宽限期（秒）。到点不立即强杀：worker 先
+# 进一次收尾轮（只许写回类工具）把已确认的成果写回；宽限期满仍未结束，
+# 才由 wait_any 的到期检查硬取消（与同步 submit_and_wait 超时同一取消链路）。
+TASK_DEADLINE_GRACE_SEC = 90.0
+
 # leader 的固定身份标识。多处按这个字符串判定「谁在写」，因此它不是一个可以
 # 被 worker 复用的普通名字：_current_sender() 在非 worker 线程上恒返回它，
 # collect_reports / team_wait 也用它取 squad。允许重名会让 leader 的通告被
@@ -121,6 +126,14 @@ class TeamTask:
     # 已通过 team_wait_any 上报给主 Agent。防止同一个任务被等待反复返回
     # （主 Agent 每次都基于「新结果」做决策，重复上报会导致重复委派）。
     reported: bool = False
+    # 任务级 wall-clock 截止时刻（unix 秒；0 = 不设限）。异步小队派发时写入：
+    # wait_any 轮询到点即强制取消该任务（置 cancel_event + call_ctx.cancel），
+    # 与同步路径 submit_and_wait 的超时强杀同一套取消链路。流式上报已挂树的
+    # 内容不受影响，交卷按 interrupted 结算。
+    deadline: float = 0.0
+    # 时长上限到点、已触发收尾轮写回（而非被硬取消）。termination 据此
+    # 区分「超时收尾」与「超时取消」。
+    deadline_hit: bool = False
     # 由 delegate_async 提交。wait_any 只收集此类任务，避免把同步
     # delegate / delegate_parallel 的中间条目误报给主 Agent。
     async_mode: bool = False
@@ -160,6 +173,9 @@ class TeamTask:
     # 必须在派发时取，不能等到结算：结算发生在 worker 返回之后，
     # 那时再取 now 会把 worker 刚写的证据文件判成「早于本次任务」。
     tree_since: float = 0.0
+    # 这是「批末补证据」的补充任务（引擎自己派的那一轮）。标记后不再为它
+    # 递归再派补充任务，避免 worker 反复不补 evidence 时无限循环。
+    tree_followup: bool = False
     # 审批归属（会话 id）。与 cancel_event 同因：worker 是裸线程，拿不到
     # leader 侧的 contextvars，必须把派发时的归属显式带过来，否则 gateway
     # 多标签页同时跑 team 时，A 会话 worker 的审批弹窗会串到 B 会话。
@@ -1009,6 +1025,7 @@ class TeamWorker:
         squad: Optional[str] = None,
         wrapup_hint: Union[str, Callable[[int], str]] = "",
         wrapup_margin: int = 10,
+        tree: bool = False,
     ):
         self.worker_id = worker_id
         # model_client 可以是实例，也可以是返回实例的 callable（延迟解析），
@@ -1018,6 +1035,9 @@ class TeamWorker:
         self.system_prompt = system_prompt
         self.whitelist = whitelist
         self.max_iterations = max_iterations
+        # 是否为「攻击树执行者」：决定 run 结束时是否启用强制收尾轮
+        # （没交出合格 JSON / 打满轮次时，引擎再给几轮只许写回）。
+        self.tree_worker = bool(tree)
         # 轮次将尽时反复注入的提醒（空串=不启用，普通 worker 行为不变）。
         # 可以是 str，也可以是 callable(n) -> str（n 为第几次注入，便于逐次加重）。
         self.wrapup_hint = wrapup_hint
@@ -1538,6 +1558,12 @@ class TeamWorker:
         on_progress = self._build_progress_callback(task_snippet, start, tool_counter, detail, task)
 
         runner = SubagentRunner(self._resolve_model_client(), self.config)
+        # 强制收尾轮：攻击树 worker 交卷不合格（没解析出 JSON）或打满轮次时，
+        # 引擎再给几轮只许写回的收尾轮。普通 worker 不传，行为不变。
+        settlement_cfg = None
+        if self.tree_worker:
+            import squad_tree
+            settlement_cfg = squad_tree.attack_settlement()
         # 结构化终态回传口：runner 在 finally 里写入 {limit_hit, iterations}，
         # 供下面区分「模型自己收敛」与「打满上限被动退出」。
         run_meta: Dict = {}
@@ -1555,6 +1581,7 @@ class TeamWorker:
                 max_iterations=self.max_iterations,
                 wrapup_hint=self.wrapup_hint,
                 wrapup_margin=self.wrapup_margin,
+                settlement=settlement_cfg,
                 on_progress=on_progress, # 状态栏同步进展
                 interrupt_event=task.cancel_event,
                 history=self._history,
@@ -1571,10 +1598,16 @@ class TeamWorker:
                 should_stop=(lambda: self._should_stop(task))
                 if self.mailbox is not None else None,
                 out_meta=run_meta,
+                deadline=task.deadline,
             )
             task.limit_hit = bool(run_meta.get("limit_hit"))
             task.iterations = int(run_meta.get("iterations") or 0)
             task.stopped = bool(run_meta.get("stopped"))
+            task.deadline_hit = bool(run_meta.get("deadline_hit"))
+            # 超时之后靠收尾轮写出了交卷（deadline_hit + settlement）：
+            # 成果已回收，不该再算 interrupted —— 按 completed 处理，
+            # 终止类型由 deadline_hit 体现为「超时收尾」。
+            deadline_settled = bool(run_meta.get("settlement")) and task.deadline_hit
             if task.stopped:
                 # stopped 优先于 interrupted：两者可能同时置位（stop 落地的
                 # 同时也被 cancel），但对主 Agent 有意义的是「队友叫停」，
@@ -1582,7 +1615,7 @@ class TeamWorker:
                 task.status = "stopped"
                 task.stop_reason = self._stop_reason
                 task.stopped_by = self._stopped_by
-            elif task.cancel_event.is_set():
+            elif task.cancel_event.is_set() and not deadline_settled:
                 task.status = "interrupted"
             elif task.limit_hit:
                 # 必须与 completed 分开：主 Agent 只有看到 limit_hit
@@ -1709,6 +1742,17 @@ class TeamLeader:
         # 与广播的批内局部 state 同一套字段（seen/pairs/settled/baseline），区别
         # 是它跨多次 team_wait_any 存活 —— 每次轮询只增量消费新消息。
         self._tree_stream_states: Dict[str, Dict[str, Any]] = {}
+        # [TREE] 流式上报缺 evidence 的提醒记录：squad -> [{worker, actions, at}]。
+        # team_post 发提醒时写入，_broadcast_with_tree 批末对账：worker 交卷时
+        # 没补报的，再给它一轮很短的补充任务（写证据 + 同 action 原文补报）。
+        self._ev_notes: Dict[str, List[Dict[str, Any]]] = {}
+        # 异步路径下「mark 拿满后已给该小队发过 stop」的标记（发一次即可）。
+        self._marks_stop_sent: Dict[str, bool] = {}
+        # 交卷解析失败的批内反馈：squad -> {worker: 提示文案}。
+        # settle 返回 no_json / no_node_id / node_unknown 时记录，下一批派发时
+        # 把失败原因塞进该 worker 的 brief 开头（模型据此修正输出格式），
+        # 该 worker 交卷成功即清除。其它 skipped（超时/中断等非格式问题）不动。
+        self._settle_feedback: Dict[str, Dict[str, str]] = {}
         # 本 leader 所属的会话 key（空 = 默认槽位/无会话上下文）。
         # set_leader(leader, key=...) 时写入，add_worker 时下发给每个 worker，
         # 用于把它们投递的状态事件路由回正确会话。
@@ -1786,7 +1830,27 @@ class TeamLeader:
             return False
         with self._lock:
             self._tree_stream_states.pop(squad, None)
+            self._ev_notes.pop(squad, None)
+            self._marks_stop_sent.pop(squad, None)
+            self._settle_feedback.pop(squad, None)
             return self.trees.pop(squad, None) is not None
+
+    def reset_tree_failures(self, squad: str) -> Dict[str, Any]:
+        """目标环境重启/服务被关停后，还原该小队树上的旧失败权重。
+
+        没有树或没有失败节点时返回 reset=0，不新建树。树的持久化由
+        Tree.reset_failed_for_new_instance 内部完成。
+        """
+        tree = self.peek_tree(squad)
+        if tree is None:
+            import squad_tree
+            tree = squad_tree.load_tree(squad)
+            if tree is None:
+                return {"ok": False, "error": f"小队 '{squad}' 还没有攻击树", "reset": 0}
+            with self._lock:
+                self.trees[squad] = tree
+        n = tree.reset_failed_for_new_instance()
+        return {"ok": True, "squad": squad, "reset": n}
 
     def _async_tree_state(self, squad: str) -> Dict[str, Any]:
         """取（或建）该小队的异步 [TREE] 流式消费状态。
@@ -1842,7 +1906,8 @@ class TeamLeader:
         if tree:
             import squad_tree
             system_prompt = (system_prompt.rstrip()
-                             + "\n\n" + squad_tree.ATTACK_WORKER_PROMPT)
+                             + "\n\n" + squad_tree.attack_worker_prompt()
+                             + "\n\n" + squad_tree.worker_cwd_block())
             if not wrapup_hint:
                 # 交卷时把当前树再摊一次：worker 跑到第 90 轮时记的 node_id
                 # 是本批开始那份，可能已经对不上了。让它现场抄。
@@ -1911,6 +1976,7 @@ class TeamLeader:
                 squad=squad,
                 wrapup_hint=wrapup_hint,
                 wrapup_margin=wrapup_margin,
+                tree=tree,
             )
             worker.mailbox = self.mailbox
             worker._roster_provider = self._roster
@@ -2436,14 +2502,20 @@ class TeamLeader:
         task_content: str,
         squad: str,
         marks_required: Optional[int] = None,
+        timeout: float = 900.0,
     ) -> str:
         """队内批量异步派发：与 team_broadcast(tree=True) 同一套定编与打法简报，
         但只入队即返回，随后用 wait_any() 回收。
 
         与 broadcast 的差别只在「不等待」：dispatch_plan 照常按树的供给定编
-        （树未展开只派 1 个侦察兵；已展开派 min(队内人数, 可探索节点数)），
+        （树未展开派最多 2 个侦察兵；已展开派 min(队内人数, 可探索节点数)），
         每人拿到自己的「首选起点 + 打法简报」，同批共享黑板作用域（squad），
         结果由 wait_any() 回收时逐条挂树。
+
+        timeout 是任务级 wall-clock 上限（秒，默认 900，与轮次上限 max_iterations
+        并行生效，任一先到为准）：wait_any 轮询到点对在途 worker 强制取消
+        （与同步 broadcast 的到期强杀同一条取消链路），已通过 [TREE] 流式
+        上报挂树的内容不受影响。0 = 不设限。
         """
         err = self._validate_task_content(task_content)
         if err is not None:
@@ -2493,6 +2565,11 @@ class TeamLeader:
         briefs: Dict[str, str] = {}
         for wid in dispatched:
             brief = plan.get("briefs", {}).get(wid, "")
+            # 上一批交卷解析失败的人：失败原因塞进 brief 开头（同广播路径）
+            with self._lock:
+                fb = self._settle_feedback.get(squad, {}).get(wid, "")
+            if fb:
+                brief = fb + "\n" + brief
             content = squad_tree.task_text(
                 tree_obj, goal=task_content, extra=brief,
                 scout=bool(plan.get("scout")))
@@ -2505,6 +2582,7 @@ class TeamLeader:
                 blackboard_task_id=squad,
                 tree_squad=squad,
                 tree_since=since,
+                deadline=(time.time() + float(timeout)) if timeout and timeout > 0 else 0.0,
             )
             task.async_mode = True
             with self._lock:
@@ -2531,7 +2609,109 @@ class TeamLeader:
             },
             "tasks": out_tasks,
             "briefs": briefs,
+            "task_timeout_sec": (float(timeout) if timeout and timeout > 0 else 0),
         }, ensure_ascii=False)
+
+    def _record_settle_feedback(self, squad: str, out: Optional[Dict]) -> None:
+        """批末记录/清除交卷解析失败反馈（下一批派发时塞给本人）。
+
+        三种格式失败记录文案：no_json（没解析出 JSON）/ no_node_id（缺
+        node_id）/ node_unknown（node_id 在树上不存在）；交卷成功即清除。
+        其它 skipped（exec_error / stopped_early 等非格式问题）不动 —— 超时
+        不代表格式坏了，不该拿格式反馈污染它的下一批。
+        """
+        if not squad or not isinstance(out, dict):
+            return
+        wid = str(out.get("worker") or "")
+        if not wid:
+            return
+        reason = str(out.get("reason") or "")
+        with self._lock:
+            bucket = self._settle_feedback.setdefault(squad, {})
+            if out.get("skipped") and reason in ("no_json", "no_node_id",
+                                                "node_unknown"):
+                tail = str(out.get("raw_tail") or "").strip()[-120:]
+                if reason == "no_json":
+                    why = "最终回复里没解析出 JSON 对象（前后缀文字或格式跑偏）"
+                elif reason == "no_node_id":
+                    why = "JSON 有了但缺 node_id 字段"
+                else:
+                    why = (f"node_id {out.get('node_id') or ''!r} 在树上不存在"
+                           "（要抄树里节点行首的 n...）")
+                bucket[wid] = (
+                    "## 上批交卷反馈（先读这个）\n\n"
+                    f"你上一批的交卷解析失败：{why}。"
+                    + (f"原文尾部：…{tail}\n" if tail else "\n")
+                    + "本批交卷必须严格按「输出格式」：只输出一个 JSON 对象，"
+                    "不要在 JSON 外加任何说明文字；node_id 从树上节点行首"
+                    "原样抄。\n"
+                )
+            elif not out.get("skipped"):
+                bucket.pop(wid, None)
+
+    def _async_evidence_followup(self, tree_obj, squad: str,
+                                 task: "TeamTask") -> Dict[str, Any]:
+        """异步路径的批末对账：把该 worker 没补报的缺证据节点列出来，
+        再发一条很短的补充任务（delegate_async tree=True 入队）。
+
+        只在任务结束、结果已经 settle 回树之后调用。
+        """
+        import squad_tree
+        wid = task.worker_id or ""
+        since = task.tree_since or 0.0
+        pending: List[str] = []
+        # ① 扫树：该 worker 本批未核验的成功节点（交卷 JSON 路径）
+        for act in self._unverified_nodes(tree_obj, since, [wid]).get(wid, []):
+            if act not in pending:
+                pending.append(act)
+        # ② team_post 提醒过的（提醒后已补报的跳过）
+        notes = self.take_missing_evidence_notes(squad, since, worker_id=wid)
+        for note in notes:
+            for act in note.get("actions") or []:
+                node = squad_tree.find_batch_node(tree_obj, wid, act, since)
+                if node is None or getattr(node, "verified", False):
+                    continue
+                if act not in pending:
+                    pending.append(act)
+        if not pending:
+            return {}
+        content = self._evidence_followup_content(pending)
+        res_raw = self.delegate_async(content, worker_id=wid,
+                                      stop_scope="delegation", tree=True)
+        try:
+            res = json.loads(res_raw)
+        except Exception:
+            res = {}
+        if res.get("ok") and res.get("task_id"):
+            t2 = self._tasks.get(res["task_id"])
+            if t2 is not None:
+                t2.tree_followup = True
+        return {"worker": wid, "actions": pending,
+                "task_id": res.get("task_id"), "dispatched": bool(res.get("ok"))}
+
+    def _stop_squad_on_marks_done(self, squad: str, tree_obj) -> Optional[Dict[str, Any]]:
+        """异步路径的「mark 拿满即叫停」：往黑板写一条 squad 作用域的 stop。
+
+        同步路径靠 delegate_scope_batch(stop_when=marks_done) 提前取消在途
+        worker；异步路径没有 batch 等待循环，只能与 worker 写 stop 同一套
+        机制：leader 写一条 kind="stop" 的记录（target 用小队名 → 落到该队
+        作用域、task_id=None 对所有任务生效），在途 worker 在下一个检查点
+        读到就停手。每个小队只发一次。
+        """
+        if not tree_obj.marks_done():
+            return None
+        with self._lock:
+            if self._marks_stop_sent.get(squad):
+                return None
+            self._marks_stop_sent[squad] = True
+        got = len(tree_obj.marks)
+        need = tree_obj.marks_required
+        res = self.post_message(
+            sender=LEADER_ID,
+            text=f"【目标达成】已拿到全部目标（{got}/{need}），其余在途任务停手收工。",
+            kind="stop", target=squad,
+        )
+        return {"stop": res, "marks": f"{got}/{need}"}
 
     def _settle_async_tree(self, task: "TeamTask") -> Dict[str, Any]:
         """把一条异步任务的结果挂回它所属小队的攻击树。
@@ -2549,6 +2729,18 @@ class TeamLeader:
 
         squad = task.tree_squad or ""
         out: Dict[str, Any] = {"squad": squad}
+        # 终止类型：主 Agent 判断「这轮为什么是空的」用 —— 同样是 skipped，
+        # 轮次耗尽（可重派一个短任务补交）与执行失败（该换人/换方向）处置不同。
+        # interrupted = deadline 到期强杀（异步路径下唯一的 cancel 来源就是
+        # wait_any 的到期检查；外部 Ctrl+C 也会落到这里，语义上同为「被中断」）。
+        out["termination"] = (
+            "轮次耗尽" if task.limit_hit else
+            "超时取消" if task.status == "interrupted" else
+            "超时收尾" if task.deadline_hit else
+            "被叫停" if task.stopped else
+            f"执行失败: {str(task.error or '')[:300]}" if task.status == "failed" else
+            "正常结束"
+        )
         try:
             text = ""
             raw = task.result
@@ -2579,14 +2771,37 @@ class TeamLeader:
                         att.get("key") or squad_tree.attempt_key(
                             str(res.get("parent") or ""), att))
             out.update(res)
+            # 异步路径同样记/清交卷反馈（delegate_squad_async 派发时塞给本人）
+            try:
+                self._record_settle_feedback(squad, res)
+            except Exception:
+                pass
             out["limit_hit"] = bool(task.limit_hit)
             out["tree_file"] = squad_tree.write_tree_file(tree_obj, squad)
             out["marks"] = {
                 "required": tree_obj.marks_required,
                 "got": len(tree_obj.marks),
-                "items": list(tree_obj.marks.values()),
+                "items": tree_obj.marks_list(),
                 "done": tree_obj.marks_done(),
             }
+            # 异步路径的「mark 拿满即叫停」：写法与同步路径的 stop_when 等效，
+            # 让还在跑的其他 worker 在下一个检查点停手。
+            try:
+                stopped = self._stop_squad_on_marks_done(squad, tree_obj)
+                if stopped:
+                    out["marks_stop"] = stopped
+            except Exception:
+                pass
+            # 异步路径的批末对账：这条任务上报时提醒过缺 evidence、又没补报的，
+            # 再给它发一条很短的补充任务（异步入队，主 Agent 下次 wait_any 回收）。
+            try:
+                if not out["marks"]["done"] and not task.tree_followup:
+                    fu = self._async_evidence_followup(tree_obj, squad, task)
+                    if fu:
+                        out["evidence_followup"] = fu
+                        out["tree_file"] = squad_tree.write_tree_file(tree_obj, squad)
+            except Exception:
+                pass
         except Exception as e:                      # noqa: BLE001
             out["error"] = f"{type(e).__name__}: {e}"
         return out
@@ -2683,6 +2898,19 @@ class TeamLeader:
             # 吃到最新流式上报。
             _consume_streams(pool)
 
+            # 任务级到期强杀（两段式）：deadline 到点时 worker 自己会先进入
+            # 收尾轮（只许写回类工具）把成果写回；这里只在宽限期（grace）
+            # 也过了仍未结束时才硬取消 —— 取消链路与同步 submit_and_wait
+            # 超时一致（cancel_event + call_ctx.cancel，长命令由 killer 收掉）。
+            # 已通过 [TREE] 流式挂树的内容不受影响，交卷按 interrupted 结算。
+            _now = time.time()
+            for t in pool:
+                if (t.deadline
+                        and _now >= t.deadline + TASK_DEADLINE_GRACE_SEC
+                        and not t.is_terminal
+                        and not t.cancel_event.is_set()):
+                    _cancel_team_task(t)
+
             if done:
                 break
             if not pool:
@@ -2696,12 +2924,14 @@ class TeamLeader:
             time.sleep(0.3)
 
         completed = []
+        engine = get_output_engine()
         for t in candidates:
             rec = {
                 "task_id": t.id,
                 "worker_id": t.worker_id,
                 "status": t.status,
                 "limit_hit": t.limit_hit,
+                "deadline_hit": t.deadline_hit,
                 "stopped": t.stopped,
                 "stop_reason": t.stop_reason or None,
                 "stopped_by": t.stopped_by or None,
@@ -2713,8 +2943,31 @@ class TeamLeader:
             # 开了攻击树的任务：把结果挂回该队的树。tree_squad 为 None 时
             # （普通 team 协作的绝大多数情况）这段一行都不执行。
             if t.tree_squad:
-                rec["tree"] = self._settle_async_tree(t)
+                tree_out = self._settle_async_tree(t)
+                rec["tree"] = tree_out
+                # 交卷解析失败不静默：skip 的原因 + 终止类型提升到顶层，
+                # 主 Agent 不用翻 tree 子结构也能看到「这轮是空的、为什么」。
+                if tree_out.get("skipped"):
+                    rec["settle_skipped"] = (
+                        f"{tree_out.get('reason') or 'unknown'}"
+                        f"（{tree_out.get('termination') or '未知终止'}）"
+                        "：本 worker 无任何内容挂树"
+                    )
             completed.append(rec)
+            # 结果已交给 leader：清掉状态栏这张已完成卡片（与 delegate() 收尾
+            # 同一口径），否则它会一直留到同 worker 被派下一轮或整轮 finalize()。
+            # 只在该 worker 没在跑下一轮时清 —— 排队中的新任务可能已经接手，
+            # 无条件清会抹掉它刚写进去的状态行。
+            with self._lock:
+                w = self._workers.get(t.worker_id)
+            if w is not None and w.busy:
+                continue
+            if engine:
+                engine.clear_team_worker(t.worker_id)
+            _emit_team_update(t.worker_id, None, clear=True, key=self.team_key)
+            # 快照同步清：否则重连会把已收尾的 worker 补回来，右栏出现幽灵条目
+            if w is not None:
+                w._last_info = None
 
         now = time.time()
         running_out = []
@@ -2764,6 +3017,36 @@ class TeamLeader:
             "idle": idle,
             "message": "暂无 worker 在途任务" if idle else None,
         }
+        # 空闲 worker 列表（只对本批涉及的小队）：主 Agent 拿到 completed 后
+        # 据此判断「还有槽位空着，树里有可探索节点就立刻补派下一批」，不用再
+        # 去翻 team_status。普通 team 协作（无 squad 归属）不出现这个字段，
+        # 返回结构与之前完全一致。
+        squads = set()
+        for t in list(candidates) + list(running):
+            w = self._workers.get(t.worker_id)
+            sq = t.tree_squad or (w.squad if w is not None else None)
+            if sq:
+                squads.add(sq)
+        if squads:
+            with self._lock:
+                payload["idle_workers"] = sorted(
+                    wid for wid, w in self._workers.items()
+                    if w.squad in squads and not w.busy
+                )
+            # 全树一屏摘要给主 Agent（planner）：它写下一轮 task 之前先看这个 ——
+            # 哪些状态立住了、哪些还能打、还差几个目标。普通 team 协作没有
+            # squad 归属，不会出现这个字段。
+            try:
+                import squad_tree
+                digests = {}
+                for sq in sorted(squads):
+                    tree_obj = self.peek_tree(sq)
+                    if tree_obj is not None:
+                        digests[sq] = squad_tree.tree_digest(tree_obj, sq)
+                if digests:
+                    payload["tree_digest"] = digests
+            except Exception:
+                pass
         # 只在确实消费到流式上报时才多这个字段：普通 team 协作（tree=False）
         # 的返回结构与之前完全一致，调用方不用改解析逻辑。
         if streamed:
@@ -3090,6 +3373,10 @@ class TeamLeader:
                 stop_scope=stop_scope,
                 stop_seq_baseline=baseline,
                 blackboard_task_id=scope_id,
+                # 任务级时长上限：到点 worker 自己先进入收尾轮写回，宽限期
+                # （TASK_DEADLINE_GRACE_SEC）后才由本侧硬取消 —— 与异步路径
+                # 的两段式超时同一套处置。
+                deadline=(time.time() + float(timeout)) if timeout and timeout > 0 else 0.0,
             ), wid))
 
         with self._lock:
@@ -3126,12 +3413,16 @@ class TeamLeader:
             return {"task_id": t.id, "worker_id": wid, "status": t.status,
                     "result": raw, "error": t.error,
                     "limit_hit": t.limit_hit, "iterations": t.iterations,
+                    "deadline_hit": t.deadline_hit,
                     "stopped": t.stopped,
                     "stop_reason": t.stop_reason or None,
                     "stopped_by": t.stopped_by or None}
 
         try:
             deadline = time.time() + timeout
+            # 两段式超时（与异步路径同口径）：到 deadline worker 自己先进入
+            # 收尾轮写回；宽限期也过了仍未结束才硬取消。
+            hard_deadline = deadline + TASK_DEADLINE_GRACE_SEC
             next_tick = 0.0
             while pending:
                 if on_tick is not None and time.time() >= next_tick:
@@ -3165,7 +3456,7 @@ class TeamLeader:
                         hit = False
                     if hit:
                         break
-                if time.time() >= deadline:
+                if time.time() >= hard_deadline:
                     for t, wid, _fut in pending:
                         # 与 submit_and_wait 同口径：超时只是本侧放弃，必须
                         # 显式置取消信号，否则 Worker 会被占满 max_iterations
@@ -3232,8 +3523,8 @@ class TeamLeader:
             tree: 为 True 时启用该小队的攻击树。任务文本会附上整棵树（让它自己
                 挑节点往下打），结果回来后逐条挂成子节点。树按 squad 累积，
                 跨批可见 —— 上一批试过什么、为什么不行，下一批看得到。
-                派活按树的供给动态定编（dispatch_plan）：树还没展开时只派 1 个
-                侦察兵；已展开时派 min(队内人数, 可探索节点数) 个，各带一份
+                派活按树的供给动态定编（dispatch_plan）：树还没展开时派最多 2 个
+                侦察兵（外围面 / 内容面各一）；已展开时派 min(队内人数, 可探索节点数) 个，各带一份
                 打法简报。worker 的 [TREE] 黑板消息会即时挂树（不等交卷）。
                 默认 False，行为与不开树时完全一致。
             marks_required: 开树时才有意义。要拿到几个目标（mark）才算
@@ -3284,6 +3575,136 @@ class TeamLeader:
             tasks, worker_ids, timeout,
             share_task_id=True, stop_scope="delegation",
         )
+
+    def note_missing_evidence(self, worker_id: str, actions: List[str]) -> None:
+        """记下 team_post 提醒过的「缺 evidence 的尝试」，供批末对账。"""
+        if not actions:
+            return
+        with self._lock:
+            w = self._workers.get(worker_id)
+            squad = w.squad if w is not None else None
+            self._ev_notes.setdefault(squad or "", []).append({
+                "worker": worker_id, "actions": list(actions), "at": time.time(),
+            })
+
+    def take_missing_evidence_notes(self, squad: str, since: float,
+                                    worker_id: str = "") -> List[Dict[str, Any]]:
+        """取走本批（at >= since）的缺证据记录，旧的留着（不影响后续批）。
+
+        worker_id 非空时只取该 worker 的记录（异步路径一次只结算一条任务，
+        不能把同队其他人还没结算的欠账一起取走）。
+        """
+        with self._lock:
+            notes = self._ev_notes.get(squad) or []
+            keep, out = [], []
+            for n in notes:
+                hit = n.get("at", 0) >= since and (
+                    not worker_id or n.get("worker") == worker_id)
+                (out if hit else keep).append(n)
+            self._ev_notes[squad] = keep
+        return out
+
+    @staticmethod
+    def _evidence_followup_content(actions: List[str]) -> str:
+        """批末补证据的补充任务文案（广播与异步两条路径共用）。"""
+        import squad_tree
+        lines = "\n".join(f"- {a}" for a in actions)
+        return (
+            "## 补充任务：补 evidence（很短，不要做新尝试）\n\n"
+            "你之前用 team_post 上报过下面这些成功尝试，但没填 evidence，"
+            "现在它们被记为「未核验」（分数压到 0.1）：\n\n"
+            + lines + "\n\n"
+            "只做这几步：\n"
+            "1. 用 write_file 把这些尝试的原始回显/响应写到证据目录 "
+            f"`{squad_tree.EVIDENCE_DIR}/ev/xxx.txt`\n"
+            "2. 把证据补报上去，两种方式任选其一：\n"
+            "   (a) team_post 一条 `[TREE]` 上报：node_id 用你原来上报时的父节点 id"
+            "（**必须和原来一模一样，不要换**），attempts 里每条带 **action 原文"
+            "（和原上报一模一样）** + `target`/`what`（**也和原来一致，不要改写**）"
+            " + `evidence` 填 write_file 返回的路径\n"
+            "   (b) 直接在本次最终返回的 JSON 里给出同样的 `node_id` + `attempts`"
+            "（action 原文 + target/what 原值 + evidence 路径）—— 系统会并进原节点\n"
+            "   node_id / action / target / what 任何一项改了写法，都会被当成新尝试"
+            "另建节点，原节点仍是未核验\n"
+            "3. 不要做新尝试；完成后回复「已补」即可\n"
+        )
+
+    def _unverified_nodes(self, tree_obj, since: float,
+                          worker_ids=None) -> Dict[str, List[str]]:
+        """本批「success 但没有可核验证据」的节点 → {worker_id: [action, ...]}。
+
+        不依赖 team_post 的提醒记录：worker 不用 [TREE] 流式上报、只在交卷
+        JSON 里写时，提醒那一步根本没发生过，但缺证据这件事照样发生。
+        所以批末直接扫树：created_at >= since、outcome=success、verified=False。
+        """
+        out: Dict[str, List[str]] = {}
+        wset = set(worker_ids or [])
+        for n in tree_obj.nodes.values():
+            if n.created_at < since - 5:
+                continue
+            if wset and n.worker_id and n.worker_id not in wset:
+                continue
+            if n.outcome != "success" or getattr(n, "verified", True):
+                continue
+            wid = n.worker_id or ""
+            if not wid:
+                continue
+            out.setdefault(wid, []).append(n.action)
+        return out
+
+    def _evidence_followup(self, tree_obj, squad: str, since: float,
+                           state: Dict[str, Any],
+                           settle_record=None,
+                           worker_ids=None) -> Dict[str, Any]:
+        """批末对账：本批「success 但缺可核验证据」的节点，给该 worker
+        再派一轮很短的补充任务（write_file + 同 action 原文补报）。
+
+        两个来源合并（去重后的 action 原文）：
+        1. team_post 提醒过的记录（流式上报路径）
+        2. 直接扫树的未核验成功节点（交卷 JSON 路径，worker 没用 [TREE] 时）
+        返回 {} 表示无欠账，否则返回 {workers, actions, records}。
+        """
+        import squad_tree
+        pending: Dict[str, List[str]] = {}
+
+        # ① 扫树：本批未核验的成功节点
+        for wid, acts in self._unverified_nodes(tree_obj, since, worker_ids).items():
+            pending.setdefault(wid, [])
+            for a in acts:
+                if a not in pending[wid]:
+                    pending[wid].append(a)
+
+        # ② team_post 里提醒过的（提醒之后可能已补报 → 跳过）
+        notes = self.take_missing_evidence_notes(squad, since)
+        for note in notes:
+            wid = str(note.get("worker") or "")
+            for act in note.get("actions") or []:
+                node = squad_tree.find_batch_node(tree_obj, wid, act, since)
+                if node is None or getattr(node, "verified", False):
+                    continue
+                if act not in pending.setdefault(wid, []):
+                    pending[wid].append(act)
+        pending = {k: v for k, v in pending.items() if v}
+        if not pending:
+            return {}
+        items = []
+        for wid, acts in pending.items():
+            items.append({"worker_id": wid,
+                          "content": self._evidence_followup_content(acts)})
+        recs = self.delegate_scope_batch(
+            items, squad, timeout=120.0, stop_scope="delegation",
+            on_tick=lambda: self._consume_tree_stream(tree_obj, squad, state, since),
+        )
+        records = []
+        for rec in recs or []:
+            if isinstance(rec, dict) and callable(settle_record):
+                records.append(settle_record(rec))
+        try:
+            squad_tree.write_tree_file(tree_obj, squad)
+        except Exception:
+            pass
+        return {"workers": list(pending.keys()), "actions": pending,
+                "records": records}
 
     def _consume_tree_stream(self, tree_obj, squad: str, state: Dict[str, Any],
                              since: float, all_tasks: bool = False) -> None:
@@ -3371,8 +3792,8 @@ class TeamLeader:
         名字，概念上就不必再记一个 id。跨批的黑板记录不会重复投递（游标已
         推进），但树是独立累积的 —— 每批都把完整树重新渲染进任务文本。
 
-        派活按 `dispatch_plan` 动态定编：树还没展开（只有 root）时只派 1 个
-        侦察兵做广度普查；已展开时派 min(队内人数, 可探索节点数) 个，每人
+        派活按 `dispatch_plan` 动态定编：树还没展开（只有 root）时派最多 2 个
+        侦察兵做广度普查（外围面 / 内容面分工）；已展开时派 min(队内人数, 可探索节点数) 个，每人
         一份打法简报（按首选节点内容选）。等待期间通过 on_tick 消费黑板上的
         [TREE] 流式上报（即时挂树，失败不留空白）。
         """
@@ -3380,7 +3801,7 @@ class TeamLeader:
 
         tree_obj = self.get_tree(squad)
         if marks_required is not None:
-            # 多目标（多个 flag / 多台主机）：全队要拿够 N 个目标才算达成。
+            # 多目标（多个目标 / 多台主机）：全队要拿够 N 个目标才算达成。
             # 写在树上而不是本批局部变量：后续同小队的批次沿用（传 None 不清）。
             try:
                 tree_obj.marks_required = max(1, min(50, int(marks_required)))
@@ -3400,6 +3821,12 @@ class TeamLeader:
         items = []
         for wid in dispatched:
             brief = plan.get("briefs", {}).get(wid, "")
+            # 上一批交卷解析失败的人：把失败原因塞进 brief 开头，让它这批
+            # 就修正输出格式（格式坏习惯不改，批批都会死在同一处）。
+            with self._lock:
+                fb = self._settle_feedback.get(squad, {}).get(wid, "")
+            if fb:
+                brief = fb + "\n" + brief
             content = squad_tree.task_text(
                 tree_obj, goal=task_content, extra=brief,
                 scout=bool(plan.get("scout")))
@@ -3413,21 +3840,37 @@ class TeamLeader:
 
         def _settle_record(rec: Dict) -> Dict:
             """把一条已完成任务的交卷内容挂树，返回 settled 条目。"""
+            # 终止类型与异步路径同一套口径：让 leader 一眼看出
+            # 「这轮为什么是空的」。
+            def _termination(r: Dict) -> str:
+                if not isinstance(r, dict):
+                    return "未知终止"
+                return ("轮次耗尽" if r.get("limit_hit") else
+                        "超时取消" if str(r.get("error") or "").startswith("任务超时") else
+                        "超时收尾" if r.get("deadline_hit") else
+                        "被叫停" if r.get("status") == "stopped" else
+                        f"执行失败: {str(r.get('error') or '')[:300]}"
+                        if r.get("error") else "正常结束")
+
             if not isinstance(rec, dict) or rec.get("error"):
-                return {
+                out = {
                     "worker": rec.get("worker_id") if isinstance(rec, dict) else "?",
                     "skipped": True,
                     "reason": "exec_error",
                     "error": str(rec.get("error"))[:200] if isinstance(rec, dict) else "",
                 }
+                out["termination"] = _termination(rec if isinstance(rec, dict) else {})
+                return out
             if rec.get("status") == "stopped" and not rec.get("result"):
                 # stop_when 命中后被提前取消的在途分支：没有交卷内容可 settle
-                return {
+                out = {
                     "worker": rec.get("worker_id") or "?",
                     "skipped": True,
                     "reason": "stopped_early",
                     "iterations": rec.get("iterations"),
                 }
+                out["termination"] = _termination(rec)
+                return out
             raw = rec.get("result")
             # result 是 delegate 的 JSON 包装，拆出 worker 原文
             text = ""
@@ -3451,6 +3894,7 @@ class TeamLeader:
                         str(out.get("parent") or ""), att))
             out["limit_hit"] = bool(rec.get("limit_hit"))
             out["iterations"] = rec.get("iterations")
+            out["termination"] = _termination(rec)
             return out
 
         # 每个 worker 一交卷就立刻挂树：mark 及时进 tree，stop_when 才能在第一
@@ -3487,12 +3931,40 @@ class TeamLeader:
             else:
                 settled.append(_settle_record(rec))
 
+        # 批末记账：解析失败的记反馈（下批塞给本人），成功的清反馈。
+        for out in settled:
+            try:
+                self._record_settle_feedback(squad, out)
+            except Exception:
+                pass
+
+        # 引擎兜底：team_post 提醒过缺 evidence、worker 交卷时又没补报的，
+        # 再给它一轮很短的补充任务把证据补上（问清「提醒有没有被遵守」）。
+        followup: Dict[str, Any] = {}
+        try:
+            if not tree_obj.marks_done():
+                followup = self._evidence_followup(tree_obj, squad, since, state,
+                                                   _settle_record, worker_ids)
+        except Exception:
+            followup = {}
+
         tree_file = squad_tree.write_tree_file(tree_obj, squad)
         done = tree_obj.marks_done()
+        # mark 是 worker 的单方声称：真伪只有主 Agent（掌握外部反馈）能判。
+        # 拿满时把判断材料递过去，而不是让 done=true 直接被当成「任务完成」。
+        marks_hint = None
+        if done:
+            marks_hint = (
+                "marks 已满（见 items 的 name/evidence/worker）。这些是 worker 的"
+                "单方声称，未经外部确认。若尚未提交/验证，请先确认再收工；"
+                "发现是假目标就继续派批。"
+            )
         return json.dumps({
             "squad": squad,
             "tree": True,
             "tree_file": tree_file,
+            "evidence_followup": followup,
+            "marks_hint": marks_hint,
             "dispatch": {
                 "scout": bool(plan.get("scout")),
                 "dispatched": dispatched,
@@ -3503,7 +3975,7 @@ class TeamLeader:
             "marks": {
                 "required": tree_obj.marks_required,
                 "got": len(tree_obj.marks),
-                "items": list(tree_obj.marks.values()),
+                "items": tree_obj.marks_list(),
                 "done": done,
             },
             "nodes": tree_obj.stats()["total_nodes"],

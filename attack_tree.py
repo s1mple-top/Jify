@@ -4,7 +4,7 @@
 为什么是树不是基因（GA）：
 - 渗透步骤强序贯，第三步能不能做取决于第二步成不成
 - 中间状态可保留（拿到 shell 就在那），不需要整链重跑
-- GA 变异一次要重打全程，在「状态不可重放」的靶场上既贵又蠢
+- GA 变异一次要重打全程，在「状态不可重放」的目标环境上既贵又蠢
 
 结构约定：
 - 节点 = 一次尝试（在这个父状态下试了什么、结果如何、留下了什么新状态）
@@ -14,7 +14,7 @@
 这棵树同时是探索记录和交接文档：失败的尝试也建节点，因为「这里试过、
 为什么不行」对后来者与成功同样有用。
 
-这里不是 MCTS：渗透没有便宜的 playout（一次模拟就是真打一次靶场），
+这里不是 MCTS：渗透没有便宜的 playout（一次模拟就是真打一次目标环境），
 访问次数没有统计意义，所以没有 UCB、没有回溯统计。
 
 选哪个节点往下打由模型自己决定：每批把整棵树渲染给它，它挑一个 node_id
@@ -57,7 +57,7 @@ def norm_action(text: str) -> str:
     return _PUNCT_RE.sub("", (text or "").lower())[:120]
 
 
-# ── 信息素类型 ──────────────────────────────────────────────────
+# 信息素类型
 #
 # 每条尝试的结果都往黑板写一条「信息素」，带类型和权重。类型只描述
 # 「这条信号是什么」（原始发现/假设/已控/已提权/新目标/已验证/死路），
@@ -80,7 +80,7 @@ PHEROMONES = {
     "access":     "已获得访问：shell / 会话 / 可用凭据",
     "privilege":  "已提权：root / 管理员",
     "target":     "新目标：内网主机、新端点、新网段",
-    "verified":   "已确认的成果：flag / 关键数据（外部平台判定通过）",
+    "verified":   "已确认的成果：目标成果 / 关键数据（外部平台判定通过）",
     "deadend":    "死路：这条路不通",
 }
 
@@ -99,6 +99,57 @@ _PHEROMONE_WORDS = (
     ("recon", ("扫描", "侦察", "探测", "指纹", "端口", "目录", "robots", "banner",
                "版本", "首页", "参数枚举", "nmap", "whois", "子域名", "源码")),
 )
+
+
+# 资产类型：跨批可复用的事实，归到「资产」而不是「尝试节点」。
+# 节点回答「试过什么」，资产回答「现在知道什么」—— 已经拿到的访问、
+# 凭据、端点这些会反复被引用的结构化信息，写进节点 state 的文字里
+# 既重复又会失真，所以单独存一份、节点只引用。
+ASSET_TYPES = ("host", "endpoint", "cred", "session")
+
+
+def normalize_asset_key(asset_type: str, raw_key: str) -> str:
+    """资产规范键：去多余空白；host 大小写不敏感，统一转小写。"""
+    key = " ".join(str(raw_key or "").split())
+    if asset_type == "host":
+        key = key.lower()
+    return key[:200]
+
+
+def _trim_asset_value(v, depth: int = 0):
+    """限制单条资产数据的体积，避免 worker 把整份响应写进 data 撑爆树。"""
+    if isinstance(v, str):
+        return v[:400]
+    if isinstance(v, (int, float, bool)) or v is None:
+        return v
+    if isinstance(v, list):
+        if depth >= 3:
+            return [str(x)[:80] for x in v[:10]]
+        return [_trim_asset_value(x, depth + 1) for x in v[:30]]
+    if isinstance(v, dict):
+        if depth >= 3:
+            return {}
+        return {str(k)[:60]: _trim_asset_value(val, depth + 1)
+                for k, val in list(v.items())[:25]}
+    return str(v)[:200]
+
+
+def _merge_asset_data(old, new):
+    """两次上报的数据合并：dict 递归合并，list 取并集，其余新值覆盖旧值。"""
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = dict(old)
+        for k, v in new.items():
+            out[k] = _merge_asset_data(out.get(k), v) if k in out else v
+        return out
+    if isinstance(old, list) and isinstance(new, list):
+        out = list(old)
+        for x in new:
+            if x not in out:
+                out.append(x)
+        return out
+    if new in (None, "", [], {}):
+        return old
+    return new
 
 
 def derive_pheromone(action: str, parent: str = "", default: str = "") -> str:
@@ -144,9 +195,16 @@ class Node:
     parent: Optional[str]
     # 尝试了什么（动作原文，可复制复现；root 为 "起点"）
     action: str = ""
+    # 这条尝试打的目标的最短唯一标识（URL 路径 / 文件绝对路径 / host:port / elf:file#func…）。
+    # 判重身份键的一半：hash(归一化 target + what) 命中已有节点 → 同一件事，supplement 并入。
+    # 题型无关（什么形态都行），提不出明确目标时留空 → 回落文本判定。
+    target: str = ""
+    # 动作类（recon/brute/inject/read/upload/write/privesc/lateral/…）。
+    # 判重身份键的另一半。与 target 配合：同目标不同动作不合并。
+    what: str = ""
     # 为什么试这个（依据：版本、报错、目录、指纹、前人线索）
     basis: str = ""
-    # 尝试后确立的状态（成功时：已控主机 / 已获凭证 / 已知服务）
+    # 尝试后确立的状态（成功时：已控主机 / 已获凭证 / 已知服务 + 可重建步骤）
     state: str = ""
     # 观察到的结果（成功与失败都写；失败时就是「为什么不通」）
     result: str = ""
@@ -167,12 +225,19 @@ class Node:
     status: str = "pending"
     # 该节点被回传的次数
     visits: int = 0
+    # 旧环境上的失败：目标环境重启/服务被关停后由 reset_failed_for_new_instance
+    # 标记。权重已还原为 1，渲染时注明「旧实例」，不参与「已耗尽」统计。
+    stale: bool = False
     # 子树下观察到的最好分数（fitness），不是本节点自身分数
     best: float = 0.0
     # 本节点自身这一步拿到的分数
     self_score: float = 0.0
     # 证据指针（artifact 路径），供事后核对
     evidence: str = ""
+    # 证据是否通过核验（文件存在、非空、本批期间产生）。
+    # 未核验的成功节点保留 success、不降权，但渲染时标注「未核验」，
+    # 免得后来者把它当成已确认的结论。旧存档缺该字段按 True 处理。
+    verified: bool = True
     children: List[str] = field(default_factory=list)
     # 执行这一步的个体。用于把分数记到人头上（C 阶段战绩），也便于复现。
     worker_id: str = ""
@@ -188,6 +253,8 @@ class Node:
             "id": self.id,
             "parent": self.parent,
             "action": self.action,
+            "target": self.target,
+            "what": self.what,
             "basis": self.basis,
             "state": self.state,
             "result": self.result,
@@ -200,6 +267,8 @@ class Node:
             "best": round(self.best, 3),
             "self_score": round(self.self_score, 3),
             "evidence": self.evidence,
+            "verified": self.verified,
+            "stale": self.stale,
             "children": self.children,
             "worker_id": self.worker_id,
         }
@@ -210,6 +279,8 @@ class Node:
             "id": self.id,
             "parent": self.parent,
             "action": self.action,
+            "target": self.target,
+            "what": self.what,
             "basis": self.basis,
             "state": self.state,
             "result": self.result,
@@ -223,6 +294,8 @@ class Node:
             "best": self.best,
             "self_score": self.self_score,
             "evidence": self.evidence,
+            "verified": self.verified,
+            "stale": self.stale,
             "children": list(self.children),
             "worker_id": self.worker_id,
             "created_at": self.created_at,
@@ -249,6 +322,8 @@ class Node:
             id=str(data.get("id") or ""),
             parent=data.get("parent"),
             action=str(data.get("action") or ""),
+            target=str(data.get("target") or ""),
+            what=str(data.get("what") or ""),
             basis=str(data.get("basis") or ""),
             state=str(data.get("state") or ""),
             result=str(data.get("result") or ""),
@@ -262,6 +337,8 @@ class Node:
             best=_f("best", 0.0),
             self_score=_f("self_score", 0.0),
             evidence=str(data.get("evidence") or ""),
+            verified=bool(data.get("verified", True)),
+            stale=bool(data.get("stale", False)),
             children=[str(c) for c in children],
             worker_id=str(data.get("worker_id") or ""),
             created_at=_f("created_at", time.time()),
@@ -320,7 +397,7 @@ class Tree:
 
         # 已拿到的目标标记。树是跨批累积的载体，目标进度也是同一层级的事实，
         # 小队级（而非某一次运行级）拥有它。
-        # 键是归一化后的值，用来去重 —— 「flag1」与「flag10」互相包含，
+        # 键是归一化后的值，用来去重 —— 「目标1」与「目标10」互相包含，
         # 用包含匹配会把两个目标算成一个，直接导致提前收工，所以只做全等。
         # 值保留原始写法，便于展示。
         self.marks: Dict[str, str] = {}
@@ -334,6 +411,12 @@ class Tree:
         # 不用 Node 表示：通道不是「一次尝试」，而是可反复使用的基础设施。
         self.pivots: List[Dict] = []
         self._pivot_seq: int = 0
+
+        # 已知资产（host / endpoint / cred / session）：树上的公共事实区，
+        # 与节点互补 —— 节点记「试过什么」，这里记「现在知道什么」。
+        # 结构：{asset_key: {asset_key, type, key, data, nodes, worker_id,
+        #                   reports, created_at, updated_at}}
+        self.assets: Dict[str, Dict] = {}
 
     # 跳板通道
     def add_pivot(self, listen: str, proxy_type: str = "socks5",
@@ -368,7 +451,77 @@ class Tree:
         with self._lock:
             return [dict(p) for p in self.pivots]
 
-    # ── JSON 持久化 ──────────────────────────────────────────────
+    # 已知资产（公共事实区）
+    def upsert_asset(self, asset_type: str, key: str,
+                     data: Optional[Dict] = None,
+                     node_id: str = "", worker_id: str = "") -> Optional[Dict]:
+        """登记/合并一条资产。同一个 (type, key) 只存一份，后续上报合并进 data。
+
+        返回资产记录的副本；type 非法或 key 为空时返回 None（不报错，
+        单条脏数据不该让整批 settle 失败）。
+        """
+        atype = str(asset_type or "").strip().lower()
+        if atype not in ASSET_TYPES:
+            return None
+        key = normalize_asset_key(atype, key)
+        if not key:
+            return None
+        data = _trim_asset_value(data if isinstance(data, dict) else {}, 0)
+        asset_key = f"{atype}:{key}"
+        now = time.time()
+        with self._lock:
+            cur = self.assets.get(asset_key)
+            if cur is None:
+                cur = {
+                    "asset_key": asset_key,
+                    "type": atype,
+                    "key": key,
+                    "data": {},
+                    "nodes": [],
+                    "worker_id": worker_id,
+                    "reports": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                self.assets[asset_key] = cur
+            cur["data"] = _merge_asset_data(cur.get("data") or {}, data)
+            if node_id and node_id not in cur["nodes"]:
+                cur["nodes"].append(node_id)
+                cur["nodes"] = cur["nodes"][-20:]
+            if worker_id:
+                cur["worker_id"] = worker_id
+            cur["reports"] = int(cur.get("reports") or 0) + 1
+            cur["updated_at"] = now
+            self._persist_locked()
+            return dict(cur)
+
+    def upsert_assets(self, items, node_id: str = "",
+                      worker_id: str = "") -> List[Dict]:
+        """批量登记资产。items 为 worker 上报的 [{"type","key","data"}] 列表。
+
+        返回成功写入的资产键列表（失败的条目静默跳过）。
+        """
+        out: List[Dict] = []
+        for it in (items or []):
+            if not isinstance(it, dict):
+                continue
+            rec = self.upsert_asset(
+                it.get("type") or "",
+                it.get("key") or it.get("name") or "",
+                it.get("data") if isinstance(it.get("data"), dict) else it.get("value"),
+                node_id=node_id, worker_id=worker_id)
+            if rec:
+                out.append({"asset_key": rec["asset_key"], "type": rec["type"],
+                            "key": rec["key"]})
+        return out
+
+    def list_assets(self, asset_type: Optional[str] = None) -> List[Dict]:
+        with self._lock:
+            vals = [dict(a) for a in self.assets.values()
+                    if asset_type is None or a.get("type") == asset_type]
+        return vals
+
+    # JSON 持久化
     def attach_store(self, path) -> None:
         """挂上持久化路径（之后每次变更都会原子写盘）。"""
         self.store_path = Path(path) if path else None
@@ -388,6 +541,7 @@ class Tree:
             "mark_hint": self.mark_hint,
             "pivots": [dict(p) for p in self.pivots],
             "pivot_seq": self._pivot_seq,
+            "assets": [dict(a) for a in self.assets.values()],
             "nodes": {nid: n.to_snapshot() for nid, n in self.nodes.items()},
         }
 
@@ -436,7 +590,8 @@ class Tree:
             return fresh
         marks = data.get("marks")
         if isinstance(marks, dict):
-            tree.marks = {str(k): str(v) for k, v in marks.items()}
+            # 兼容两种形态：旧存档值是 str（名字），新版是 {name,evidence,...}
+            tree.marks = {str(k): v for k, v in marks.items()}
         try:
             tree.marks_required = max(1, int(data.get("marks_required") or 1))
         except (TypeError, ValueError):
@@ -449,6 +604,23 @@ class Tree:
             tree._pivot_seq = int(data.get("pivot_seq") or len(tree.pivots))
         except (TypeError, ValueError):
             tree._pivot_seq = len(tree.pivots)
+        raw_assets = data.get("assets")
+        if isinstance(raw_assets, list):
+            for a in raw_assets:
+                if not isinstance(a, dict):
+                    continue
+                atype = str(a.get("type") or "").strip().lower()
+                key = normalize_asset_key(atype, a.get("key") or "")
+                if atype not in ASSET_TYPES or not key:
+                    continue
+                asset_key = f"{atype}:{key}"
+                rec = dict(a)
+                rec["asset_key"] = asset_key
+                rec["type"] = atype
+                rec["key"] = key
+                rec["data"] = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+                rec["nodes"] = list(rec.get("nodes") or []) if isinstance(rec.get("nodes"), list) else []
+                tree.assets[asset_key] = rec
         return tree
 
     # 基础
@@ -464,7 +636,9 @@ class Tree:
                score: float = 0.0, *, basis: str = "", result: str = "",
                outcome: str = "", evidence: str = "",
                candidates: Optional[List[str]] = None,
-               worker_id: str = "", kind: str = "") -> Node:
+               worker_id: str = "", kind: str = "",
+               verified: bool = True,
+               target: str = "", what: str = "") -> Node:
         """在 parent 下挂一个尝试节点。
 
         同一父节点下已有同名动作 → 视为重试，走权重降档；否则新建节点：
@@ -487,15 +661,19 @@ class Tree:
                 if child is not None and norm_action(child.action) == key:
                     return self.retry_attempt(
                         child, result=result, evidence=evidence,
-                        outcome=outcome, score=score, worker_id=worker_id)
+                        outcome=outcome, score=score, worker_id=worker_id,
+                        verified=verified)
             return self._create_child(
                 parent, action=action, basis=basis, state=state, result=result,
                 outcome=outcome, evidence=evidence, worker_id=worker_id,
-                kind=kind, score=score)
+                kind=kind, score=score, verified=verified,
+                target=target, what=what)
 
     def _create_child(self, parent: Node, *, action: str, basis: str, state: str,
                       result: str, outcome: str, evidence: str,
-                      worker_id: str, kind: str, score: float) -> Node:
+                      worker_id: str, kind: str, score: float,
+                      verified: bool = True,
+                      target: str = "", what: str = "") -> Node:
         """真正建节点。调用方必须已持有 self._lock。"""
         ok = outcome == "success"
         step = self.fail_step()
@@ -503,8 +681,10 @@ class Tree:
             id=self._new_id(),
             parent=parent.id,
             action=action[:300],
+            target=target[:200],
+            what=what[:60],
             basis=basis[:600],
-            state=state[:600],
+            state=state[:1500],
             result=result[:800],
             outcome="success" if ok else "failed",
             weight=1.0 if ok else max(0.0, 1.0 - step),
@@ -519,6 +699,7 @@ class Tree:
             self_score=max(0.0, min(1.0, float(score))),
             best=max(0.0, min(1.0, float(score))),
             evidence=evidence,
+            verified=bool(verified),
             worker_id=worker_id,
         )
         self.nodes[child.id] = child
@@ -548,9 +729,54 @@ class Tree:
         with self._lock:
             return 1.0 / max(1, int(self.squad_size))
 
+    def supplement(self, node: Node, *, basis: str = "", state: str = "",
+                   result: str = "", evidence: str = "", verified: bool = False,
+                   score: float = 0.0, kind: str = "",
+                   outcome: str = "") -> Node:
+        """把交卷里的补充信息并入已有节点：只填空、不降权、不增加 attempts。
+
+        同一次尝试会在两处上报（流式 [TREE] + 终局交卷），措辞或证据常不
+        一致，去重键对不上。终局若走 expand 会命中同名查重 → retry_attempt，
+        把 attempts 翻倍、权重再降一档。所以交卷命中「本批同 worker 已挂的
+        节点」时改为补充：
+          - 空字段填上（basis / state / result）
+          - 证据已核验且原节点没有 → 补 evidence 并标 verified
+          - 分数更高 → 抬高 self_score / best（只升不降）
+          - 原判失败、这次判成功 → 改 success 并把权重拉回 1.0
+        """
+        with self._lock:
+            if not node.basis and basis:
+                node.basis = basis[:600]
+            if not node.state and state:
+                node.state = state[:1500]
+            if not node.result and result:
+                node.result = result[:800]
+            elif result and result[:200] not in (node.result or ""):
+                # 同一 (target, what) 换了输入再试（如爆破换字典）：后到的结论
+                # 不能吞掉 —— 「只填空」会让后来者只看到第一次的覆盖。
+                # 追加并封顶，与 retry_attempt 的合并口径一致。
+                merged = (node.result or "") + " / " + result
+                node.result = merged[:800]
+            if verified:
+                if not node.evidence and evidence:
+                    node.evidence = evidence[:300]
+                node.verified = True
+            if kind and not node.kind:
+                node.kind = kind
+            if score:
+                sc = max(0.0, min(1.0, float(score)))
+                if sc > node.self_score:
+                    node.self_score = sc
+                    node.best = max(node.best, sc)
+            if outcome == "success" and node.outcome != "success":
+                node.outcome = "success"
+                node.weight = 1.0
+            self._persist_locked()
+            return node
+
     def retry_attempt(self, node: Node, *, result: str = "", evidence: str = "",
                       outcome: str = "failed", score: float = 0.0,
-                      worker_id: str = "") -> Node:
+                      worker_id: str = "", verified: bool = True) -> Node:
         """再试一次已有尝试：权重按次数降档，节点保留供后来者阅读。
 
         每次失败降 node.fail_step（创建时定下的 1/N），降 N 次归零。
@@ -560,9 +786,12 @@ class Tree:
         """
         with self._lock:
             node.attempts += 1
+            # 在新环境上重试过：旧的 stale 标记不再成立
+            node.stale = False
             if outcome == "success":
                 node.outcome = "success"
                 node.weight = 1.0
+                node.verified = bool(verified)
             else:
                 step = node.fail_step or self.fail_step()
                 node.weight = max(0.0, 1.0 - node.attempts * step)
@@ -577,6 +806,25 @@ class Tree:
                 node.worker_id = worker_id
             self._persist_locked()
             return node
+
+    def reset_failed_for_new_instance(self) -> int:
+        """目标环境重启/服务被关停后，旧失败不再代表这条路走不通。
+
+        把所有失败节点的权重还原为 1、尝试计数清零并打上 stale 标记（结果文本
+        保留，历史可读）。成功的节点和 marks 不动。返回清掉的节点数。
+        """
+        with self._lock:
+            n = 0
+            for node in self.nodes.values():
+                if node.outcome == "failed" and (node.weight < 1.0 or node.attempts > 0):
+                    node.weight = 1.0
+                    node.attempts = 0
+                    node.stale = True
+                    n += 1
+            if n:
+                self._persist_locked()
+            return n
+
     def has_open_branches(self) -> bool:
         """是否还有值得继续探索的节点（只读判「收工」用）。
 
@@ -648,12 +896,18 @@ class Tree:
             cur = nxt
         return path
 
-    def record_mark(self, mark: str, evidence: str = "") -> bool:
+    def record_mark(self, mark: str, evidence: str = "",
+                    worker: str = "") -> bool:
         """记一个已拿到的目标，返回是否新增。
-        「flag1」和「flag10」互相包含，用包含匹配会把两个目标算成一个，
+        「目标1」和「目标10」互相包含，用包含匹配会把两个目标算成一个，
         直接导致提前收工。
         同一目标的不同写法靠任务提示约束（要求用简短稳定的 id），
         不靠代码猜。
+
+        记账存 {name, evidence, worker, at} 而不只是名字：mark 是 worker 的
+        单方声称（真伪由外部判定），把证据指针和上报人一起存下来，
+        调用方（主 Agent）才拿得到判断材料 —— 见 marks_list。
+        旧存档里 marks 的值是纯名字字符串，读取侧统一走 _mark_value。
         """
         key = norm_action(mark or "")
         if not key:
@@ -661,16 +915,45 @@ class Tree:
         with self._lock:
             if key in self.marks:
                 return False
-            self.marks[key] = (mark or "").strip()[:120]
+            self.marks[key] = {
+                "name": (mark or "").strip()[:120],
+                "evidence": (evidence or "").strip()[:300],
+                "worker": (worker or "").strip()[:60],
+                "at": time.time(),
+            }
             self._persist_locked()
             return True
+
+    @staticmethod
+    def _mark_value(v) -> str:
+        """兼容两种历史形态：旧存档 str / 新 dict，统一取出名字。"""
+        if isinstance(v, dict):
+            return str(v.get("name") or "")
+        return str(v or "")
+
+    def marks_list(self) -> List[Dict]:
+        """marks 的结构化视图：[{name, evidence, worker, at}]，供返回给主 Agent。"""
+        with self._lock:
+            out = []
+            for v in self.marks.values():
+                if isinstance(v, dict):
+                    out.append({
+                        "name": str(v.get("name") or "")[:120],
+                        "evidence": str(v.get("evidence") or "")[:300],
+                        "worker": str(v.get("worker") or "")[:60],
+                        "at": v.get("at"),
+                    })
+                else:
+                    out.append({"name": str(v or "")[:120],
+                                "evidence": "", "worker": "", "at": None})
+            return out
 
     def marks_done(self) -> bool:
         """目标是否拿全。单目标模式下与 score 达标等价，由调用方决定用哪个。"""
         return len(self.marks) >= max(1, int(self.marks_required))
 
     def marks_text(self, limit: int = 8) -> str:
-        got = list(self.marks.values())
+        got = [self._mark_value(v) for v in self.marks.values()]
         if not got:
             return "（暂无）"
         shown = "、".join(got[:limit])
@@ -691,6 +974,7 @@ class Tree:
             "done": done,
             "pruned": pruned,
             "best_score": round(root.best, 3),
+            "assets": len(self.assets),
         }
 
     def to_dict(self, limit: int = 80) -> Dict:
@@ -700,6 +984,7 @@ class Tree:
             "goal": self.goal,
             "stats": self.stats(),
             "pivots": self.list_pivots(),
+            "assets": self.list_assets(),
             "best_path": [
                 {"action": n.action, "state": n.state[:120], "kind": n.kind,
                  "score": round(n.self_score, 2), "evidence": n.evidence}
@@ -796,6 +1081,9 @@ def parse_worker_result(raw: str) -> Dict:
             kind_a = str(a.get("kind") or a.get("type") or "").strip().lower()
             attempts.append({
                 "action": act[:300],
+                "target": str(a.get("target") or "")[:200],
+                "what": str(a.get("what") or "")[:60],
+                "force_new": bool(a.get("force_new")),
                 "basis": str(a.get("basis") or a.get("why") or "")[:600],
                 "state": str(a.get("state") or a.get("finding") or "")[:600],
                 "result": str(a.get("result") or a.get("observed")
@@ -804,6 +1092,8 @@ def parse_worker_result(raw: str) -> Dict:
                 "score": _score(a.get("score")),
                 "evidence": str(a.get("evidence") or "")[:300],
                 "kind": kind_a if kind_a in PHEROMONES else "",
+                "assets": (a.get("assets") if isinstance(a.get("assets"), list)
+                           else [])[:20],
             })
 
     return {
@@ -819,9 +1109,12 @@ def parse_worker_result(raw: str) -> Dict:
         # 保留解析是为了不因旧格式报错（值不会被任何地方读取）。
         "task_token": str(data.get("task_token") or "")[:40],
         "no_task": bool(data.get("no_task")),
-        # 拿到了哪个目标（形态由调用方定义：flag / 凭证 / root / 数据 …）。
+        # 拿到了哪个目标（形态由调用方定义：目标串 / 凭证 / root / 数据 …）。
         # 空串表示这一步没有拿到目标。
         "mark": str(data.get("mark") or "")[:120],
+        # 逃生门：worker 判定「这次和树上被合并的那条不是同一件事」（不同参数/
+        # 不同 payload）时置 true，跳过 target 指纹合并强制新建。
+        "force_new": bool(data.get("force_new")),
         # 信息素类型：这条产出是原始发现/假设/已控/已提权/新目标/已验证。
         # 写进黑板供他人参考。
         "type": (str(data.get("type") or "").strip().lower()
@@ -832,4 +1125,7 @@ def parse_worker_result(raw: str) -> Dict:
         "deadend": dead_list[:8],
         # 尝试列表（新）：每条都会在父节点下建子节点
         "attempts": attempts,
+        # 资产（新）：跨批可复用的结构化事实（host/endpoint/cred/session）
+        "assets": (data.get("assets") if isinstance(data.get("assets"), list)
+                   else [])[:30],
     }

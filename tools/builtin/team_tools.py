@@ -151,12 +151,17 @@ def team_delegate_async(task: str, worker_id: str = None,
     description=(
         "对某个小队做批量异步派发：一次把任务按攻击树的供给分给该队成员，"
         "提交后立刻返回 task_id 列表（不阻塞），随后用 team_wait_any 回收。\n"
-        "与 team_broadcast(tree=true) 同一套派活机制：树还没展开时只派 1 个"
-        "侦察兵（SCOUT_BRIEF 广度普查）；已展开时派 min(队内人数, 可探索节点数) "
+        "与 team_broadcast(tree=true) 同一套派活机制：树还没展开时派最多 2 个"
+        "侦察兵（A 外围面、B 内容面，分工不同）；已展开时派 min(队内人数, 可探索节点数) "
         "个，每人一份「首选起点 node_id + 打法简报」。返回的 dispatch 字段说明"
         "实际派了谁，briefs 给每人的简报原文。\n"
         "同批共享黑板作用域（用 squad 本身）：互相可见黑板、stop 互相生效；"
         "结果在 team_wait_any 回收时挂回树，[TREE] 流式消息在等待期间即时挂树。\n"
+        "每个任务有两道上限并行生效：worker 轮次上限（attack_squad 建队时的"
+        " max_iterations，默认 100）和本参数的任务级时长上限（默认 900 秒），"
+        "任一先到即终止——时长到点不直接强杀：先触发一次收尾轮（只许写回类"
+        "工具）把已确认的成果写回，宽限 90 秒仍未结束才强制取消（中途长命令"
+        "一并收掉）；已挂树的流式上报保留，终止类型见 termination。\n"
         "只适用于已用 attack_squad 建好的小队；普通 team 协作请用 team_delegate_async。"
     ),
     parameters={
@@ -177,6 +182,15 @@ def team_delegate_async(task: str, worker_id: str = None,
                     "（首次默认 1）"
                 ),
             },
+            "timeout": {
+                "type": "number",
+                "description": (
+                    "任务级时长上限（秒），默认 900，与 worker 轮次上限并行生效、"
+                    "任一先到即终止；到期由 team_wait_any 强制取消并结算已产出"
+                    "内容。传 0 表示不限时长（只受轮次约束）"
+                ),
+                "default": 900,
+            },
         },
         "required": ["task", "squad"],
     },
@@ -185,12 +199,14 @@ def team_delegate_async(task: str, worker_id: str = None,
     timeout=30,
 )
 def team_delegate_squad_async(task: str, squad: str = None,
-                              marks_required: int = None) -> str:
+                              marks_required: int = None,
+                              timeout: float = 900) -> str:
     leader = get_leader()
     if leader is None:
         return json.dumps({"error": "Team 模式未启动, 请先初始化 TeamOrchestrator"})
     return leader.delegate_squad_async(task_content=task, squad=squad,
-                                       marks_required=marks_required)
+                                       marks_required=marks_required,
+                                       timeout=timeout)
 
 
 # team_wait_any — 阻塞到任一异步任务完成（first-completed）
@@ -208,6 +224,9 @@ def team_delegate_squad_async(task: str, squad: str = None,
         "警告：不要因为 timed_out 就去 team_remove_worker 杀掉正在跑的 worker——"
         "那会让已经跑很久的任务白费。\n"
         "- 没有在途任务 -> 立即返回空，说明当前无待收结果，该去派新任务了\n"
+        "返回里还带 idle_workers（本小队当前空闲的 worker）与 tree_digest"
+        "（攻击树一屏摘要：可探索节点、已确立状态、marks 进度）—— 有人空闲且树里"
+        "还有可探索节点时，直接再派下一批，不用等全员跑完。\n"
         "每个任务只会被上报一次。status 取值：completed / failed / limit_hit / "
         "interrupted / stopped。\n"
         "limit_hit 表示 worker 打满迭代上限被强制停止（没做完），"
@@ -283,8 +302,8 @@ def team_wait_any(timeout: float = 300, task_ids: list = None) -> str:
                     "整棵树，每个 worker 自己挑一个节点往下打；结果逐条挂成子节点。"
                     "树按小队累积，跨批可见 —— 上一批试过什么、为什么不行，"
                     "下一批看得到。"
-                    "派活按树的供给动态定编：树还没展开（只有 root）时只派 1 个"
-                    "侦察兵做广度普查；已展开时派 min(队内人数, 可探索节点数) 个，"
+                    "派活按树的供给动态定编：树还没展开（只有 root）时派最多 2 个"
+                    "侦察兵做广度普查（外围面 / 内容面分工）；已展开时派 min(队内人数, 可探索节点数) 个，"
                     "每人一份打法简报（返回的 dispatch 字段说明实际派了谁）。"
                     "worker 工作中用 [TREE] 黑板消息即时上报的尝试会立刻挂树"
                     "（不等交卷）；交卷 JSON 里的重复内容按 (node_id, action) 去重。"
@@ -297,7 +316,7 @@ def team_wait_any(timeout: float = 300, task_ids: list = None) -> str:
                 "description": (
                     "开树（tree=true）时才有意义：要拿到几个目标（mark）才算"
                     "全队目标达成 —— 达成后本批立即提前收工，取消其余在途 worker。"
-                    "多目标题（多个 flag / 多台主机）填目标数；不传则沿用该树"
+                    "多目标题（多个目标 / 多台主机）填目标数；不传则沿用该树"
                     "当前值（默认 1）。"
                 ),
             },
@@ -825,6 +844,20 @@ def team_post(text: str) -> str:
     result = leader.post_message(
         sender=sender, text=text, kind="progress", target="*",
     )
+    # [TREE] 上报缺 evidence 时在工具返回值里当场提醒（消息照常挂树，不拦截），
+    # 同时记一笔到 leader，批末对账：worker 没补报的话再给它一轮短任务补。
+    try:
+        import squad_tree
+        missing = squad_tree.stream_missing_actions(text)
+        hint = squad_tree.stream_missing_evidence(text) if missing else ""
+    except Exception:
+        missing, hint = [], ""
+    if hint and isinstance(result, dict):
+        result = dict(result, note=hint)
+        try:
+            leader.note_missing_evidence(sender, missing)
+        except Exception:
+            pass
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -948,3 +981,74 @@ def pivot_register(listen: str, proxy_type: str = "socks5", via_host: str = "",
         "pivot": pivot,
         "note": "已挂到攻击树顶部「可用跳板通道」，之后任何 worker 拉任务时都会看到。",
     }, ensure_ascii=False)
+
+
+# evidence_path — 取某条动作的规范证据路径（同动作 → 同路径 → 去重自动生效）
+@register_tool(
+    name="evidence_path",
+    description=(
+        "返回一条 action 的规范证据文件路径（/tmp/Jifyattack/ev/<短哈希>.txt）。\n"
+        "同一条动作所有人（同一批或不同批、不同 worker）拿到的路径相同 —— 于是\n"
+        "重复上报会被攻击树去重并自动合并成同一个节点，而不是长出重复节点。\n"
+        "用法：先 evidence_path(action) 拿路径 → 用 write_file 把回显写到该路径\n"
+        "→ 把该路径原样填进这条 attempt 的 evidence。\n"
+        "只在开了攻击树的小队里用（拿到的路径仍由 write_file 正常写）。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "这条尝试的 action 原文（要和上报 [TREE]/交卷时写的完全一致）",
+            },
+        },
+        "required": ["action"],
+    },
+    parallel_safe=True,
+)
+def evidence_path(action: str) -> str:
+    try:
+        import squad_tree
+        path = squad_tree.canonical_evidence_path(action)
+    except Exception as e:
+        return json.dumps({"error": f"生成证据路径失败: {e}"}, ensure_ascii=False)
+    return json.dumps({
+        "ok": True,
+        "path": path,
+        "note": "用 write_file 写到这个路径，然后把该路径原样填进 attempt 的 evidence。",
+    }, ensure_ascii=False)
+
+
+# attack_tree_reset_failures — 目标环境重启/服务被关停后，还原该小队树上的旧失败权重
+@register_tool(
+    name="attack_tree_reset_failures",
+    description=(
+        "目标环境重启 / 服务被关停 / 目标容器重开后，还原该小队攻击树上旧失败的权重。\n"
+        "旧环境上的失败（如 shell 随重启消失导致的报错）不代表这条路走不通，不还原会以 "
+        "w=0 压住重试；调用后这些节点权重恢复为 1 并标成「失败(旧环境)」，result 保留历史。\n"
+        "由主 Agent 在确认目标环境已重启后调用；成功节点与已拿到的目标不受影响。\n"
+        "只能对已开攻击树的小队调用。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "squad": {
+                "type": "string",
+                "description": "目标小队名",
+            },
+        },
+        "required": ["squad"],
+    },
+    parallel_safe=False,
+)
+def attack_tree_reset_failures(squad: str) -> str:
+    squad = (squad or "").strip()
+    leader = get_leader()
+    if leader is None:
+        return json.dumps({"error": "Team 模式未启动：攻击树需要一个已初始化的 TeamLeader"},
+                          ensure_ascii=False)
+    result = leader.reset_tree_failures(squad)
+    if result.get("ok"):
+        result["note"] = ("已还原旧失败节点权重；这些节点在树上标为「失败(旧环境)」，"
+                          "worker 可当作没试过重新评估")
+    return json.dumps(result, ensure_ascii=False)

@@ -705,14 +705,28 @@ class SubagentRunner:
         budget: Optional[ContextBudget] = None,
         wrapup_hint: Union[str, Callable[[int], str]] = "",
         wrapup_margin: int = 10,
+        settlement: Optional[Dict] = None,
+        deadline: float = 0.0,
     ) -> str:
         """
         执行 subagent 任务并返回最终文本结果。
 
-        Args:
-            history: 传入的历史消息（不含 system），用于跨任务保留上下文记忆。
-            out_history: 可变列表，任务结束后写入本轮完整消息（不含 system），
-                供调用方（如 TeamWorker）保存为下一次的历史。
+            Args:
+                history: 传入的历史消息（不含 system），用于跨任务保留上下文记忆。
+                out_history: 可变列表，任务结束后写入本轮完整消息（不含 system），
+                    供调用方（如 TeamWorker）保存为下一次的历史。
+                settlement: 强制收尾轮配置，None（默认）= 不启用，行为与之前完全
+                    一致。传入时须含：
+                      - prompt: 收尾指令文本（告诉模型轮次要结算了、只能写回）
+                      - tools:  收尾轮里仍可用的工具名集合（探测类应被排除）
+                      - check:  Callable[[str], bool]，最终文本算不算「合格交卷」；
+                                不合格时触发一次收尾轮
+                    可选 max_rounds（默认 4）：收尾轮内部的最大迭代数。
+                    收尾轮只在「模型自行结束但交卷不合格」或「打满 max_iterations」
+                    或「到达 deadline」三个出口触发，且整个 run 只跑一次。
+                deadline: 任务级 wall-clock 截止时刻（unix 秒；0 = 不设限）。到点不
+                    直接取消，而是先触发收尾轮（settlement）写回，宽限期内仍不结束
+                    才由调用方硬取消 —— 与同步/异步超时的两段式处置对齐。
             inbox: 可选回调，返回「待插入的团队消息」列表（每项是 OpenAI 格式的
                 {"role": "user", "content": ...}）。传 None（默认）时行为与之前完全一致。
                 传了之后在两处生效：每轮迭代开头插入、流式响应中途触发抢占。
@@ -791,7 +805,7 @@ class SubagentRunner:
                     "recv_est": recv_est,
                 }
 
-            def _bail_if_cancelled() -> Optional[str]:
+            def _bail_if_cancelled(allow_settle: bool = True) -> Optional[str]:
                 """取消信号命中时收尾并返回终止文案；未命中返回 None。
 
                 只在自然边界调用：每轮迭代开头、流式响应每个 chunk、每次工具执行前。
@@ -801,6 +815,10 @@ class SubagentRunner:
                 「成果在谁手上」这一唯一线索。若因为 cancel 先置位就直接返回
                 CANCELLED，stop 会被永久屏蔽，主 Agent 只看到 interrupted，
                 不知道成果已在队友那里，于是把已完成的方向重做一遍。
+
+                超时强杀后的补收尾：deadline 已过、cancel 由到期检查置位时，
+                若还没做过收尾轮，仍进一次收尾轮写回（不因 cancel 直接退出）；
+                长工具阻塞导致第一段收尾没赶上的场景由这里兜住。
                 """
                 if not is_cancelled(interrupt_event):
                     return None
@@ -811,8 +829,154 @@ class SubagentRunner:
                     if out_meta is not None:
                         out_meta["stopped"] = True
                     return _STOPPED_RESULT
+                if (allow_settle and deadline and settlement is not None
+                        and not settle_used and time.time() >= deadline):
+                    if out_meta is not None:
+                        out_meta["deadline_hit"] = True
+                    return _settlement_rounds("任务时长上限已到（强杀后补收尾）",
+                                              ignore_cancel=True)
                 _record_stats()
                 return _CANCELLED_RESULT
+
+            # 强制收尾轮：只允许写回类工具，把「没交出合格 JSON 就结束」的
+            # 工作再抢救一次。触发口有两个（自行结束但 check 不过 / 打满
+            # max_iterations），整个 run 只进一次（settle_used 保证）。
+            # 返回值就是 run 的最终文本 —— 收尾轮自己产出的 content，
+            # 或者取消/停止的终止文案。
+            settle_used = False
+
+            def _settlement_rounds(reason: str, ignore_cancel: bool = False) -> str:
+                nonlocal sent_est, recv_est, settle_used
+                settle_used = True
+                allowed = settlement.get("tools") or set()
+                settle_schemas = [s for s in whitelist_schemas
+                                  if s.get("function", {}).get("name") in allowed]
+                prompt = settlement.get("prompt") or ""
+                if reason:
+                    prompt = f"{prompt}\n（触发原因：{reason}）"
+                messages.append({"role": "user", "content": _WRAPUP_MARK + prompt})
+                sent_est += len(prompt)
+                if on_progress:
+                    on_progress("token_update", {"sent": sent_est, "recv": recv_est})
+                max_rounds = int(settlement.get("max_rounds") or 4)
+                content = ""
+                for _ in range(max_rounds):
+                    halted = None if ignore_cancel else _bail_if_cancelled()
+                    if halted is not None:
+                        return halted
+                    if should_stop is not None and should_stop():
+                        _record_stats()
+                        if out_meta is not None:
+                            out_meta["stopped"] = True
+                        return _STOPPED_RESULT
+                    try:
+                        raw = self.model_client.chat(
+                            messages=merge_adjacent_user_messages(messages),
+                            tool_schemas=settle_schemas,
+                            model=self.config.model,
+                            stream=True,
+                        )
+                    except Exception as e:                 # noqa: BLE001
+                        if ((not ignore_cancel and is_cancelled(interrupt_event))
+                                or (should_stop is not None and should_stop())):
+                            raise
+                        if not _is_context_overflow(e):
+                            raise
+                        if not self._compact_context(messages, task, force=True):
+                            raise
+                        continue
+                    content = ""
+                    tool_call_chunks: Dict[int, Dict] = {}
+                    for chunk in raw:
+                        if should_stop is not None and should_stop():
+                            close = getattr(raw, "close", None)
+                            if callable(close):
+                                try:
+                                    close()
+                                except Exception:
+                                    pass
+                            _record_stats()
+                            if out_meta is not None:
+                                out_meta["stopped"] = True
+                            return _STOPPED_RESULT
+                        if not ignore_cancel and is_cancelled(interrupt_event):
+                            close = getattr(raw, "close", None)
+                            if callable(close):
+                                try:
+                                    close()
+                                except Exception:
+                                    pass
+                            _record_stats()
+                            return _CANCELLED_RESULT
+
+                        if chunk.content:
+                            content += chunk.content
+                            recv_est += len(chunk.content)
+                            if on_progress:
+                                on_progress("text", {"text": chunk.content})
+                        if chunk.tool_call_deltas:
+                            for tc in chunk.tool_call_deltas:
+                                idx = tc.index
+                                if idx not in tool_call_chunks:
+                                    tool_call_chunks[idx] = {
+                                        "id": "",
+                                        "function": {"name": "", "arguments": ""},
+                                    }
+                                if tc.id:
+                                    tool_call_chunks[idx]["id"] = tc.id
+                                if tc.name:
+                                    tool_call_chunks[idx]["function"]["name"] = tc.name
+                                if tc.arguments:
+                                    tool_call_chunks[idx]["function"]["arguments"] += tc.arguments
+                    tool_calls = [
+                        {
+                            "id": tool_call_chunks[idx]["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tool_call_chunks[idx]["function"]["name"],
+                                "arguments": tool_call_chunks[idx]["function"]["arguments"],
+                            },
+                        }
+                        for idx in sorted(tool_call_chunks.keys())
+                    ]
+                    if not tool_calls:
+                        _record_stats()
+                        if out_meta is not None:
+                            out_meta["settlement"] = True
+                        return content
+                    from agent_loop import _sanitize_tool_calls_for_transport
+                    messages.append({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": _sanitize_tool_calls_for_transport(tool_calls),
+                    })
+                    sent_est += len(content)
+                    for tc in tool_calls:
+                        halted = None if ignore_cancel else _bail_if_cancelled()
+                        if halted is not None:
+                            return halted
+                        tool_name = tc["function"]["name"]
+                        if tool_name not in allowed:
+                            result = json.dumps(
+                                {"error": f"收尾轮已禁用工具 {tool_name}：本轮只允许"
+                                          f" {', '.join(sorted(allowed))}，请直接输出交卷 JSON"},
+                                ensure_ascii=False)
+                        else:
+                            try:
+                                tool_args = json.loads(tc["function"]["arguments"])
+                            except (json.JSONDecodeError, TypeError):
+                                tool_args = {}
+                            result = registry.dispatch(tool_name, tool_args)
+                        messages.append({
+                            "role": "tool",
+                            "content": result,
+                            "tool_call_id": tc["id"],
+                        })
+                        sent_est += len(result)
+                _record_stats()
+                if out_meta is not None:
+                    out_meta["settlement"] = True
+                return content
 
             # 抢占次数上限：每条 trigger 消息都重采样一次会白付已生成的 token，
             # 连续被打断时退化回普通排队（等到下一轮迭代开头再插入）。
@@ -845,6 +1009,15 @@ class SubagentRunner:
                     if out_meta is not None:
                         out_meta["stopped"] = True
                     return _STOPPED_RESULT
+
+                # 任务级时长上限（两段式）：到点不直接取消，先进一次收尾轮
+                # 把已确认的成果写回（只许写回类工具）；宽限期内仍未结束，
+                # 才由调用方（wait_any 的到期检查）硬取消。
+                if (deadline and settlement is not None and not settle_used
+                        and time.time() >= deadline):
+                    if out_meta is not None:
+                        out_meta["deadline_hit"] = True
+                    return _settlement_rounds("任务时长上限已到")
 
                 # 团队消息插入点 1：每轮迭代开头。上一轮产出的 tool_calls 已全部
                 # 执行完，此处插入不会破坏 assistant/tool 的配对关系。
@@ -1004,8 +1177,8 @@ class SubagentRunner:
                         # 迭代开头插入，然后重新采样。
                         preempt_count += 1
                         continue
-                    _record_stats()
-                    return _CANCELLED_RESULT
+                    # 走统一取消出口：超时强杀后仍允许补一次收尾轮写回
+                    return _bail_if_cancelled() or _CANCELLED_RESULT
 
                 last_content = content
 
@@ -1038,6 +1211,11 @@ class SubagentRunner:
                         if out_meta is not None:
                             out_meta["stopped"] = True
                         return _STOPPED_RESULT
+                    # 交卷不合格（如渗透 worker 没交 JSON）：强制进入一次收尾轮，
+                    # 让它把已确认的成果写回去，而不是整轮工作静默丢失。
+                    if (settlement is not None and not settle_used
+                            and not settlement.get("check", lambda _t: True)(content)):
+                        return _settlement_rounds("最终回复没按输出格式交卷")
                     _record_stats()
                     return content
 
@@ -1118,6 +1296,14 @@ class SubagentRunner:
                 if on_progress:
                     on_progress("token_update", {"sent": sent_est, "recv": recv_est})
 
+            # 打满上限被动退出：返回体若是空的/不含交卷 JSON，整轮尝试会
+            # 全部丢失。收尾轮是引擎侧最后一道保底 —— 只许写回、再给几轮。
+            if (settlement is not None and not settle_used
+                    and not settlement.get("check", lambda _t: True)(last_content)):
+                if out_meta is not None:
+                    out_meta["limit_hit"] = True
+                    out_meta["iterations"] = iterations_done
+                return _settlement_rounds(f"打满 {max_iterations} 轮被强制截断")
             _record_stats()
             if out_meta is not None:
                 out_meta["limit_hit"] = True
