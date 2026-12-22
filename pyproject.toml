@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jify"
-version = "0.4.8"
+version = "1.0.0"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=0.109.1",
@@ -28,7 +28,7 @@ jify = "cli.app:main"
 py-modules = [
     "agent_loop", "agent_p2p", "background_chat", "bg_scope", "context_manager", "context_shed",
     "event_bus", "experience_extractor",
-    "jify_tool", "json_store", "logging_setup", "long_term_memory", "attack_tree", "squad_tree", "model_client",
+    "jify_tool", "json_store", "logging_setup", "attack_tree", "squad_tree", "model_client",
     "output_engine", "self_evolution", "skill_detector",
     "stream_consumer", "subagent", "team", "term_state", "theme", "user_profile",
     "version_check",
