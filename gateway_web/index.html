@@ -1757,6 +1757,9 @@ body {
       case 'approval_request':
         showApproval(data);
         break;
+      case 'approval_resolved':
+        if (currentApprovalId && currentApprovalId === data.id) hideApproval();
+        break;
       case 'cleared':
         if (activeSessionId) sessionHtmlCache[activeSessionId] = '';
         chatEl.innerHTML = '';

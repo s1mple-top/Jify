@@ -35,6 +35,7 @@ from .auth import (
 from .ws_console import WebSocketConsole
 from config.system_prompt import _discover_skills
 from plugins.loader import PluginLoader
+from plugins.hook_manager import trigger_session_start, trigger_session_end
 from tools.approval import ApprovalBridge, set_web_bridge
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,7 @@ class GatewaySession:
     messages: list = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     last_used: float = field(default_factory=time.time)
+    resumed: bool = False  # 是否从 DB 恢复的历史会话（供 session_start hook 使用）
 
     @property
     def active(self) -> bool:
@@ -198,6 +200,12 @@ def _flush_evicted(evicted: list) -> None:
             s.agent.save_conversation()
         except Exception:
             logger.warning("evict save failed: %s", s.session_id, exc_info=True)
+        # Hook session_end：会话离开内存（TTL 过期 / LRU 淘汰）
+        try:
+            trigger_session_end(s.session_id, list(s.agent.messages),
+                                source="gateway", reason="evict")
+        except Exception:
+            logger.debug("evict session_end hook failed: %s", s.session_id, exc_info=True)
         # 会话已离开内存，不会再有 drain_loop 为本会话轮询审批；
         # 不清掉在途请求，工具线程要空等到 120s 超时才收到 ApprovalBreak。
         try:
@@ -265,11 +273,13 @@ def _create_session(user_id: str, session_id: Optional[str] = None) -> GatewaySe
         first_user = next((m.content for m in restored if m.role == "user"), "")
         session.title = (first_user or "").strip().replace("\n", " ")[:20] or "历史会话"
     _sessions[session_id] = session
+    session.resumed = bool(restored)
     return session
 
 
 def _get_or_create_session(user_id: str, session_id: Optional[str] = None) -> GatewaySession:
     evicted: list = []
+    created = None
     with _sessions_lock:
         if session_id and session_id in _sessions:
             session = _sessions[session_id]
@@ -288,9 +298,13 @@ def _get_or_create_session(user_id: str, session_id: Optional[str] = None) -> Ga
                 pass  # DB 不可用时降级为新建
         if session is None:
             session = _create_session(user_id)
+        created = session
         evicted = _sweep_sessions_locked()
     # 落库放锁外：SQLite 写入不应阻塞其他会话操作
     _flush_evicted(evicted)
+    # Hook session_start 放锁外：插件可能耗时，不能带着 _sessions_lock 执行
+    if created is not None:
+        trigger_session_start(created.session_id, source="gateway", resumed=created.resumed)
     _start_sweeper()
     return session
 
@@ -734,6 +748,8 @@ async def api_create_session(token: str = Query(...)):
     with _sessions_lock:
         session = _create_session(user_id)
         evicted = _sweep_sessions_locked()
+    # Hook session_start 放锁外：插件可能耗时，不能带着 _sessions_lock 执行
+    trigger_session_start(session.session_id, source="gateway", resumed=session.resumed)
     # 落库丢线程池：新建会话路径上不做同步 SQLite 写，避免冻结事件循环
     if evicted:
         await asyncio.to_thread(_flush_evicted, evicted)
@@ -765,6 +781,14 @@ async def api_delete_session(session_id: str, token: str = Query(...)):
             await asyncio.to_thread(session.agent.save_conversation)
         except Exception:
             logger.warning("delete-session save failed: %s", session_id, exc_info=True)
+        # Hook session_end：仅对内存中存活的会话触发（已淘汰的会话在 evict 时已触发过）
+        try:
+            await asyncio.to_thread(
+                trigger_session_end, session.session_id,
+                list(session.agent.messages), "gateway", "delete",
+            )
+        except Exception:
+            logger.warning("delete-session session_end hook failed: %s", session_id, exc_info=True)
         # 释放该会话常驻的后台压缩线程；不投哨兵则线程永不退出
         session.agent.ctx.shutdown()
         # 连同该会话独占的 worker 线程一起回收
@@ -851,12 +875,21 @@ async def websocket_endpoint(ws: WebSocket):
         # (ContextManager 实例, (版本号, 长度))：带实例本身是为了 /clear 重建 ctx
         # 后必推一次，不靠 id() 复用与否来判定。
         last_summary_mark = None
+        # 已推给本连接的审批请求 id：poll 不消费请求（同一会话的多个连接都要能
+        # 看到弹窗，谁先点谁生效），靠这个集合去重；请求从 live_ids 消失后
+        # （其它连接点了 / 超时 / 被清理）补发 approval_resolved 关掉弹窗。
+        pushed_approvals: set = set()
         while not _drain_stop.is_set():
             # 轮询 Web 审批桥：只取本会话的请求，避免多标签页/多会话时弹窗串台
-            req = _approval_bridge.poll(session.session_id)
+            live = _approval_bridge.live_ids(session.session_id)
+            for gone in sorted(pushed_approvals - live):
+                pushed_approvals.discard(gone)
+                await ws.send_json({"type": "approval_resolved", "id": gone})
+            req = _approval_bridge.poll(session.session_id, seen=pushed_approvals)
             while req is not None:
+                pushed_approvals.add(req.get("id"))
                 await ws.send_json({"type": "approval_request", **req})
-                req = _approval_bridge.poll(session.session_id)
+                req = _approval_bridge.poll(session.session_id, seen=pushed_approvals)
             await console.drain_outgoing()
             # 旁路摘要同步：后台压缩线程随时可能改写 session_summary，
             # 右栏要跟着变。先比指纹再取正文 —— 摘要可能上十万字符，
@@ -956,12 +989,15 @@ async def websocket_endpoint(ws: WebSocket):
                 aid = data.get("id", "")
                 approved = bool(data.get("approved", False))
                 break_loop = bool(data.get("break", False))
+                # 先回填，再按成败决定是否开启「本轮全放行」：弹窗超时后
+                # 请求已不在 _pending 里，respond 返回 False。若先置位 auto，
+                # 这次已失效的点击会把本会话后续审批全部放行。
+                ok = _approval_bridge.respond(aid, approved, break_loop)
                 # 本轮全放行：本会话本轮后续审批直接通过，不再逐个弹窗。
                 # 显式传会话 id，避免多会话互相影响。
-                if data.get("auto"):
+                if ok and data.get("auto"):
                     from tools.approval import set_auto_approve
                     set_auto_approve(True, owner=session.session_id)
-                _approval_bridge.respond(aid, approved, break_loop)
 
             elif msg_type == "switch_model":
                 # 运行时切换当前会话使用的模型配置（不写盘，仅影响本 AgentLoop 实例）
@@ -1005,7 +1041,12 @@ async def websocket_endpoint(ws: WebSocket):
                 if run_task and not run_task.done():
                     await ws.send_json({"type": "error", "content": "任务运行中，无法清空会话"})
                     continue
+                _old_sid = getattr(agent, "_session_id", None)
+                _old_msgs = list(agent.messages)
                 agent.clear_history()
+                # Hook：清空 = 旧会话结束 + 新会话开始（新会话 id 在首次发言时才分配）
+                trigger_session_end(_old_sid, _old_msgs, source="gateway", reason="clear")
+                trigger_session_start(getattr(agent, "_session_id", None), source="gateway")
                 await ws.send_json({"type": "cleared"})
                 await ws.send_json({"type": "status", "phase": "idle", "text": "就绪"})
 

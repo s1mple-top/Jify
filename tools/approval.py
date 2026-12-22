@@ -5,7 +5,7 @@
 使用 Rich Panel 展示审批信息，暂停 Live 动画后等待用户输入：
   - Enter (Yes) → 放行，继续执行工具
   - n (No)      → 拒绝本次调用，返回错误供 LLM 调整方案
-  - b (Break)   → 中断整个 agent loop
+  - i (Interrupt) → 中断整个 agent loop（旧按键 b/break 仍兼容）
 
 审批请求只登记进队列，工具线程阻塞在 Future 上等待；渲染面板与读取按键
 统一由主线程在它独占终端的时机完成（CLI 走 service_pending_approval，
@@ -100,6 +100,9 @@ _cli_pending: Dict[str, tuple] = {}   # aid -> (Future, tool_name, state)
 _cli_queue: list = []                 # 待渲染请求，按提交顺序
 _cli_lock = threading.Lock()
 _cli_renderer = None                  # 主线程注册的渲染回调
+# 选择读取器：常驻 REPL UI 模式下由它接管（把提问做成底部输入框的一次模态读取），
+# 避免 _read_approval_choice 的 termios 直读 stdin 与 prompt_toolkit 互踩。
+_cli_choice_reader = None             # fn(tool_name, timeout) -> bool
 
 # 审批预算的计时起点在「轮到渲染时」，不在登记时。
 #
@@ -240,29 +243,54 @@ class ApprovalBridge:
                 self._queue = [it for it in self._queue if it.get("id") != aid]
             raise ApprovalBreak(tool_name)
 
-    def poll(self, owner: Optional[str] = None) -> Optional[dict]:
-        """取出一个待推送的审批请求；无则返回 None。
+    def poll(self, owner: Optional[str] = None,
+             seen: Optional[set] = None) -> Optional[dict]:
+        """查看一个待推送的审批请求（不消费，请求留在队列里直到有结果）；无则返回 None。
 
         owner 为调用方（WS 连接）的会话 id：
           - 请求归属相同 → 可取
           - 请求无归属（None）→ 任一方可取（后台/子线程发起的审批）
           - 归属不同 → 跳过，留给对应连接
         owner 传 None 表示不按归属过滤（等价改造前行为）。
+
+        seen 为本连接已推送过的请求 id 集合，用于去重。同一会话的多个 WS 连接
+        各自轮询，请求必须推给每个连接（谁先点谁生效），因此不能取走即删 ——
+        否则只有先轮询到的那个连接能看到弹窗，其它连接只能等到超时。
+        队列的清理统一由 respond / 超时 / purge 完成。
         """
         with self._lock:
-            for i, item in enumerate(self._queue):
+            for item in self._queue:
                 req_owner = item.get("_owner")
-                if owner is None or req_owner is None or req_owner == owner:
-                    self._queue.pop(i)
-                    out = dict(item)
-                    out.pop("_owner", None)
-                    return out
+                if owner is not None and req_owner is not None and req_owner != owner:
+                    continue
+                if seen is not None and item.get("id") in seen:
+                    continue
+                out = dict(item)
+                out.pop("_owner", None)
+                return out
         return None
 
+    def live_ids(self, owner: Optional[str] = None) -> set:
+        """仍在等待结果的请求 id 集合（按 owner 过滤，语义同 poll）。
+
+        供连接侧识别「已推给本连接、但结果已定（别处点了 / 超时 / 被清理）」
+        的请求，向对应连接补发 approval_resolved 关闭弹窗。
+        """
+        with self._lock:
+            return {
+                it.get("id") for it in self._queue
+                if owner is None or it.get("_owner") is None or it.get("_owner") == owner
+            }
+
     def respond(self, aid: str, approved: bool, break_loop: bool) -> bool:
-        """前端回传审批结果，回填 Future。返回是否成功（aid 存在且未完成）。"""
+        """前端回传审批结果，回填 Future。返回是否成功（aid 存在且未完成）。
+
+        无论成败都从 _queue 移除该请求：poll 不消费，队列由这里 / 超时 / purge 清理。
+        同一会话的其它连接随后通过 live_ids 发现它已消失并关闭弹窗。
+        """
         with self._lock:
             item = self._pending.pop(aid, None)
+            self._queue = [it for it in self._queue if it.get("id") != aid]
         if item is None:
             return False
         f, tool_name, owner = item
@@ -324,6 +352,12 @@ def set_cli_renderer(fn) -> None:
     """
     global _cli_renderer
     _cli_renderer = fn
+
+
+def set_cli_choice_reader(fn) -> None:
+    """注册选择读取器（fn(tool_name, timeout) -> bool）。None 表示走 termios 直读。"""
+    global _cli_choice_reader
+    _cli_choice_reader = fn
 
 
 def has_pending_approval() -> bool:
@@ -394,6 +428,18 @@ def service_pending_approval() -> str:
     调用前提：调用方当前独占终端（rich Live 已停、prompt_toolkit 已退出）。
     这里是整个 CLI 审批唯一的渲染点，工具线程永远不直接写终端。
     """
+    # 后台对话（/back）线程：自己发起的审批已经被 fail-closed 拒绝（见
+    # _request_approval 开头的 in_bg 判断），也不能去服务前台排队的审批。
+    # 审批队列是整个进程共享的，后台线程在等自己任何工具时（哪怕是
+    # 不需要审批的 read_file）都会调到本函数，会把前台的请求取走、
+    # 在后台线程里弹出选择器，与前台抢同一个 ReplUI 选择器。
+    try:
+        from bg_scope import in_bg
+        if in_bg():
+            return "none"
+    except Exception:
+        pass
+
     renderer = _cli_renderer
     if renderer is None:
         return "none"
@@ -497,7 +543,11 @@ def _format_args(args: dict) -> str:
 
 
 def _render_diff(diff: str) -> Text:
-    lines = diff.rstrip("\n").split("\n")
+    # 文件头两行（--- a/x / +++ b/x）只供桌面端 diff 卡片显示文件名标题用，
+    # CLI 面板上方参数区已展示 path，重复显示只占屏，直接跳过
+    lines = [l for l in diff.rstrip("\n").split("\n")
+             if not (l.startswith('--- a/') or l.startswith('--- /dev/null')
+                     or l.startswith('+++ b/'))]
     t = Text()
     for i, line in enumerate(lines):
         if line.startswith("---") or line.startswith("+++"):
@@ -519,8 +569,13 @@ def _render_diff(diff: str) -> Text:
 
 
 def _build_panel(tool_name: str, args_preview: str, preview: Optional[str],
-                 width: int, queue_len: int) -> Panel:
-    """构建审批 Panel"""
+                 width: int, queue_len: int, picker_mode: bool = False) -> Panel:
+    """构建审批 Panel
+
+    picker_mode：选择走输入框下方的选择列表（↑↓ 选、Enter 确认），
+    不再提示 [Enter]/[n]/[b]/[s] 按键 —— 那套按键只在回退模式（termios
+    直读）下有效，弹着选择列表时显示会误导。
+    """
     panel_content = Text()
     panel_content.append(f"工具 '{tool_name}' 请求执行\n", style=f"bold {JifyTheme.ACCENT}")
     if args_preview:
@@ -533,9 +588,12 @@ def _build_panel(tool_name: str, args_preview: str, preview: Optional[str],
         panel_content.append(_render_diff(preview))
         panel_content.append("─" * (width - 4) + "\n", style=JifyTheme.SUBTLE)
 
-    footer = "[Enter] yes    [n] no    [b] break    [s] shift"
+    if picker_mode:
+        footer = "select an action below"
+    else:
+        footer = "[Enter] Yes    [n] No    [i] Interrupt    [s] Shift"
     if queue_len > 0:
-        footer = f"[{queue_len + 1} 个审批排队]  " + footer
+        footer = f"[{queue_len + 1} approvals queued]  " + footer
     panel_content.append(f"\n{footer}", style=JifyTheme.YELLOW)
 
     return Panel(
@@ -562,7 +620,6 @@ def _print_fallback(tool_name: str, args_preview: str, preview: Optional[str],
         if len(preview.split("\n")) > 60:
             remaining = len(preview.splitlines()) - 60
             print(f"  │ ... ({remaining} more lines) ...{' ' * (width - 24 - len(str(remaining)))} │")
-    print(f"  │  [Enter] yes    [n] no    [b] break    [s] shift{' ' * max(0, width - 48)}│")
     print(f"  ╰{'─' * width}╯")
     print()
 
@@ -584,6 +641,14 @@ def _read_approval_choice(tool_name: str, timeout: float = 120.0) -> bool:
         ApprovalBreak → 用户选择中断 或 审批超时
     """
     global _approval_active
+
+    if _cli_choice_reader is not None:
+        # 常驻 UI 模式：输入归 prompt_toolkit 管，不能在这里直接抢 stdin
+        _approval_active = True
+        try:
+            return _cli_choice_reader(tool_name, timeout)
+        finally:
+            _approval_active = False
 
     _approval_active = True
     fd = sys.stdin.fileno()
@@ -608,7 +673,7 @@ def _read_approval_choice(tool_name: str, timeout: float = 120.0) -> bool:
         termios.tcflush(fd, termios.TCIFLUSH)
 
         while True:
-            prompt = f"  Approve [{tool_name}]? [Enter] yes / [n]o / [b]reak / [s]hift: "
+            prompt = f"  Approve [{tool_name}]? [Enter] Yes / [N]o / [I]nterrupt / [S]hift: "
             # 先清上一轮残留，再写 prompt；避免清掉用户对当前 prompt 的抢先输入
             termios.tcflush(fd, termios.TCIFLUSH)
             sys.stdout.write(prompt)
@@ -659,14 +724,14 @@ def _read_approval_choice(tool_name: str, timeout: float = 120.0) -> bool:
             if choice in ("n", "no"):
                 print("  [审批] ✗ 已拒绝\n")
                 return False
-            if choice in ("b", "break"):
+            if choice in ("i", "interrupt", "b", "break"):
                 print("  [审批] ⊘ 中断循环\n")
                 raise ApprovalBreak(tool_name)
             if choice in ("s", "shift"):
                 set_auto_approve(True)
                 print("  [审批] ⇧ 本轮后续审批自动批准\n")
                 return True
-            print("  无效输入，请按回车批准 / n(拒绝) / b(中断) / s(本轮免审批)")
+            print("  无效输入，请按回车批准 / n(拒绝) / i(中断) / s(本轮免审批)")
     finally:
         # 先尝试恢复进入审批前的终端状态；若获取失败则退化为 sane 兜底
         try:
@@ -680,7 +745,8 @@ def _read_approval_choice(tool_name: str, timeout: float = 120.0) -> bool:
         _approval_active = False
 
 
-def _render_approval_panel(req: dict, queue_len: int = 0) -> None:
+def _render_approval_panel(req: dict, queue_len: int = 0,
+                           picker_mode: bool = False) -> None:
     """把审批面板打印出来（调用方已确保独占终端）。
 
     从原 consumer 线程里搬出来的渲染部分：只写屏幕，不读键盘、不改 termios。
@@ -691,7 +757,8 @@ def _render_approval_panel(req: dict, queue_len: int = 0) -> None:
     term_width = shutil.get_terminal_size().columns
     width = min(term_width - 4, 100)
 
-    panel = _build_panel(tool_name, args_preview, preview, width, queue_len)
+    panel = _build_panel(tool_name, args_preview, preview, width, queue_len,
+                         picker_mode=picker_mode)
     if _engine is not None and hasattr(_engine, '_console'):
         _engine._console.print()
         _engine._console.print(panel)

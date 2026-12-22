@@ -439,6 +439,21 @@ export default function App() {
               }
             }
             break
+          case 'approval_resolved': {
+            // 请求已有结果（别的标签页点了 / 超时 / 被清理）：关掉本页残留弹窗
+            const id = String(msg.id ?? '')
+            if (!id) break
+            if (fg()) setApprovals((prev) => prev.filter((a) => a.id !== id))
+            else {
+              const entry = detachedRef.current.get(connSid)
+              if (entry) {
+                patchDetached(connSid, {
+                  approvals: entry.approvals.filter((a) => a.id !== id),
+                })
+              }
+            }
+            break
+          }
           case 'todo_update':
             // 任务清单只更新侧栏底部那份概览，对话流里不重复渲染
             if (fg()) setTodos((msg.todos as TodoItem[]) || [])
