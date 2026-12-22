@@ -26,7 +26,8 @@ Capabilities: programming / code analysis / vulnerability discovery (black-box &
 [![Star](https://img.shields.io/github/stars/s1mple-top/Jify?style=social)](https://github.com/s1mple-top/Jify)
 
 
-https://github.com/user-attachments/assets/68095fbc-9af2-4019-b8d9-512a754b2d6d
+
+https://github.com/user-attachments/assets/6e075fab-333e-4861-b21d-04aab376fdc2
 
 > 注意 / Notice
 >
