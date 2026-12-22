@@ -1,5 +1,10 @@
 # Jify
 
+
+
+Jify v1.0.0 正式版发布 -- 2026.12.22
+Jify v1.0.0 Official Release -- 2026.12.22
+
 Jify Agent（Self-evolving harness Agent）是一款通用智能体，运行在您自己的设备上的个人 AI 助手。它可以帮你完成您需要的编程任务、安全排查（漏洞挖掘【黑白盒分析】）、代码分析、CTF、渗透测试。
 
 Jify 的核心侧重点在于“氛围编程”（vibecoding），安全功能则作为一项辅助能力——用户可在编码完成后进行本地安全检查，确保在部署前提前发现某些潜在风险。然而，在实际的安全性能评估中，Jify 展现出了极其强劲的能力；在 Tencent-tsecbench V1 测试中取得了 99.55 分（满分 100 分）和 Tencent-tsecbench V2 测试中取得了 79 分（满分100分）的近乎完美的成绩，证明其完全有能力胜任日常的安全保障任务。
@@ -38,26 +43,6 @@ https://github.com/user-attachments/assets/68095fbc-9af2-4019-b8d9-512a754b2d6d
 > Windows support is currently limited; only non-Windows environments (Linux / macOS) are supported for now.
 
 
-## Jify 发掘的 CVE 清单 / CVEs Discovered by Jify
-
-| CVE 编号 / CVE ID | 项目 / Project | 说明 / Description                                           |
-| ----------------- | -------------- | ------------------------------------------------------------ |
-| CVE-2026-105237   | litemall       | 由 Jify 发掘并验证 / Discovered and validated by Jify        |
-| CVE-2026-108923   | smart-admin    | `/support/config/queryByKey` 接口权限设置不当，可通过 `configKey` 读取 superadmin 密码，导致垂直越权（CWE-284/CWE-266），由 Jify 发掘并验证 / Improper permission on `/support/config/queryByKey` leaks superadmin credentials, leading to vertical privilege escalation (CWE-284/CWE-266), discovered and validated by Jify |
-| CVE-2025-2855     | eladmin 2.7    | 远程代码执行（RCE），由 Jify 的作者人工发掘并验证，Jify问世后二次扫描发现依然可顺利发现 / Remote Code Execution (RCE) — discovered and verified manually by the author of Jify — can still be successfully detected via a secondary scan performed after Jify’s release. |
-| CVE-2025-2835     | oneblog 2.3.9  | 服务端请求伪造（SSRF），由 Jify 的作者人工发掘并验证，Jify问世后二次扫描发现依然可顺利发现 / Server-Side Request Forgery (SSRF) — discovered and verified manually by the author of Jify; subsequent scans performed after Jify’s release confirmed that the vulnerability could still be successfully detected. |
-| CVE-2025-2833     | oneblog 2.3.9  | 正则表达式拒绝服务（ReDoS），由 Jify 的作者人工发掘并验证，Jify问世后二次扫描发现依然可顺利发现 / Regular Expression Denial of Service (ReDoS) — manually discovered and verified by the author of Jify — can still be successfully detected via a follow-up scan performed after Jify’s release. |
-| CVE-2026-120319   | PublicCMS 4.x/5.x/6.x | `publiccms-trade` 组件 `TradeRefundService.updateAmound` 对 `refundId` 未做归属校验，可越权访问他人退款记录（CWE-639），由 Jify 发掘并验证 / Missing ownership check on `refundId` in `TradeRefundService.updateAmound` (`publiccms-trade`) allows access to other users' refund records (CWE-639), discovered and validated by Jify |
-| CVE-2026-121583   | PublicCMS 5    | `TradePaymentService.pendingRefund` 对 `userId` 未做归属校验，可越权访问他人支付退款数据（CWE-639），由 Jify 发掘并验证 / Missing ownership check on `userId` in `TradePaymentService.pendingRefund` allows access to other users' payment refund data (CWE-639), discovered and validated by Jify |
-| CVE-2026-125082   | sunkaifei FlyCms | XSS 替代语法未正确中和，可绕过过滤注入脚本（CWE-79/CWE-87），由 Jify 发掘并验证 / Improper neutralization of alternate XSS syntax allows bypassing filters to inject script (CWE-79/CWE-87), discovered and validated by Jify |
-
-## Tsecbench V1 AK ALL
-
-<img width="3088" height="440" alt="image" src="https://github.com/user-attachments/assets/dfb53246-fdde-4212-8d11-dd97b08f7964" />
-
-<img width="2856" height="980" alt="image" src="https://github.com/user-attachments/assets/187ccd9d-1831-4f1c-b53a-1cea32750ab1" />
-
-
 ## 安装 / Installation
 
 ```bash
@@ -80,6 +65,26 @@ jify
 依赖 Python >= 3.11（推荐 3.12 或 3.14）。
 
 Requires Python >= 3.11 (3.12 or 3.14 recommended).
+
+## Jify 发掘的 CVE 清单 / CVEs Discovered by Jify
+
+| CVE 编号 / CVE ID | 项目 / Project | 说明 / Description                                           |
+| ----------------- | -------------- | ------------------------------------------------------------ |
+| CVE-2026-105237   | litemall       | 由 Jify 发掘并验证 / Discovered and validated by Jify        |
+| CVE-2026-108923   | smart-admin    | `/support/config/queryByKey` 接口权限设置不当，可通过 `configKey` 读取 superadmin 密码，导致垂直越权（CWE-284/CWE-266），由 Jify 发掘并验证 / Improper permission on `/support/config/queryByKey` leaks superadmin credentials, leading to vertical privilege escalation (CWE-284/CWE-266), discovered and validated by Jify |
+| CVE-2025-2855     | eladmin 2.7    | 远程代码执行（RCE），由 Jify 的作者人工发掘并验证，Jify问世后二次扫描发现依然可顺利发现 / Remote Code Execution (RCE) — discovered and verified manually by the author of Jify — can still be successfully detected via a secondary scan performed after Jify’s release. |
+| CVE-2025-2835     | oneblog 2.3.9  | 服务端请求伪造（SSRF），由 Jify 的作者人工发掘并验证，Jify问世后二次扫描发现依然可顺利发现 / Server-Side Request Forgery (SSRF) — discovered and verified manually by the author of Jify; subsequent scans performed after Jify’s release confirmed that the vulnerability could still be successfully detected. |
+| CVE-2025-2833     | oneblog 2.3.9  | 正则表达式拒绝服务（ReDoS），由 Jify 的作者人工发掘并验证，Jify问世后二次扫描发现依然可顺利发现 / Regular Expression Denial of Service (ReDoS) — manually discovered and verified by the author of Jify — can still be successfully detected via a follow-up scan performed after Jify’s release. |
+| CVE-2026-120319   | PublicCMS 4.x/5.x/6.x | `publiccms-trade` 组件 `TradeRefundService.updateAmound` 对 `refundId` 未做归属校验，可越权访问他人退款记录（CWE-639），由 Jify 发掘并验证 / Missing ownership check on `refundId` in `TradeRefundService.updateAmound` (`publiccms-trade`) allows access to other users' refund records (CWE-639), discovered and validated by Jify |
+| CVE-2026-121583   | PublicCMS 5    | `TradePaymentService.pendingRefund` 对 `userId` 未做归属校验，可越权访问他人支付退款数据（CWE-639），由 Jify 发掘并验证 / Missing ownership check on `userId` in `TradePaymentService.pendingRefund` allows access to other users' payment refund data (CWE-639), discovered and validated by Jify |
+| CVE-2026-125082   | sunkaifei FlyCms | XSS 替代语法未正确中和，可绕过过滤注入脚本（CWE-79/CWE-87），由 Jify 发掘并验证 / Improper neutralization of alternate XSS syntax allows bypassing filters to inject script (CWE-79/CWE-87), discovered and validated by Jify |
+
+## Tsecbench V1 AK ALL
+
+<img width="3088" height="440" alt="image" src="https://github.com/user-attachments/assets/dfb53246-fdde-4212-8d11-dd97b08f7964" />
+
+<img width="2856" height="980" alt="image" src="https://github.com/user-attachments/assets/187ccd9d-1831-4f1c-b53a-1cea32750ab1" />
+
 
 ## 桌面端 / Desktop App
 
@@ -245,9 +250,9 @@ If Docker is not installed or the required image is missing, the use of tools as
 
 ### 插件系统 / Plugin System
 
-通过 Hook 机制扩展 Agent 行为。插件放置在 `~/.jify/plugins/`，支持的生命周期钩子包括 `before_prompt_build`、`after_prompt_build`、`llm_input`、`before_api_call`、`after_api_call`、`before_tool_call`、`after_tool_call`、`llm_output` 等。
+通过 Hook 机制扩展 Agent 行为。插件放置在 `~/.jify/plugins/`，支持的生命周期钩子包括 `session_start`、`session_end`、`before_prompt_build`、`after_prompt_build`、`llm_input`、`before_api_call`、`after_api_call`、`before_tool_call`、`after_tool_call`、`llm_output` 等。
 
-Extend Agent behavior via hooks. Plugins live in `~/.jify/plugins/`, supporting lifecycle hooks such as `before_prompt_build`, `after_prompt_build`, `llm_input`, `before_api_call`, `after_api_call`, `before_tool_call`, `after_tool_call`, `llm_output`, etc.
+Extend Agent behavior via hooks. Plugins live in `~/.jify/plugins/`, supporting lifecycle hooks such as `session_start`, `session_end`, `before_prompt_build`, `after_prompt_build`, `llm_input`, `before_api_call`, `after_api_call`, `before_tool_call`, `after_tool_call`, `llm_output`, etc.
 
 亦可透过插件系统注册自定义Tool
 
