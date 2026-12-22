@@ -3,6 +3,7 @@
 
 
 Jify v1.0.0 正式版发布 -- 2026.12.22
+
 Jify v1.0.0 Official Release -- 2026.12.22
 
 Jify Agent（Self-evolving harness Agent）是一款通用智能体，运行在您自己的设备上的个人 AI 助手。它可以帮你完成您需要的编程任务、安全排查（漏洞挖掘【黑白盒分析】）、代码分析、CTF、渗透测试。
