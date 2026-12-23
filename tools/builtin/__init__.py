@@ -20,5 +20,6 @@ from tools.builtin.team_tools import team_delegate, team_broadcast, team_delegat
 # team_broadcast(tree=True) 驱动。
 from tools.builtin.attack_squad_tool import attack_squad, attack_squad_destroy
 from tools.builtin.todo_tool import update_todos
+from tools.builtin.ask_user import ask_user
 from tools.builtin.session_search import session_search
 # from tools.builtin.memory_tool import memory_search    # 长期记忆暂不启用

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
-import { Api, type ApprovalRequest, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn } from './lib/api'
+import { Api, type ApprovalRequest, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn, type UserQuestion } from './lib/api'
 import { PROMPT_COMMANDS, SLASH_COMMANDS } from './lib/commands'
 import { detectLang, saveLang, translate, LANGS, type Lang } from './lib/i18n'
 import { detectTheme, saveTheme, THEMES, type Theme } from './lib/theme'
@@ -9,6 +9,7 @@ import Inspector from './components/Inspector'
 import TurnView from './components/TurnView'
 import Composer from './components/Composer'
 import ApprovalSeal from './components/ApprovalSeal'
+import QuestionCard from './components/QuestionCard'
 
 const uid = () => Math.random().toString(36).slice(2, 10)
 
@@ -38,6 +39,7 @@ type Detached = {
   turns: Turn[]
   run: RunState
   approvals: ApprovalRequest[]
+  questions: UserQuestion[]
   title: string
   models: string[]
   model: string
@@ -62,6 +64,7 @@ export default function App() {
   // team worker 实时状态：worker_id -> info。clear 事件按 id 或整体清空。
   const [workers, setWorkers] = useState<Record<string, TeamWorker>>({})
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  const [questions, setQuestions] = useState<UserQuestion[]>([])
   const [models, setModels] = useState<string[]>([])
   const [model, setModel] = useState('')
   const [effort, setEffort] = useState('')
@@ -454,6 +457,30 @@ export default function App() {
             }
             break
           }
+          case 'user_question':
+            // 后台弹提问没人能答，只挂标记（侧栏红点），切回来再处理
+            if (fg()) setQuestions((prev) => [...prev, msg as UserQuestion])
+            else {
+              const entry = detachedRef.current.get(connSid)
+              if (entry) {
+                patchDetached(connSid, { questions: [...entry.questions, msg as UserQuestion] })
+              }
+            }
+            break
+          case 'user_question_resolved': {
+            const id = String(msg.id ?? '')
+            if (!id) break
+            if (fg()) setQuestions((prev) => prev.filter((q) => q.id !== id))
+            else {
+              const entry = detachedRef.current.get(connSid)
+              if (entry) {
+                patchDetached(connSid, {
+                  questions: entry.questions.filter((q) => q.id !== id),
+                })
+              }
+            }
+            break
+          }
           case 'todo_update':
             // 任务清单只更新侧栏底部那份概览，对话流里不重复渲染
             if (fg()) setTodos((msg.todos as TodoItem[]) || [])
@@ -521,9 +548,11 @@ export default function App() {
               })
             }
             setRun(connSid, { busy: false, status: { key: 'status.idle' } })
-            if (fg()) setApprovals([])
-            else {
-              patchDetached(connSid, { approvals: [] })
+            if (fg()) {
+              setApprovals([])
+              setQuestions([])
+            } else {
+              patchDetached(connSid, { approvals: [], questions: [] })
               // 后台跑到本轮结束：主动断开，后端在断连时落库，同时释放该会话的
               // 活跃名额。屏幕内容留在后台条目里，切回即还原。
               patchDetached(connSid, { ws: null })
@@ -675,6 +704,7 @@ export default function App() {
     setTurns([])
     setTodos([])
     setApprovals([])
+    setQuestions([])
     setBusy(false)
     setSummary('')
     setWorkers({})
@@ -807,6 +837,14 @@ export default function App() {
     setApprovals((prev) => (allowAll ? [] : prev.slice(1)))
   }
 
+  const respondQuestion = (index: number | null) => {
+    if (!questions.length) return
+    const req = questions[0]
+    const ws = wsRef.current
+    ws?.send(JSON.stringify({ type: 'question_response', id: req.id, index }))
+    setQuestions((prev) => prev.slice(1))
+  }
+
   /**
    * 把前台连接移交后台（本轮还在跑）或直接断开（空闲）。
    *
@@ -828,6 +866,7 @@ export default function App() {
       turns: turnsRef.current,
       run,
       approvals,
+      questions,
       title,
       models,
       model,
@@ -847,7 +886,7 @@ export default function App() {
       }
     }
     bumpDetached()
-  }, [approvals, title, models, model, effort, summary, workers, todos])
+  }, [approvals, questions, title, models, model, effort, summary, workers, todos])
 
   /** 装载某个会话的界面：有后台条目就原样还原（含把连接提回前台），否则重新建连。 */
   const attachView = useCallback(
@@ -862,6 +901,7 @@ export default function App() {
       setTurns([])
       setTodos([])
       setApprovals([])
+      setQuestions([])
       setSummary('')
       setWorkers({})
       setTitle('')
@@ -886,6 +926,7 @@ export default function App() {
         setWorkers(cached.workers)
         setTodos(cached.todos)
         setApprovals(cached.approvals)
+        setQuestions(cached.questions)
         runRef.current.set(id, cached.run)
         setBusy(cached.run.busy)
         setStatus(cached.run.status)
@@ -1074,6 +1115,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   })
 
+  // 提问在前台时，Esc 表示跳过（不回答）
+  useEffect(() => {
+    if (!questions.length) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        respondQuestion(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
   if (fatal) {
     return (
       <div className="boot-error">
@@ -1101,7 +1155,7 @@ export default function App() {
   const detachedApproval = new Set<string>()
   detachedRef.current.forEach((d, sid) => {
     if (d.run.busy) detachedBusy.add(sid)
-    if (d.approvals.length) detachedApproval.add(sid)
+    if (d.approvals.length || d.questions.length) detachedApproval.add(sid)
   })
 
   // 滚动锚点挂在最新一条回答上，它的首行就是窗口顶部要停的位置
@@ -1223,6 +1277,15 @@ export default function App() {
             onApproveAll={() => respondApproval(true, false, true)}
             onReject={() => respondApproval(false)}
             onBreak={() => respondApproval(false, true)}
+          />
+        )}
+
+        {questions.length > 0 && (
+          <QuestionCard
+            request={questions[0]}
+            queued={questions.length - 1}
+            onPick={(i) => respondQuestion(i)}
+            onDismiss={() => respondQuestion(null)}
           />
         )}
 

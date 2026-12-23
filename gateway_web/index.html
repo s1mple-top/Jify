@@ -722,6 +722,65 @@ body {
   background: #fff; color: #92400e; border: 1px solid #d4c5a9;
 }
 #approval-modal .ap-btn.abort:hover { background: #fef0e0; }
+
+/* \u2500\u2500 Question Modal (ask_user) \u2500\u2500 */
+#question-overlay {
+  position: fixed; inset: 0;
+  background: rgba(61, 57, 41, .45);
+  display: none; align-items: center; justify-content: center;
+  z-index: 1001;
+}
+#question-overlay.visible { display: flex; }
+#question-modal {
+  background: #fff;
+  border: 1px solid #e8ddcc;
+  border-radius: 16px;
+  width: min(560px, 92vw);
+  max-height: 86vh;
+  display: flex; flex-direction: column;
+  box-shadow: 0 12px 40px rgba(0,0,0,.22);
+  overflow: hidden;
+}
+#question-modal .q-head {
+  padding: 16px 20px;
+  background: linear-gradient(135deg, #2563eb, #3b82f6);
+  color: #fff;
+  display: flex; align-items: center; gap: 10px;
+}
+#question-modal .q-title { font-weight: 700; font-size: 15px; }
+#question-modal .q-body {
+  padding: 16px 20px; overflow-y: auto; flex: 1;
+}
+#question-modal .q-text {
+  font-size: 14px; line-height: 1.6; color: #3d3929;
+  white-space: pre-wrap; word-break: break-word;
+}
+#question-modal .q-opts {
+  margin-top: 14px; display: flex; flex-direction: column; gap: 8px;
+}
+#question-modal .q-opt {
+  display: block; width: 100%; text-align: left;
+  padding: 10px 14px; border-radius: 10px;
+  border: 1px solid #e8ddcc; background: #faf5ed;
+  color: #3d3929; font-size: 13px; line-height: 1.5;
+  cursor: pointer; transition: all .15s;
+  white-space: pre-wrap; word-break: break-word;
+}
+#question-modal .q-opt:hover {
+  border-color: #93c5fd; background: #eff6ff;
+}
+#question-modal .q-foot {
+  padding: 12px 20px;
+  border-top: 1px solid #e8ddcc;
+  display: flex; justify-content: flex-end;
+  background: #fef9f0;
+}
+#question-modal .q-skip {
+  padding: 8px 18px; border-radius: 10px;
+  cursor: pointer; font-size: 13px; font-weight: 600;
+  background: #fff; color: #92400e; border: 1px solid #d4c5a9;
+}
+#question-modal .q-skip:hover { background: #fef0e0; }
 </style>
 </head>
 <body>
@@ -817,6 +876,20 @@ body {
       <button class="ap-btn abort" id="ap-abort">&#20013;&#26029;&#24490;&#29615;</button>
       <button class="ap-btn reject" id="ap-reject">&#25298;&#32477;</button>
       <button class="ap-btn approve" id="ap-approve">&#25209;&#20934;</button>
+    </div>
+  </div>
+</div>
+<div id="question-overlay">
+  <div id="question-modal">
+    <div class="q-head">
+      <span class="q-title">&#21521;&#20320;&#25552;&#38382;</span>
+    </div>
+    <div class="q-body">
+      <div class="q-text" id="q-text"></div>
+      <div class="q-opts" id="q-opts"></div>
+    </div>
+    <div class="q-foot">
+      <button class="q-skip" id="q-skip">&#36339;&#36807; (Esc)</button>
     </div>
   </div>
 </div>
@@ -986,13 +1059,12 @@ body {
       { key: 'SelfEvolutionModel', label: 'Self-Evolution 模型', placeholder: '留空则禁用' },
       { key: 'SelfEvolutionTurn', label: 'Self-Evolution 轮次', placeholder: '8' },
       { key: 'context_compress_threshold', label: '上下文压缩阈值 (字符)', placeholder: '900000' },
-      { key: 'admin_token', label: '管理员 Token', placeholder: '留空则不修改', masked: configData.admin_token_masked },
     ];
     form.innerHTML = fields.map(function(f) {
       var value = configData[f.key];
       if (value === null || value === undefined) value = '';
       // 密钥类字段不回填，用户编辑时输入新值；不输入则保留现有值
-      if (f.key === 'api_key' || f.key === 'admin_token') value = '';
+      if (f.key === 'api_key') value = '';
       var hint = '';
       if (f.masked) hint = '<div class="hint">当前: ' + esc(f.masked) + '</div>';
       return '<div class="config-group">' +
@@ -1012,7 +1084,7 @@ body {
     msg.style.color = '#8b7355';
 
     var payload = {};
-    var fieldKeys = ['provider','model','base_url','api_key','max_iterations','tool_timeout','max_workers','tool_delay','SelfEvolutionModel','SelfEvolutionTurn','context_compress_threshold','admin_token'];
+    var fieldKeys = ['provider','model','base_url','api_key','max_iterations','tool_timeout','max_workers','tool_delay','SelfEvolutionModel','SelfEvolutionTurn','context_compress_threshold'];
     fieldKeys.forEach(function(k) {
       var el = document.getElementById('cfg-' + k);
       if (!el) return;
@@ -1760,6 +1832,12 @@ body {
       case 'approval_resolved':
         if (currentApprovalId && currentApprovalId === data.id) hideApproval();
         break;
+      case 'user_question':
+        showQuestion(data);
+        break;
+      case 'user_question_resolved':
+        if (currentQuestionId && currentQuestionId === data.id) hideQuestion();
+        break;
       case 'cleared':
         if (activeSessionId) sessionHtmlCache[activeSessionId] = '';
         chatEl.innerHTML = '';
@@ -1902,6 +1980,43 @@ body {
   $('ap-approve').onclick = function() { respondApproval(true, false); };
   $('ap-reject').onclick = function() { respondApproval(false, false); };
   $('ap-abort').onclick = function() { respondApproval(false, true); };
+
+  var currentQuestionId = null;
+
+  function showQuestion(req) {
+    currentQuestionId = req.id;
+    $('q-text').textContent = req.question || '';
+    var optsEl = $('q-opts');
+    optsEl.innerHTML = '';
+    (req.options || []).forEach(function(opt, i) {
+      var btn = document.createElement('button');
+      btn.className = 'q-opt';
+      btn.type = 'button';
+      btn.textContent = opt;
+      btn.onclick = function() { respondQuestion(i); };
+      optsEl.appendChild(btn);
+    });
+    $('question-overlay').classList.add('visible');
+  }
+
+  function hideQuestion() {
+    $('question-overlay').classList.remove('visible');
+    currentQuestionId = null;
+  }
+
+  function respondQuestion(index) {
+    if (!currentQuestionId || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'question_response', id: currentQuestionId, index: index }));
+    hideQuestion();
+  }
+
+  $('q-skip').onclick = function() { respondQuestion(null); };
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && currentQuestionId) {
+      e.preventDefault();
+      respondQuestion(null);
+    }
+  });
 
   initSessions();
 })();

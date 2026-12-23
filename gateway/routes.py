@@ -25,7 +25,7 @@ from .auth import (
     _create_token,
     _validate_token,
     _revoke_token,
-    _get_admin_token,
+    get_admin_token,
     register_token,
     AdminLoginRequest,
     is_login_rate_limited,
@@ -493,7 +493,6 @@ async def api_get_config(user_id: str = Depends(_require_user)):
         "SelfEvolutionModel": raw.get("SelfEvolutionModel", ""),
         "SelfEvolutionTurn": raw.get("SelfEvolutionTurn", 8),
         "context_compress_threshold": raw.get("context_compress_threshold", 1800000),
-        "admin_token_masked": _mask_sensitive(raw.get("admin_token", "")),
         "plugins_dir": raw.get("plugins_dir", "~/.jify/plugins"),
         "enabled_plugins": raw.get("enabled_plugins", None),
         "models": models_masked,
@@ -513,14 +512,13 @@ class ConfigUpdateRequest(BaseModel):
     SelfEvolutionModel: Optional[str] = None
     SelfEvolutionTurn: Optional[int] = None
     context_compress_threshold: Optional[int] = None
-    admin_token: Optional[str] = None
     plugins_dir: Optional[str] = None
     enabled_plugins: Optional[list] = None
     models: Optional[list] = None
 
 
 # 敏感字段：提交值为空或带脱敏标记时一律跳过，避免用占位符覆盖真实密钥
-_SECRET_FIELDS = ("api_key", "admin_token")
+_SECRET_FIELDS = ("api_key",)
 _MASK_MARK = "***"
 
 
@@ -658,9 +656,10 @@ async def api_admin_login(req: AdminLoginRequest, request: Request):
     if is_login_rate_limited(client_ip):
         raise HTTPException(status_code=429, detail="登录失败次数过多，请稍后再试")
 
-    admin_token = _get_admin_token()
+    admin_token = get_admin_token()
     if not admin_token:
-        raise HTTPException(status_code=500, detail="未配置 admin_token")
+        raise HTTPException(status_code=500,
+                            detail="网关未生成管理员 token（请通过 jify gateway 启动）")
     if req.token != admin_token:
         record_login_failure(client_ip)
         raise HTTPException(status_code=401, detail="管理员 token 错误")
@@ -875,20 +874,24 @@ async def websocket_endpoint(ws: WebSocket):
         # (ContextManager 实例, (版本号, 长度))：带实例本身是为了 /clear 重建 ctx
         # 后必推一次，不靠 id() 复用与否来判定。
         last_summary_mark = None
-        # 已推给本连接的审批请求 id：poll 不消费请求（同一会话的多个连接都要能
-        # 看到弹窗，谁先点谁生效），靠这个集合去重；请求从 live_ids 消失后
-        # （其它连接点了 / 超时 / 被清理）补发 approval_resolved 关掉弹窗。
-        pushed_approvals: set = set()
+        # 已推给本连接的在途交互请求：id -> kind（"approval" / "question"）。
+        # poll 不消费请求（同一会话的多个连接都要能看到弹窗，谁先点谁生效），
+        # 靠这个集合去重；请求从 live_ids 消失后（其它连接点了 / 超时 / 被清理）
+        # 补发对应的 *_resolved 关掉弹窗。
+        pushed_approvals: dict = {}
         while not _drain_stop.is_set():
             # 轮询 Web 审批桥：只取本会话的请求，避免多标签页/多会话时弹窗串台
             live = _approval_bridge.live_ids(session.session_id)
-            for gone in sorted(pushed_approvals - live):
-                pushed_approvals.discard(gone)
-                await ws.send_json({"type": "approval_resolved", "id": gone})
+            for gone in sorted(set(pushed_approvals) - live):
+                kind = pushed_approvals.pop(gone)
+                ev = "user_question_resolved" if kind == "question" else "approval_resolved"
+                await ws.send_json({"type": ev, "id": gone})
             req = _approval_bridge.poll(session.session_id, seen=pushed_approvals)
             while req is not None:
-                pushed_approvals.add(req.get("id"))
-                await ws.send_json({"type": "approval_request", **req})
+                kind = req.get("kind") or "approval"
+                pushed_approvals[req.get("id")] = kind
+                ev = "user_question" if kind == "question" else "approval_request"
+                await ws.send_json({"type": ev, **req})
                 req = _approval_bridge.poll(session.session_id, seen=pushed_approvals)
             await console.drain_outgoing()
             # 旁路摘要同步：后台压缩线程随时可能改写 session_summary，
@@ -998,6 +1001,14 @@ async def websocket_endpoint(ws: WebSocket):
                 if ok and data.get("auto"):
                     from tools.approval import set_auto_approve
                     set_auto_approve(True, owner=session.session_id)
+
+            elif msg_type == "question_response":
+                # 提问弹窗回传：index 为选项下标，null 表示跳过/Esc
+                aid = data.get("id", "")
+                idx = data.get("index")
+                if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                    idx = None
+                _approval_bridge.respond_question(aid, idx)
 
             elif msg_type == "switch_model":
                 # 运行时切换当前会话使用的模型配置（不写盘，仅影响本 AgentLoop 实例）

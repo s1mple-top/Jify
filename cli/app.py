@@ -243,6 +243,7 @@ _INFRA_TOOLS = {
     "attack_squad", "attack_squad_destroy", "attack_tree_reset_failures",
     "update_todos", "mcp_reload", "mcp_list",
     "load_skill", "skill_create",
+    "ask_user",
 }
 
 # P2P 可用名称列表（每次启动随机选取，无需文件持久化，crash 安全）
@@ -1523,12 +1524,40 @@ def _cli_approval_renderer(req: dict) -> str:
             engine.restart_live()
 
 
+def _cli_question_renderer(req: dict) -> Optional[int]:
+    """把 ask_user 的提问渲染到底部选择器（与审批同一套交互：↑↓ 选、Enter 确认、Esc 拒绝）。
+
+    仅常驻 chrome（ReplUI）模式提供；返回选中下标，Esc/超时返回 None。
+    """
+    ui = _repl_ui
+    if ui is None:
+        return None
+    question = str(req.get("question") or "").strip()
+    options = [str(o) for o in (req.get("options") or [])]
+    if not options:
+        return None
+    total = float(req.get("timeout") or 120.0)
+    console.print()
+    console.print(Text(f"  [?] {question}", style=JifyTheme.ACCENT))
+    idx = ui.pick(options, current=None, timeout=max(1.0, total - 0.5),
+                  label="Question:")
+    if idx is None:
+        console.print(Text("  [?] ✗ no answer", style=JifyTheme.RED))
+    else:
+        console.print(Text(f"  [?] ✓ {options[idx]}", style=JifyTheme.GREEN))
+    return idx
+
+
 def _install_cli_approval_renderer() -> None:
-    """把审批渲染器 + 选择读取器注册进审批模块（CLI 启动时调用一次）。"""
-    from tools.approval import set_cli_renderer, set_cli_choice_reader
+    """把审批渲染器 + 选择读取器 + 提问渲染器注册进审批模块（CLI 启动时调用一次）。"""
+    from tools.approval import (
+        set_cli_renderer, set_cli_choice_reader, set_cli_question_renderer,
+    )
     set_cli_renderer(_cli_approval_renderer)
     # 常驻 UI 模式下选择走底部输入框；回退模式置空，走旧的 termios 直读
     set_cli_choice_reader(_cli_choice_reader if _repl_ui is not None else None)
+    # 提问（ask_user）只在带底部选择器的常驻 UI 下可用
+    set_cli_question_renderer(_cli_question_renderer if _repl_ui is not None else None)
 
 
 def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
@@ -2584,11 +2613,20 @@ def _run_gateway(args: argparse.Namespace) -> None:
     from logging_setup import setup_logging
     setup_logging(debug=os.environ.get("JIFY_DEBUG") == "1")
     from gateway import app as gw_app
+    from gateway.auth import generate_admin_token
     import uvicorn
+
+    # 管理员登录口令每次启动随机生成，只在内存，重启即失效。
+    admin_token = generate_admin_token()
 
     print(f"\n  Jify Gateway 启动中...")
     print(f"  登录: http://localhost:{args.port}")
-    print(f"  聊天: http://localhost:{args.port}/chat\n")
+    print(f"  聊天: http://localhost:{args.port}/chat")
+    # 桌面端由 Electron 注入 token 直连，不走登录页，不把口令打到捕获的日志里
+    if not os.environ.get("JIFY_DESKTOP_TOKEN"):
+        print(f"\n  管理员登录 token（本次启动有效，重启后重新生成）:")
+        print(f"    {admin_token}")
+    print()
     uvicorn.run(gw_app, host=args.host, port=args.port, log_level="info")
 
 

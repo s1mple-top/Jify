@@ -1,6 +1,5 @@
 """Jify 启动引导 —— 确保 ~/.jify 目录结构存在。"""
 
-import secrets
 from pathlib import Path
 
 JIFY_HOME = Path.home() / ".jify"
@@ -41,9 +40,7 @@ tool_delay: 0.0
 max_workers: 8
 tool_timeout: 20.0
 
-# 网关管理员 token（首次启动时随机生成，可在 Web 管理页或此处修改）
-# 留空则禁止管理员登录，需手动填写后才能进入管理界面
-admin_token: "__ADMIN_TOKEN__"
+# 网关管理员登录口令不再写在配置里：每次启动 gateway 进程动态生成并打印到终端
 
 # 插件系统
 plugins_dir: ~/.jify/plugins
@@ -238,20 +235,6 @@ def _restrict_permissions(path: Path, mode: int) -> None:
         pass
 
 
-def _generate_admin_token() -> str:
-    """生成管理员 token。每次安装只生成一次，写入 config.yaml。"""
-    return secrets.token_urlsafe(24)
-
-
-def _print_new_admin_token(token: str) -> None:
-    """首次生成管理员口令时提示用户。只在新建配置时调用，不重复打印。"""
-    print()
-    print("  已生成网关管理员口令（仅显示这一次，也保存在 ~/.jify/config.yaml）：")
-    print(f"    {token}")
-    print("  登录 http://localhost:9090 时使用；如需更换，编辑该文件的 admin_token 字段。")
-    print()
-
-
 def ensure_jify_home() -> None:
     """确保 ~/.jify 目录及其基础文件结构存在。
 
@@ -264,14 +247,7 @@ def ensure_jify_home() -> None:
 
     config_path = JIFY_HOME / "config.yaml"
     if not config_path.exists():
-        # 管理员 token 随机生成：硬编码默认值等于公开口令，
-        # 配合 --host 0.0.0.0 就是远程拿到网关管理权限。
-        token = _generate_admin_token()
-        config_path.write_text(
-            DEFAULT_CONFIG_YAML.replace("__ADMIN_TOKEN__", token),
-            encoding="utf-8",
-        )
-        _print_new_admin_token(token)
+        config_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
     _restrict_permissions(config_path, 0o600)
 
     mcp_path = JIFY_HOME / "mcp_servers.json"

@@ -19,6 +19,13 @@ export interface ApprovalRequest {
   preview?: string | null
 }
 
+/** ask_user 发起的提问：options 二选一起步，回传选中下标或 null（跳过）。 */
+export interface UserQuestion {
+  id: string
+  question: string
+  options: string[]
+}
+
 /** 一个 Worker 的实时状态。字段与 team.py 的 _emit_team_update 一一对应，
  *  缺失项（如刚预注册时的 elapsed）由渲染侧兜底。 */
 export interface TeamWorker {

@@ -84,6 +84,9 @@ const zh: Dict = {
   'seal.allowAll': '本轮全放行',
   'seal.allowAllHint': '本轮后续工具调用不再弹窗，直接放行',
   'seal.break': '中断整轮',
+  'question.stamp': '提问',
+  'question.queued': '后面还有 {n} 个',
+  'question.skip': '跳过',
 
   'msg.unknownCommand': '未知命令：/{name}。输入 / 查看可用命令。',
   'msg.busyClear': '任务运行中，无法清空会话',
@@ -188,6 +191,9 @@ const en: Dict = {
   'seal.allowAll': 'Allow rest of turn',
   'seal.allowAllHint': 'Approve remaining tool calls in this turn without prompting',
   'seal.break': 'Abort turn',
+  'question.stamp': 'ASK',
+  'question.queued': '{n} more queued',
+  'question.skip': 'Skip',
 
   'msg.unknownCommand': 'Unknown command: /{name}. Type / to see what is available.',
   'msg.busyClear': 'Cannot clear the conversation while a task is running',
@@ -292,6 +298,9 @@ const ja: Dict = {
   'seal.allowAll': '今回の残りを全て許可',
   'seal.allowAllHint': 'このターン中の残りのツール実行は確認なしで許可します',
   'seal.break': 'ターンを中断',
+  'question.stamp': '質問',
+  'question.queued': '他に {n} 件',
+  'question.skip': 'スキップ',
 
   'msg.unknownCommand': '不明なコマンド: /{name}。 / で一覧を表示します。',
   'msg.busyClear': 'タスク実行中は会話をクリアできません',
@@ -396,6 +405,9 @@ const ko: Dict = {
   'seal.allowAll': '이번 턴 전체 허용',
   'seal.allowAllHint': '이번 턴의 나머지 도구 실행을 확인 없이 허용합니다',
   'seal.break': '턴 중단',
+  'question.stamp': '질문',
+  'question.queued': '뒤에 {n} 개 더',
+  'question.skip': '건너뛰기',
 
   'msg.unknownCommand': '알 수 없는 명령: /{name}. / 로 사용 가능한 명령을 보세요.',
   'msg.busyClear': '작업 실행 중에는 대화를 비울 수 없습니다',
@@ -500,6 +512,9 @@ const ru: Dict = {
   'seal.allowAll': 'Разрешить весь ход',
   'seal.allowAllHint': 'Разрешить оставшиеся вызовы инструментов в этом ходе без запроса',
   'seal.break': 'Прервать ход',
+  'question.stamp': 'ВОПРОС',
+  'question.queued': 'ещё {n} в очереди',
+  'question.skip': 'Пропустить',
 
   'msg.unknownCommand': 'Неизвестная команда: /{name}. Введите / для списка.',
   'msg.busyClear': 'Нельзя очистить диалог, пока задача выполняется',

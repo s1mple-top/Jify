@@ -26,7 +26,7 @@ from concurrent.futures import Future
 from concurrent.futures import wait as _future_wait
 import termios
 import threading
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from rich.panel import Panel
 from rich.text import Text
@@ -103,6 +103,9 @@ _cli_renderer = None                  # 主线程注册的渲染回调
 # 选择读取器：常驻 REPL UI 模式下由它接管（把提问做成底部输入框的一次模态读取），
 # 避免 _read_approval_choice 的 termios 直读 stdin 与 prompt_toolkit 互踩。
 _cli_choice_reader = None             # fn(tool_name, timeout) -> bool
+# 向用户提问（ask_user）的渲染回调。与审批共用同一条串行队列，
+# 区别只在渲染方式与回填值（选项下标 / None）。
+_cli_question_renderer = None         # fn(req: dict) -> Optional[int]
 
 # 审批预算的计时起点在「轮到渲染时」，不在登记时。
 #
@@ -305,6 +308,44 @@ class ApprovalBridge:
             f.set_result(approved)
         return True
 
+    def request_question(self, question: str, options: list,
+                         timeout: float = 120.0) -> Optional[int]:
+        """登记提问并阻塞等前端回传选项下标。Esc / 超时 / 清理 → None。"""
+        aid = uuid.uuid4().hex
+        f: Future = Future()
+        owner = get_approval_owner()
+        with self._lock:
+            self._pending[aid] = (f, "ask_user", owner)
+            self._queue.append({
+                "id": aid,
+                "kind": "question",
+                "question": question,
+                "options": list(options),
+                "timeout": timeout,
+                "_owner": owner,
+            })
+        try:
+            return f.result(timeout=timeout)
+        except (TimeoutError, ApprovalBreak):
+            return None
+        finally:
+            with self._lock:
+                self._pending.pop(aid, None)
+                self._queue = [it for it in self._queue if it.get("id") != aid]
+
+    def respond_question(self, aid: str, index) -> bool:
+        """前端回传选项下标（None 表示跳过/Esc），回填 Future。"""
+        with self._lock:
+            item = self._pending.pop(aid, None)
+            self._queue = [it for it in self._queue if it.get("id") != aid]
+        if item is None:
+            return False
+        f = item[0]
+        if f.done():
+            return False
+        f.set_result(index)
+        return True
+
     def purge(self, owner: str) -> int:
         """把某会话名下所有在途审批判为中断，返回处理数量。
 
@@ -358,6 +399,12 @@ def set_cli_choice_reader(fn) -> None:
     """注册选择读取器（fn(tool_name, timeout) -> bool）。None 表示走 termios 直读。"""
     global _cli_choice_reader
     _cli_choice_reader = fn
+
+
+def set_cli_question_renderer(fn) -> None:
+    """注册 ask_user 的渲染回调（fn(req: dict) -> Optional[int]）。None 表示当前离线交互。"""
+    global _cli_question_renderer
+    _cli_question_renderer = fn
 
 
 def has_pending_approval() -> bool:
@@ -419,14 +466,28 @@ def _finish(aid: str, approved: bool, break_loop: bool,
     return True
 
 
+def _finish_value(aid: str, value) -> bool:
+    """回填交互结果（ask_user 的选项下标 / None），唤醒阻塞中的工具线程。"""
+    with _cli_lock:
+        item = _cli_pending.pop(aid, None)
+    if item is None:
+        return False
+    f, _tool_name, _state = item
+    if f.done():
+        return False
+    f.set_result(value)
+    return True
+
+
 def service_pending_approval() -> str:
-    """主线程调用：若存在待审批请求，渲染一个并回填结果。
+    """主线程调用：若存在待审批/待提问请求，渲染一个并回填结果。
 
     返回值供调用方判断是否需要让出循环：
-      "approve" / "reject" / "break" 表示处理了一个请求，"none" 表示无事可做。
+      "approve" / "reject" / "break" / "question" 表示处理了一个请求，
+      "none" 表示无事可做。
 
     调用前提：调用方当前独占终端（rich Live 已停、prompt_toolkit 已退出）。
-    这里是整个 CLI 审批唯一的渲染点，工具线程永远不直接写终端。
+    这里是整个 CLI 交互提示唯一的渲染点，工具线程永远不直接写终端。
     """
     # 后台对话（/back）线程：自己发起的审批已经被 fail-closed 拒绝（见
     # _request_approval 开头的 in_bg 判断），也不能去服务前台排队的审批。
@@ -441,13 +502,30 @@ def service_pending_approval() -> str:
         pass
 
     renderer = _cli_renderer
-    if renderer is None:
+    if renderer is None and _cli_question_renderer is None:
         return "none"
     req = _take_pending_approval()
     if req is None:
         return "none"
 
     aid = req["id"]
+    if req.get("kind") == "question":
+        qrenderer = _cli_question_renderer
+        if qrenderer is None:
+            _finish_value(aid, None)
+            return "question"
+        try:
+            choice = qrenderer(req)
+        except BaseException:
+            # 渲染/读输入自身抛错（Ctrl+C 等）：回填 None，避免工具线程永远挂住
+            _finish_value(aid, None)
+            raise
+        _finish_value(aid, choice)
+        return "question"
+
+    if renderer is None:
+        _finish(aid, approved=False, break_loop=True)
+        return "break"
     try:
         decision = renderer(req)
     except BaseException:
@@ -528,6 +606,14 @@ class ApprovalUnavailable(Exception):
     def __init__(self, tool_name: str = ""):
         self.tool_name = tool_name
         super().__init__(f"审批不可用: 当前上下文无法为 {tool_name} 请求用户审批")
+
+
+class UserInputUnavailable(Exception):
+    """当前环境无法向用户发起交互式提问（非 CLI 交互终端 / 后台对话 / 桌面端）。"""
+
+    def __init__(self, reason: str = ""):
+        self.reason = reason
+        super().__init__(reason or "当前环境不支持向用户提问")
 
 
 def _format_args(args: dict) -> str:
@@ -872,6 +958,90 @@ def _request_approval(tool_name: str, args: dict, preview: Optional[str] = None,
     except BaseException:
         # 渲染/读键自身已回填或用户中断：确保登记不残留，否则队列里会留一个
         # 永远没人处理的条目，让后续 pending 计数虚高
+        if not f.done():
+            _withdraw(aid)
+        raise
+
+
+def request_user_choice(question: str, options: List[str],
+                        timeout: float = 120.0) -> Optional[int]:
+    """向用户发起选择题，阻塞等待选择结果。
+
+    与审批共用同一条串行队列（同一时刻底部选择器只显示一个）：
+    工具线程只登记请求，渲染与按键读取由主线程在 service_pending_approval
+    里完成，因此等待时长同样计入 CallContext.approval_wait，不被外层工具
+    超时误杀。
+
+    Returns:
+        选中的选项下标；用户按 Esc 取消 / 超时 / 被取消时返回 None。
+    Raises:
+        UserInputUnavailable: 当前环境没有可交互的终端（后台对话 / 无渲染器）。
+    """
+    try:
+        from bg_scope import in_bg
+        if in_bg():
+            raise UserInputUnavailable("后台对话没有可交互的终端，无法向用户提问")
+    except UserInputUnavailable:
+        raise
+    except Exception:
+        pass
+    if _web_bridge is None and _cli_question_renderer is None:
+        raise UserInputUnavailable("当前终端不支持交互式提问")
+
+    ctx = None
+    try:
+        from tools.call_context import get_call_context
+        ctx = get_call_context()
+    except Exception:
+        pass
+    if ctx is not None:
+        ctx.begin_approval()
+    try:
+        # Web/桌面端走审批桥（WS 推 user_question，前端回传选项下标）
+        if _web_bridge is not None:
+            return _web_bridge.request_question(question, options, timeout)
+        return _request_user_choice(question, options, timeout, ctx)
+    finally:
+        if ctx is not None:
+            ctx.end_approval()
+
+
+def _request_user_choice(question: str, options: List[str], timeout: float,
+                         ctx) -> Optional[int]:
+    aid = uuid.uuid4().hex
+    f: Future = Future()
+    state: Dict[str, Any] = {"taken_at": None}
+    with _cli_lock:
+        _cli_pending[aid] = (f, "ask_user", state)
+        _cli_queue.append({
+            "id": aid,
+            "kind": "question",
+            "question": question,
+            "options": list(options),
+            "timeout": timeout,
+        })
+    queued_at = time.monotonic()
+    try:
+        while True:
+            if f.done():
+                try:
+                    return f.result()
+                except ApprovalBreak:
+                    # 系统清理在途交互（/clear、/exit）：按「未作答」处理
+                    return None
+            if ctx is not None and ctx.cancel_event.is_set():
+                _withdraw(aid)
+                return None
+            taken_at = state["taken_at"]
+            if taken_at is not None:
+                if time.monotonic() - taken_at >= timeout:
+                    _withdraw(aid)
+                    return None
+            elif time.monotonic() - queued_at >= _QUEUE_WAIT_CAP:
+                _withdraw(aid)
+                return None
+            _future_wait([f], timeout=_APPROVAL_POLL)
+    except BaseException:
         if not f.done():
             _withdraw(aid)
         raise

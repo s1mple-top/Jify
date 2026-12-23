@@ -1375,6 +1375,63 @@ button {
   gap: 8px;
 }
 
+/* 向用户提问（ask_user）：与审批同一张卡片壳，靛蓝区分，选项一行一个占满整行 */
+
+.q-card {
+  border-color: var(--indigo-line);
+}
+
+.q-card .seal-stamp {
+  color: var(--indigo);
+  border-color: var(--indigo-line);
+}
+
+.q-queued {
+  margin-left: auto;
+}
+
+.q-text {
+  margin-top: 9px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.q-opts {
+  margin-top: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.q-opt {
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  transition: border-color var(--dur-fast) var(--ease-soft),
+    background var(--dur-fast) var(--ease-soft);
+}
+
+.q-opt:hover {
+  border-color: var(--indigo-line);
+  background: var(--indigo-wash);
+}
+
+.q-card .seal-actions {
+  margin-top: 10px;
+}
+
 /* 按钮 */
 
 .btn {

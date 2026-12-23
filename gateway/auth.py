@@ -1,14 +1,11 @@
 """Auth / 用户管理 —— 从 gateway.py 提取。"""
 
 import logging
-import os
 import secrets
 import threading
 import time
-from pathlib import Path
 from typing import Dict, Optional
 
-import yaml
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -67,26 +64,29 @@ def _revoke_token(token: str) -> bool:
         return False
 
 
-# 历史版本硬编码的默认管理员口令。曾经安装过的用户 config.yaml 里仍是这个值，
-# 而它是公开可查的，等同于无认证。读取时一律视为「未配置」。
-_LEGACY_DEFAULT_TOKENS = {"jify-admin-2026"}
+# 管理员登录口令：gateway 进程启动时动态生成，只存在于内存，不落盘、不读配置。
+# 每次启动换一个，重启即失效；由启动它的 CLI 打印出来供用户输入登录页。
+_admin_token: str = ""
+_admin_token_lock = threading.Lock()
 
 
-def _get_admin_token() -> str:
-    try:
-        with open(os.path.expanduser("~/.jify/config.yaml")) as f:
-            cfg = yaml.safe_load(f) or {}
-        token = cfg.get("admin_token", "") or ""
-        if token in _LEGACY_DEFAULT_TOKENS:
-            logger.warning(
-                "admin_token 仍是历史版本硬编码的默认值，已拒绝使用。"
-                "请在 ~/.jify/config.yaml 中改为随机值（如 python -c "
-                "\"import secrets;print(secrets.token_urlsafe(24))\" 的输出）"
-            )
-            return ""
-        return token
-    except Exception:
-        return ""
+def set_admin_token(token: str) -> None:
+    """设置本次进程的管理员登录口令（空串表示未生成，登录页不可用）。"""
+    global _admin_token
+    with _admin_token_lock:
+        _admin_token = token or ""
+
+
+def get_admin_token() -> str:
+    with _admin_token_lock:
+        return _admin_token
+
+
+def generate_admin_token() -> str:
+    """生成并设置本次启动的管理员口令，返回该口令。"""
+    token = secrets.token_urlsafe(24)
+    set_admin_token(token)
+    return token
 
 
 # 登录失败限速（内存计数，按来源 IP 滑动窗口）
