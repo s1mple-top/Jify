@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import threading
 import time
 from typing import Any, Callable, List, Optional
@@ -42,6 +43,7 @@ _REPL_STYLE = Style.from_dict({
     "hint": JifyTheme.SUBTLE,
     "picker": JifyTheme.SUBTLE,
     "picker.sel": f"bold {JifyTheme.ACCENT}",
+    "detail.esc": f"bold {JifyTheme.ACCENT}",
     "submit-button": f"bold #1e1e2e bg:{JifyTheme.ACCENT}",
     "completion-menu.completion": "bg:#1e1e2e #ffffff",
     "completion-menu.completion.current": "bg:#45475a #ffffff",
@@ -65,13 +67,18 @@ class ReplUI:
                  echo_fn: Optional[Callable[[str, str], None]] = None,
                  hint_provider: Optional[Callable[[], Optional[str]]] = None,
                  on_interrupt: Optional[Callable[[], None]] = None,
-                 command_names=None) -> None:
+                 command_names=None,
+                 inline_command_fn: Optional[Callable[[str], None]] = None,
+                 inline_command_names=None) -> None:
         self._wake_provider = wake_provider
         self._echo_fn = echo_fn
         self._hint_provider = hint_provider
         self._on_interrupt = on_interrupt
         # 可执行斜杠命令名（不含前导 /），用于判断何时显示回车按钮
         self._command_names = set(command_names or ())
+        # 运行中（无等待者）也能立即执行的命令：不进暂存区排队，直接起线程跑
+        self._inline_command_fn = inline_command_fn
+        self._inline_command_names = set(inline_command_names or ())
 
         # worker <-> UI 的输入信箱
         self._cond = threading.Condition()
@@ -112,6 +119,11 @@ class ReplUI:
         self._had_text = False
         self._wake_after = 0.0
         self._last_wake_check = 0.0
+
+        # /team 详情视图：选中的 worker 名（None = 主视图）。Esc 退出。
+        self._detail_worker: Optional[str] = None
+        # worker 进度快照的取数回调（cli/app 注入，读 OutputEngine）
+        self.detail_provider: Optional[Callable[[str], Optional[dict]]] = None
 
         self._stopped = threading.Event()
         # worker 首次进入 read_line（banner 已打完）时置位，用于延后启动 UI
@@ -159,12 +171,13 @@ class ReplUI:
 
     # 布局
     def _build_layout(self) -> Layout:
+        detail_active = Condition(lambda: self._detail_worker is not None)
         status_window = ConditionalContainer(
             content=Window(
                 FormattedTextControl(self._render_status),
                 dont_extend_height=True,
             ),
-            filter=Condition(lambda: self._status is not None),
+            filter=Condition(lambda: self._status is not None and self._detail_worker is None),
         )
         pending_window = ConditionalContainer(
             content=Window(
@@ -174,6 +187,22 @@ class ReplUI:
                 style="class:pending",
             ),
             filter=Condition(self._has_pending_input),
+        )
+        # /team 详情：铺满输入框上方的全部行，末尾一行橙色 esc返回
+        detail_window = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_detail),
+                wrap_lines=False,      # 折行由 _render_detail 按显示宽度自行处理
+                height=self._detail_height,
+            ),
+            filter=detail_active,
+        )
+        detail_esc = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_detail_esc),
+                height=1, dont_extend_height=True,
+            ),
+            filter=detail_active,
         )
         top_rule = Window(
             FormattedTextControl(self._render_rule), height=1, dont_extend_height=True,
@@ -212,6 +241,8 @@ class ReplUI:
             content=HSplit([
                 status_window,
                 pending_window,
+                detail_window,
+                detail_esc,
                 top_rule,
                 input_row,
                 bottom_rule,
@@ -301,6 +332,225 @@ class ReplUI:
             frags.append(("class:picker.sel" if selected else "class:picker", text))
         return FormattedText(frags)
 
+    # /team 详情视图
+    @property
+    def detail_worker(self) -> Optional[str]:
+        return self._detail_worker
+
+    def show_worker_detail(self, worker_id: str) -> None:
+        """进入某个 team worker 的详情视图（仅 worker 线程调用；Esc 返回）。"""
+        self._detail_worker = worker_id
+        self._invalidate()
+
+    def close_worker_detail(self) -> None:
+        self._detail_worker = None
+        self._invalidate()
+
+    def _detail_height(self):
+        from prompt_toolkit.layout.dimension import Dimension
+        try:
+            rows = get_app().output.get_size().rows
+        except Exception:
+            rows = 24
+        # 扣除 esc 行 + 输入框上行 + 输入行 + 输入框下行 + hint 行
+        extra = 0
+        if self._picker_active:
+            # 选择器展开时让出它的行数（标题行 + 每个选项一行）
+            extra = len(self._picker_options) + (1 if self._picker_label else 0)
+        h = max(3, rows - 5 - extra)
+        return Dimension(min=1, max=h, preferred=h)
+
+    @staticmethod
+    def _wrap_to_width(text: str, width: int) -> List[str]:
+        """按显示宽度（中文占 2 列）折行，保留原有换行。"""
+        from rich.cells import cell_len
+        out: List[str] = []
+        for raw in (text or "").split("\n"):
+            raw = raw.replace("\t", "    ")
+            if not raw:
+                out.append("")
+                continue
+            cur: List[str] = []
+            used = 0
+            for ch in raw:
+                cw = cell_len(ch)
+                if used + cw > width and cur:
+                    out.append("".join(cur))
+                    cur, used = [], 0
+                cur.append(ch)
+                used += cw
+            out.append("".join(cur))
+        return out
+
+    # Markdown 渲染结果缓存：text → (width, rows)。详情每 0.2s 重绘一次，
+    # 正文不变时直接复用，避免重复解析同一段 markdown。
+    _md_cache: dict = {}
+    _MD_CACHE_MAX = 8
+    # 只渲染正文的尾部：详情只显示最后几屏，全文重渲染在大文本下要上百毫秒，
+    # 会卡住 UI 线程（每 0.2s 一次）。1500 字符约够 30 行中文正文。
+    _MD_TAIL_CHARS = 1500
+
+    @staticmethod
+    def _md_tail(text: str) -> str:
+        """截取正文尾部用于渲染；切在半截代码块里时把围栏补齐，避免后续错当代码。"""
+        if len(text) <= ReplUI._MD_TAIL_CHARS:
+            return text
+        seg = text[-ReplUI._MD_TAIL_CHARS:]
+        nl = seg.find("\n")
+        if nl >= 0:
+            seg = seg[nl + 1:]
+        fences = sum(1 for ln in seg.split("\n") if ln.lstrip().startswith("```"))
+        if fences % 2 == 1:
+            seg = "```\n" + seg
+        return seg
+
+    @classmethod
+    def _md_rows(cls, text: str, width: int) -> List[List[tuple]]:
+        """把正文按 Markdown 渲染成一行行 (style, text) 片段。
+
+        rich 渲染成 ANSI 再由 prompt_toolkit ANSI 解析回片段，
+        颜色/加粗/代码高亮等样式与主 Agent 输出一致。
+        """
+        tail = cls._md_tail(text)
+        key = (width, tail)
+        cached = cls._md_cache.get(key)
+        if cached is not None:
+            return cached
+        rows: List[List[tuple]]
+        try:
+            from rich.console import Console as _RC
+            from rich.markdown import Markdown
+            from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+
+            buf = io.StringIO()
+            console = _RC(file=buf, force_terminal=True, width=width,
+                          legacy_windows=False, color_system="truecolor",
+                          highlight=False)
+            console.print(Markdown(tail, code_theme=JifyTheme.code), end="")
+            frags = to_formatted_text(ANSI(buf.getvalue()))
+            rows = [[]]
+            for style, seg in frags:
+                for i, part in enumerate(seg.split("\n")):
+                    if i:
+                        rows.append([])
+                    if part:
+                        rows[-1].append((style, part))
+            # ANSI 解析结果是逐字符片段：按同行同样式合并，并裁掉行尾空白
+            for row in rows:
+                merged: List[tuple] = []
+                for style, part in row:
+                    if merged and merged[-1][0] == style:
+                        merged[-1] = (style, merged[-1][1] + part)
+                    else:
+                        merged.append((style, part))
+                while merged and not merged[-1][1].strip():
+                    merged.pop()
+                if merged:
+                    style, part = merged[-1]
+                    stripped = part.rstrip()
+                    if stripped != part:
+                        merged[-1] = (style, stripped)
+                row[:] = merged
+        except Exception:
+            rows = [[("", ln)] for ln in tail.split("\n")]
+        if len(cls._md_cache) >= cls._MD_CACHE_MAX:
+            cls._md_cache.pop(next(iter(cls._md_cache)))
+        cls._md_cache[key] = rows
+        return rows
+
+    @staticmethod
+    def _tool_lines(text: str):
+        """把 tool 行条目（JSON: {"name", "args"}）转成主 Agent 的 (调用行, 详情行)。
+
+        采集侧存的是完整参数，这里调 OutputEngine.format_tool_call 做
+        工具特化与长度截断；解析失败时退回原样显示。
+        """
+        from output_engine import OutputEngine
+
+        try:
+            entry = json.loads(text)
+            name = entry.get("name", "")
+            args_str = entry.get("args", "")
+            if isinstance(entry, dict) and name:
+                return OutputEngine.format_tool_call(name, args_str, full=False)
+        except Exception:
+            pass
+        return text, None
+
+    def _render_detail(self):
+        """worker 详情：状态头 + thinking / 工具调用 / 正文，取尾部铺满视口。"""
+        wid = self._detail_worker
+        if wid is None:
+            return FormattedText([])
+        info = None
+        if self.detail_provider is not None:
+            try:
+                info = self.detail_provider(wid)
+            except Exception:
+                info = None
+        try:
+            size = get_app().output.get_size()
+            cols, rows = max(20, size.columns), size.rows
+        except Exception:
+            cols, rows = 80, 24
+        max_lines = max(3, rows - 5)
+        subtle = JifyTheme.SUBTLE
+        accent = JifyTheme.ACCENT
+
+        lines: List[List[tuple]] = []
+
+        def add_wrapped(style: str, text: str, prefix: str = "", cont: str = "") -> None:
+            body_width = max(10, cols - len(prefix))
+            for i, ln in enumerate(self._wrap_to_width(text, body_width)):
+                lead = prefix if i == 0 else cont
+                lines.append([(style, lead + ln)])
+
+        if info is None:
+            lines.append([(f"bold {accent}", f"● {wid}"), (subtle, " · idle · 暂无活动")])
+        else:
+            status = info.get("status", "running")
+            sym = {"pending": "○", "running": "●", "completed": "✓", "failed": "✗"}.get(status, "●")
+            _start = info.get("_start")
+            elapsed = (time.time() - _start) if _start is not None else info.get("elapsed", 0) or 0
+            head = f" · {status} · {int(elapsed)}s · {info.get('tool_uses', 0)} tools"
+            sent = (info.get("sent_est", 0) or 0) // 2
+            recv = (info.get("recv_est", 0) or 0) // 2
+            if sent or recv:
+                head += f" · ↑{sent} ↓{recv} tokens"
+            lines.append([(f"bold {accent}", f"{sym} {wid}"), (subtle, head)])
+
+            for kind, text in info.get("lines") or []:
+                if kind == "think":
+                    # 与主 Agent 一致：每个 thinking 段各带一次头部，正文是
+                    # 无缩进的 SUBTLE 纯文本
+                    lines.append([(subtle, "✻ Thinking…")])
+                    add_wrapped(subtle, text)
+                elif kind == "tool":
+                    # 与主 Agent 一致：复用 format_tool_call 的排版
+                    # （• name 一行 + ⎿ 详情行，含工具特化与长度截断）
+                    name_line, detail_line = self._tool_lines(text)
+                    add_wrapped("bold #ffffff", name_line)
+                    if detail_line:
+                        add_wrapped("white", detail_line)
+                else:
+                    # 正文走 Markdown 渲染（与主 Agent 一致），样式由 rich 给出
+                    lines.extend(self._md_rows(text, cols))
+
+        if len(lines) > max_lines:
+            lines = lines[-max_lines:]
+        elif len(lines) < max_lines:
+            # 内容不足一屏时贴底：新内容在下方，与主 Agent 的输出流向一致
+            lines = [[] for _ in range(max_lines - len(lines))] + lines
+        frags: List[tuple] = []
+        for i, row in enumerate(lines):
+            if i:
+                frags.append(("", "\n"))
+            frags.extend(row)
+        return FormattedText(frags)
+
+    def _render_detail_esc(self):
+        return FormattedText([("class:detail.esc", "  esc返回")])
+
     def _refresh_hint(self) -> None:
         """提示行内容变化时才触发重绘（后台任务起止由它显形）。"""
         text = self._hint_text()
@@ -324,6 +574,9 @@ class ReplUI:
                 self._shrink_layout_if_needed()
             except Exception:
                 pass
+            if self._detail_worker is not None:
+                # 详情逐 0.2s 重绘：worker 进度快照由 OutputEngine 实时更新
+                self._invalidate()
 
     def _shrink_layout_if_needed(self) -> None:
         """输入/状态行/选择器回落后收缩 chrome 高度。
@@ -558,6 +811,30 @@ class ReplUI:
             self._inbox.append(value)
             self._cond.notify_all()
 
+    def _is_inline_command(self, text: str) -> bool:
+        """是否为「运行中可立即执行」的斜杠命令（由注入的命令名白名单判定）。"""
+        if self._inline_command_fn is None or not self._inline_command_names:
+            return False
+        s = text.strip()
+        if not s.startswith("/") or len(s) < 2:
+            return False
+        return s[1:].split(None, 1)[0] in self._inline_command_names
+
+    def _run_inline_command(self, text: str) -> None:
+        """运行中提交的只读斜杠命令：起独立线程立即执行，不进暂存区排队。
+
+        不能在 UI 线程直接调：命令里的 pick() 要阻塞等 UI 线程继续泵事件，
+        在 UI 线程上调会把自己卡死。
+        """
+        fn = self._inline_command_fn
+        if fn is None:
+            return
+        try:
+            threading.Thread(target=fn, args=(text,), daemon=True,
+                             name="jify-inline-cmd").start()
+        except Exception:
+            pass
+
     # 按键绑定
     def _build_keybindings(self) -> KeyBindings:
         kb = KeyBindings()
@@ -575,6 +852,11 @@ class ReplUI:
         def _picker_cancel(event) -> None:
             self._finish_picker(None)
 
+        @kb.add(Keys.Escape, filter=Condition(
+            lambda: self._detail_worker is not None and not self._picker_active))
+        def _detail_back(event) -> None:
+            self.close_worker_detail()
+
         @kb.add(Keys.Enter)
         def _submit(event) -> None:
             if self._picker_active:
@@ -582,6 +864,9 @@ class ReplUI:
                 return
             buf = event.app.current_buffer
             text = buf.text
+            if self._detail_worker is not None:
+                # 提交新输入即离开展示视图，回到主视图
+                self._detail_worker = None
             for placeholder, content in self._paste_buffers:
                 text = text.replace(placeholder, content, 1)
             self._paste_buffers = []
@@ -589,6 +874,7 @@ class ReplUI:
             buf.reset()
             prompt_text = self._prompt_text
             queued = False
+            inline = False
             with self._cond:
                 if self._waiting:
                     # 判断与投递在同一把锁内完成：否则「读 _waiting」与
@@ -602,13 +888,19 @@ class ReplUI:
                     self._inbox.append(text)
                     self._cond.notify_all()
                 elif text.strip():
-                    # 无等待者（agent 运行中）提交：暂存给下一次普通提示，
-                    # 模态（审批）不读这里，空输入直接丢弃。这里不回显到
-                    # scrollback，改由灰底暂存区展示，等下一轮取走时才回显
-                    self._pending_input.append(text)
-                    queued = True
+                    # 无等待者（agent 运行中）提交的只读斜杠命令：不排队，
+                    # 直接起线程执行（见 _run_inline_command）
+                    inline = self._is_inline_command(text)
+                    if not inline:
+                        # 其余输入：暂存给下一次普通提示，模态（审批）不读这里，
+                        # 空输入直接丢弃。这里不回显到 scrollback，改由灰底
+                        # 暂存区展示，等下一轮取走时才回显
+                        self._pending_input.append(text)
+                        queued = True
             if queued:
                 self._invalidate()
+            if inline:
+                self._run_inline_command(text)
 
         @kb.add(Keys.BracketedPaste)
         def _on_paste(event) -> None:

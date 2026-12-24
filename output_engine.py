@@ -74,19 +74,6 @@ class _AnswerBlock:
                 yield from line
             yield Segment("\n")
 
-# Team 状态栏框线：仅保留列间竖线（│），无顶部/底部横线、无左右边框，
-# 用于把多个 worker 的实时细节在状态栏里竖线分割并列展示。
-_TEAM_BOX = rich_box.Box(
-    "    \n"  # top
-    "  │ \n"  # head
-    "    \n"  # head_row
-    "  │ \n"  # mid
-    "  │ \n"  # row
-    "  │ \n"  # foot_row
-    "  │ \n"  # foot
-    "    \n"  # bottom
-)
-
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 _TABLE_SEP_RE = re.compile(r'^\s*\|(?:\s*:?-+:?\s*\|)+\s*$|^\s*\|(?:\s*:?-+:?\s*\|)*\s*:?-+:?\s*$')
 # 代码围栏起始行：``` 或 ~~~（允许带语言标识和缩进）
@@ -359,6 +346,11 @@ class OutputEngine:
         with self._anim_lock:
             self._team_workers.pop(worker_id, None)
 
+    def team_worker_info(self, worker_id: str) -> Optional[Dict]:
+        """取某 team worker 的最近一次进度快照（/team 详情视图用）。"""
+        info = self._team_workers.get(worker_id)
+        return dict(info) if info else None
+
     def set_subagent(self, key: str, task: str = "") -> None:
         """登记一个正在跑的 subagent（key 用线程 ident 区分并发实例）。
 
@@ -479,7 +471,6 @@ class OutputEngine:
     def status_line(self, phrase: str, elapsed: float, sent: int, recv: int,
                     wave_offset: float = 0.0, model_phase: str = "idle",
                     workflow_status: Optional[Dict] = None,
-                    team_workers: Optional[Dict] = None,
                     todos: Optional[list] = None,
                     subagents: Optional[Dict[str, int]] = None,
                     tip: str = "") -> Any:
@@ -488,9 +479,6 @@ class OutputEngine:
         # 帧高可能超过终端高度，Live 重绘时光标上移越界 → 整屏滚动爆闪。
         t.no_wrap = True
         t.overflow = "crop"
-        team_table = None
-        # team worker 统一活动流展示行数上限：think / 正文 / tool 共用同一预算
-        _MAX_STREAM_LINES = 10
         # 行数预算：帧高封顶在终端高度内（留 1 行余量，块高恰好 == 终端高时
         # 光标落在末行，边界上仍可能触发一次滚动）
         _max_lines = max(6, self.console.height - 1)
@@ -559,139 +547,11 @@ class OutputEngine:
                 t.append("\n")
                 t.append(f"  ⚙ {wf['name']} › {' · '.join(parts)}", style=JifyTheme.SUBTLE)
 
-        # 行数预算分配：状态行(1) + workflow 行先扣除，再扣 team 表固定开销，
-        # 剩下的按 stream / subagent / todos 的顺序分配。
-        # team 表固定开销 = 空行 + 标题 + 统计 + think + token + 表尾 = 6 行，
-        # 不含活动流行；活动流条数按剩余高度动态收缩（原先固定 10 条，小窗口
-        # 会顶穿终端高度 → Live 光标上移越界 → 整屏滚动爆闪）。
+        # 行数预算分配：状态行(1) + workflow 行先扣除，剩下的给 subagent / todos。
+        # team worker 的实时状态已改到 /team 详情视图，不再占状态栏。
         _n_todo = len(todos) if todos else 0
-        _team_fixed = 6 if team_workers else 0
         _tip_lines = 3 if tip else 0          # tips 正文 1 行 + 前后空行 2 行
-        _remaining = _max_lines - 1 - _wf_lines - _team_fixed - _tip_lines
-        if team_workers:
-            # subagent / todos 每条占 1 行，先给它们留位，剩余才给活动流；
-            # 至少留 1 条（worker 在跑就必须能看到它最后干了什么）
-            _stream_room = _remaining - _n_todo
-            _MAX_STREAM_LINES = max(1, min(_MAX_STREAM_LINES, _stream_room))
-            _remaining -= _MAX_STREAM_LINES
-
-        if team_workers:
-            now = time.time()
-            team_table = RichTable(box=_TEAM_BOX, show_header=False, padding=(0, 1), expand=False)
-            cells = []
-            # 多 worker 并排时每列只有终端宽度的 1/N，think 行必须按列宽裁剪，
-            # 否则按整行宽度裁出来的内容在列内会被 fold 成多行，状态栏随之抖动。
-            _n_cols = max(1, len(team_workers))
-            _col_avail = max(16, (self.console.width - 3 * _n_cols) // _n_cols - 2)
-            for wid, info in sorted(team_workers.items()):
-                task = info.get("task", "")
-                # 任务描述常为多行文本，Text 对 \n 强制断行且 no_wrap 挡不住，
-                # 先折叠空白压成单行，否则帧高随描述行数增长导致 Live 抖动
-                task = " ".join(task.split())
-                # 头部行 "⏳ wid  task" 也要按列宽截断，否则同样会被折行
-                task_avail = max(6, _col_avail - 6 - cell_len(wid))
-                if cell_len(task) > task_avail:
-                    kept, used = [], 0
-                    for ch in task:
-                        cw = cell_len(ch)
-                        if used + cw > task_avail - 1:
-                            break
-                        used += cw
-                        kept.append(ch)
-                    task = "".join(kept) + "…"
-                _start = info.get("_start")
-                if _start is not None:
-                    w_elapsed = now - _start
-                else:
-                    w_elapsed = info.get("elapsed", 0)
-                tool_uses = info.get("tool_uses", 0)
-                status = info.get("status", "running")
-                symbol = {"pending": "○", "running": "⏳", "completed": "✓", "failed": "✗"}.get(status, "⏳")
-                last_tool = info.get("last_tool", "")
-                sent_est = info.get("sent_est", 0)
-                recv_est = info.get("recv_est", 0)
-
-                cell = Text()
-                cell.append(f"{symbol} {wid}", style="bold yellow")
-                # 出勤标记：×N 表示该 worker 第几次出手，前面的符号是上一次的终态。
-                # 没有它时，同一个 worker 连续接手两个任务只表现为计时归零，
-                # 看起来像被重启；有了它就能看出是复用而非重建。
-                _runs = info.get("runs") or 0
-                if _runs > 1:
-                    prev = {"completed": "✓", "failed": "✗",
-                            "limit_hit": "⚡", "interrupted": "⊘",
-                            "stopped": "■"}.get(info.get("last_status", ""), "")
-                    cell.append(f" ×{_runs}", style=JifyTheme.SUBTLE)
-                    if prev:
-                        cell.append(prev, style=JifyTheme.SUBTLE)
-                # 未读消息角标：只在有积压时出现，不占固定宽度，避免状态栏抖动
-                _inbox_n = info.get("inbox", 0)
-                if _inbox_n:
-                    cell.append(f" (+{_inbox_n})", style=JifyTheme.GREEN)
-                if task:
-                    cell.append(f"  {task}", style=JifyTheme.SUBTLE)
-                cell.append("\n", style=JifyTheme.SUBTLE)
-                cell.append(f"  {self.fmt_elapsed(w_elapsed)} · {tool_uses} tools", style=JifyTheme.SUBTLE)
-                if last_tool:
-                    cell.append(f" · {last_tool}", style=JifyTheme.GREEN)
-
-                # think 跑马灯：固定占一行，采集侧已压成单行并只保留尾部。
-                # 这里按「本列」可用宽度裁一次（前缀 "  ✻ " 占 4 列），保证不折行
-                # （折行会让状态栏抖动）。必须按显示宽度裁（中文占 2 列）。
-                # 没有 think 时也保留这一行（填空白），否则状态栏高度会随
-                # think 的有无上下跳。
-                think_line = (info.get("think") or "").strip()
-                if think_line:
-                    avail = max(12, _col_avail - 4)
-                    if cell_len(think_line) > avail:
-                        tail, used = [], 0
-                        for ch in reversed(think_line):
-                            cw = cell_len(ch)
-                            if used + cw > avail - 1:
-                                break
-                            used += cw
-                            tail.append(ch)
-                        think_line = "\u2026" + "".join(reversed(tail))
-                    cell.append("\n", style=JifyTheme.SUBTLE)
-                    cell.append(f"  \u273b {think_line}", style=JifyTheme.SUBTLE)
-                else:
-                    cell.append("\n", style=JifyTheme.SUBTLE)
-                    cell.append(" ", style=JifyTheme.SUBTLE)
-
-                # worker 活动流：只展示工具调用，正文由 worker 结果统一回给主 Agent
-                flat = []
-                for entry in info.get("stream") or []:
-                    if entry.get("kind") != "tool":
-                        continue
-                    for ln in (entry.get("text") or "").splitlines():
-                        if ln.strip():
-                            flat.append(ln)
-                # tool 行同样要按列宽裁剪：列宽是 auto 且未设 no_wrap，
-                # 只靠 overflow="ellipsis" 仍会 wrap，超长内容折到下一行后
-                # 缩进丢失，状态栏高度跟着涨。前缀 "  • " 占 4 列。
-                for ln in flat[-_MAX_STREAM_LINES:]:
-                    avail = max(12, _col_avail - 4)
-                    if cell_len(ln) > avail:
-                        kept, used = [], 0
-                        for ch in ln:
-                            cw = cell_len(ch)
-                            if used + cw > avail - 1:
-                                break
-                            used += cw
-                            kept.append(ch)
-                        ln = "".join(kept) + "…"
-                    cell.append("\n", style=JifyTheme.SUBTLE)
-                    cell.append(f"  • {ln}", style=JifyTheme.GREEN)
-                if sent_est or recv_est:
-                    cell.append("\n", style=JifyTheme.SUBTLE)
-                    cell.append(f"  ↑{self.fmt_tokens(sent_est // 2)} ↓{self.fmt_tokens(recv_est // 2)}", style=JifyTheme.SUBTLE)
-                cells.append(cell)
-                # ellipsis 兜底：即使个别内容算宽仍有偏差，也只截断不折行。
-                # 必须带 no_wrap：rich 的 overflow="ellipsis" 只在 no_wrap 生效，
-                # 缺了它列被压窄时每行会 fold 成 2-3 行，帧高随 worker 数膨胀
-                # （实测 6 worker × 10 条活动流：42 行，终端仅 24 行）。
-                team_table.add_column(overflow="ellipsis", no_wrap=True)
-            team_table.add_row(*cells)
+        _remaining = _max_lines - 1 - _wf_lines - _tip_lines
 
         # 行数预算：subagent 行式展示与 todos 共用剩余额度。
         # 有 subagent 时先保底 1 行（放不下逐实例就 ×N 摘要），todos 不能把它挤没。
@@ -766,7 +626,7 @@ class OutputEngine:
             t.append(f"\n")
             t.append(f"\n")
 
-        return Group(t, team_table) if team_table is not None else t
+        return t
 
     @staticmethod
     def _sa_fit(text: str, width: int) -> str:
@@ -1090,7 +950,7 @@ class OutputEngine:
                     self._chrome.set_status(
                         self.status_line(phrase, elapsed, sent, recv,
                                          time.monotonic() * 3.0, phase,
-                                         wf_status, team_snapshot, todos_snapshot,
+                                         wf_status, todos_snapshot,
                                          subagents=subagent_snapshot or None,
                                          tip=tip_text))
                 return
@@ -1103,7 +963,7 @@ class OutputEngine:
                 # 光标定位交错的残影。
                 self._live.update(
                     self.status_line(phrase, elapsed, sent, recv, wave, phase,
-                                     wf_status, team_snapshot, todos_snapshot,
+                                     wf_status, todos_snapshot,
                                      subagents=subagent_snapshot or None,
                                      tip=tip_text),
                     refresh=True,

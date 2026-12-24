@@ -74,6 +74,7 @@ SLASH_COMMANDS: Dict[str, str] = {
     "refresh_config": "重载 config.yaml (reload config)  —  /refresh_config",
     "approve": "审批开关 (toggle approval)  —  /approve <yes|no>",
     "tools": "工具参数完整展示开关 (toggle full tool args)  —  /tools <full|brief>",
+    "team": "查看 team worker 详情 (inspect worker)  —  /team",
     "compact": "压缩上下文为摘要 (compact context now)  —  /compact [force]",
     "resume": "加载历史对话 (load session)  —  /resume <session_id>",
     "sessions": "列出最近对话会话 (list sessions)  —  /sessions",
@@ -1316,6 +1317,22 @@ def _current_tip() -> str:
     return tips[_tip_state["idx"]]
 
 
+def _team_workers_hint() -> str:
+    """team worker 摘要：单个显示名字，多个显示数量（与 ctx 共用一行）。"""
+    agent_cli = _repl_agent
+    engine = getattr(getattr(agent_cli, "cli_console", None), "_output", None)
+    workers = getattr(engine, "_team_workers", None)
+    if not workers:
+        return ""
+    running = [wid for wid, info in workers.items()
+               if (info or {}).get("status") == "running"]
+    if not running:
+        return ""
+    if len(running) == 1:
+        return f"• {running[0]}"
+    return f"• {len(running)} 个 worker"
+
+
 def _hint_text() -> str:
     """提示行：有后台任务时显示进度，否则显示上下文用量条。"""
     tb = _bg_toolbar() or []
@@ -1324,11 +1341,201 @@ def _hint_text() -> str:
         if fragment and not fragment.startswith("─"):
             return fragment
     ctx = _context_usage_hint()
+    team = _team_workers_hint()
+    if team and ctx:
+        return f"{ctx}   {team}"
     # 暂时注释掉
     # tip = _current_tip()
     # if ctx and tip:
     #     return f"{ctx}   tips: {tip}"
-    return ctx
+    return team or ctx
+
+
+# 运行中可立即执行的只读斜杠命令：不写 agent.messages、不动会话文件、
+# 不发起模型轮次，所以能在独立线程里与正在跑的一轮并行执行 —— 用户用
+# /team 看 worker 详情时不再被排到这一轮结束之后（那时 worker 状态已
+# 被 clear_team_workers 清空）。其余命令会与在跑的一轮抢同一份对话状态，
+# 仍走输入信箱排队。
+INLINE_SLASH_COMMANDS = frozenset({"team", "help", "hook", "skill", "tools", "sessions"})
+
+
+def _exec_inline_slash(agent_cli, cmd: str, arg: str) -> None:
+    """执行只读斜杠命令。_repl_main 与运行中命令通道共用这一份实现。"""
+    ui = _repl_ui
+    if cmd == "help":
+        items = []
+        for name, desc in SLASH_COMMANDS.items():
+            label, _, usage = desc.partition("—")
+            items.append((name, label.rstrip(), usage.strip()))
+        width = max(_disp_width(label) for _, label, _ in items)
+        for name, label, usage in items:
+            pad = " " * (width - _disp_width(label) + 2)
+            meta(f"  /{name:<15} {label}{pad}—  {usage}")
+    elif cmd == "hook":
+        from plugins.hook_manager import hook_manager
+        hooks = hook_manager.list_hooks()
+        meta("  📦 已注册 Hook:")
+        if any(hooks.values()):
+            for hook_point, count in hooks.items():
+                meta(f"    • {hook_point}  —  {count} 个")
+        else:
+            meta("    (无)")
+        # 补充显示已加载的 hook 类型插件
+        if agent_cli.plugin_loader:
+            hook_plugins = [
+                name for name, info in agent_cli.plugin_loader.loaded.items()
+                if "hook" in info.get("manifest", {}).get("type", [])
+            ]
+            if hook_plugins:
+                console.print()
+                meta("  🔌 Hook 插件:")
+                for p in hook_plugins:
+                    meta(f"    • {p}")
+    elif cmd == "skill":
+        # 子命令: /skill remove <name>（delete 为别名）
+        sub, _, sub_arg = arg.partition(" ")
+        if sub.strip() in ("remove", "delete"):
+            target_name = sub_arg.strip()
+            if not target_name and ui is not None:
+                names, options = [], []
+                for s in JifyCLI._get_skills():
+                    if isinstance(s, dict):
+                        for name, desc in s.items():
+                            names.append(name)
+                            options.append(_fit(f"{name}  {desc or '(无描述)'}", 60))
+                if not options:
+                    meta("  (无)")
+                    return
+                idx = ui.pick(options)
+                if idx is None:
+                    return
+                target_name = names[idx]
+            if not target_name:
+                meta("  用法: /skill remove <name>")
+            else:
+                for line in _remove_skill(target_name):
+                    meta(line)
+            return
+
+        # 列出所有 skill
+        skills_list = JifyCLI._get_skills()
+        meta("  📦 已安装 Skill:")
+        if skills_list:
+            for s in skills_list:
+                if isinstance(s, dict):
+                    for name, desc in s.items():
+                        desc_text = desc if desc else "(无描述)"
+                        meta(f"    • {name}  —  {desc_text}")
+        else:
+            meta("    (无)")
+
+        # 自进化沉淀 skill
+        suggestion_path = Path(os.path.expanduser("~")) / ".jify" / "self_evolution" / "skills" / "cli_user.json"
+        console.print()
+        meta("  🧬 自进化沉淀 Skill:")
+        if suggestion_path.exists():
+            try:
+                raw = suggestion_path.read_text(encoding="utf-8").strip()
+                data = json.loads(raw) if raw else {}
+                suggestions = data.get("suggestions", [])
+                approved = set(data.get("approved", []))
+                approved_skills = [s for s in suggestions if s.get("name") in approved]
+                if approved_skills:
+                    for s in approved_skills:
+                        name = s.get("name", "?")
+                        desc = s.get("description", "(无描述)")
+                        freq = s.get("frequency", 0)
+                        meta(f"    • {name}  —  {desc}  (触发 {freq} 次)")
+                else:
+                    meta("    (无)")
+            except (json.JSONDecodeError, IOError) as e:
+                meta(f"    ⚠ 读取失败: {e}")
+        else:
+            meta("    (无)")
+    elif cmd == "tools":
+        engine = agent_cli.cli_console._output
+        val = arg.strip().lower()
+        if not val and ui is not None:
+            opts = [("full", "参数完整展示（不截断）"),
+                    ("brief", "参数摘要展示（长参数折成短预览）")]
+            cur = 0 if engine.show_tool_full else 1
+            idx = ui.pick([f"{k}  {d}" for k, d in opts], current=cur)
+            if idx is None:
+                return
+            val = opts[idx][0]
+        if val in ("full", "on", "yes"):
+            engine.show_tool_full = True
+            meta("  ✓ 工具参数完整展示（不截断）")
+            meta("    切回摘要: /tools brief")
+        elif val in ("brief", "off", "no"):
+            engine.show_tool_full = False
+            meta("  ✓ 工具参数摘要展示（长参数折成短预览）")
+            meta("    切回完整: /tools full")
+        else:
+            state = "完整（不截断）" if engine.show_tool_full else "摘要（截断）"
+            meta(f"  当前工具展示: {state}")
+            meta("  用法: /tools full   参数完整展示")
+            meta("        /tools brief  参数折成短预览")
+    elif cmd == "team":
+        engine = agent_cli.cli_console._output
+        workers = list(getattr(engine, "_team_workers", {}).keys())
+        if not workers:
+            from team import get_leader
+            leader = get_leader(getattr(agent_cli, "_team_key", None))
+            workers = list(leader._workers.keys()) if leader else []
+        if not workers:
+            meta("  当前没有 team worker")
+            return
+        if ui is None:
+            meta("  worker: " + ", ".join(workers))
+            return
+        cur = workers.index(ui.detail_worker) if ui.detail_worker in workers else None
+        idx = ui.pick(workers, current=cur, label="Team worker:")
+        if idx is None:
+            return
+        ui.show_worker_detail(workers[idx])
+    elif cmd == "sessions":
+        try:
+            sessions = agent_cli.agent.list_sessions(limit=20)
+            if not sessions:
+                meta("  (无历史会话)")
+            else:
+                meta(f"  最近 {len(sessions)} 个会话:")
+                for s in sessions:
+                    sid = s.get("id", "?")
+                    created = _short_time(s.get("created_at", "?"))
+                    model = s.get("model", "?")
+                    count = s.get("message_count", 0)
+                    meta(f"    {sid}  {created}  {model}  ({count} 条消息)")
+                    # 预览：首条定题 → 末条收尾。压成单行后按显示宽度截断。
+                    first = " ".join(
+                        (s.get("first_user_message") or "").split())
+                    last = " ".join(
+                        (s.get("last_user_message") or "").split())
+                    if not first and not last:
+                        meta("        (无用户输入)")
+                    elif first == last:
+                        meta(f"        {_fit(first, 68)}")
+                    else:
+                        meta(f"        {_fit(first, 44)} → "
+                             f"{_fit(last, 24)}")
+        except Exception as e:
+            meta(f"  ⚠ 加载失败: {e}")
+
+
+def _run_inline_slash(text: str) -> None:
+    """运行中提交的只读斜杠命令入口（ReplUI 起独立线程调用）。"""
+    agent_cli = _repl_agent
+    if agent_cli is None:
+        return
+    parts = text.strip().split(maxsplit=1)
+    cmd = parts[0][1:]
+    arg = parts[1] if len(parts) > 1 else ""
+    _echo_submitted("> ", text.strip())
+    try:
+        _exec_inline_slash(agent_cli, cmd, arg)
+    except Exception as e:
+        meta(f"  ⚠ 命令执行失败: {e}")
 
 
 def _on_ui_interrupt() -> None:
@@ -1842,6 +2049,8 @@ def _run_repl_with_chrome(think_stream: bool, safe_exec: bool,
         hint_provider=_hint_text,
         on_interrupt=_on_ui_interrupt,
         command_names=SLASH_COMMANDS,
+        inline_command_fn=_run_inline_slash,
+        inline_command_names=INLINE_SLASH_COMMANDS,
     )
     set_repl_ui(ui)
 
@@ -1891,6 +2100,8 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
     if ui is not None:
         # 输出与状态栏交给常驻 chrome（不再起 Rich Live）
         agent_cli.cli_console._output.attach_chrome(ui)
+        # /team 详情视图的数据来源：读 OutputEngine 里 worker 的进度快照
+        ui.detail_provider = agent_cli.cli_console._output.team_worker_info
     agent_cli.start_mcp_async()
 
     # 注入可用模型名，供 /model 命令 Tab 补全（2026-12-19 注释掉：Tab 补全下线）
@@ -2080,6 +2291,11 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                 cmd = parts[0][1:]  # 去掉 "/"
                 arg = parts[1] if len(parts) > 1 else ""
 
+                # 只读命令：与运行中命令通道共用同一份实现（见 _exec_inline_slash）
+                if cmd in INLINE_SLASH_COMMANDS:
+                    _exec_inline_slash(agent_cli, cmd, arg)
+                    continue
+
                 if cmd == "exit":
                     # divider()
                     # 退出前把在途审批判为中断，否则等审批的工具线程会一直挂到超时
@@ -2123,103 +2339,6 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                     else:
                         _back_pending = True
                         meta("  下一条输入将转入后台执行（输入 / 开头的命令可取消）")
-                    # divider()
-                    continue
-                elif cmd == "help":
-                    items = []
-                    for name, desc in SLASH_COMMANDS.items():
-                        label, _, usage = desc.partition("—")
-                        items.append((name, label.rstrip(), usage.strip()))
-                    width = max(_disp_width(label) for _, label, _ in items)
-                    for name, label, usage in items:
-                        pad = " " * (width - _disp_width(label) + 2)
-                        meta(f"  /{name:<15} {label}{pad}—  {usage}")
-                    # divider()
-                    continue
-                elif cmd == "hook":
-                    from plugins.hook_manager import hook_manager
-                    hooks = hook_manager.list_hooks()
-                    meta("  📦 已注册 Hook:")
-                    if any(hooks.values()):
-                        for hook_point, count in hooks.items():
-                            meta(f"    • {hook_point}  —  {count} 个")
-                    else:
-                        meta("    (无)")
-                    # 补充显示已加载的 hook 类型插件
-                    if agent_cli.plugin_loader:
-                        hook_plugins = [
-                            name for name, info in agent_cli.plugin_loader.loaded.items()
-                            if "hook" in info.get("manifest", {}).get("type", [])
-                        ]
-                        if hook_plugins:
-                            console.print()
-                            meta("  🔌 Hook 插件:")
-                            for p in hook_plugins:
-                                meta(f"    • {p}")
-                    # divider()
-                    continue
-                elif cmd == "skill":
-                    # 子命令: /skill remove <name>（delete 为别名）
-                    sub, _, sub_arg = arg.partition(" ")
-                    if sub.strip() in ("remove", "delete"):
-                        target_name = sub_arg.strip()
-                        if not target_name and _repl_ui is not None:
-                            names, options = [], []
-                            for s in JifyCLI._get_skills():
-                                if isinstance(s, dict):
-                                    for name, desc in s.items():
-                                        names.append(name)
-                                        options.append(_fit(f"{name}  {desc or '(无描述)'}", 60))
-                            if not options:
-                                meta("  (无)")
-                                continue
-                            idx = _repl_ui.pick(options)
-                            if idx is None:
-                                continue
-                            target_name = names[idx]
-                        if not target_name:
-                            meta("  用法: /skill remove <name>")
-                        else:
-                            for line in _remove_skill(target_name):
-                                meta(line)
-                        # divider()
-                        continue
-
-                    # 列出所有 skill
-                    skills_list = JifyCLI._get_skills()
-                    meta("  📦 已安装 Skill:")
-                    if skills_list:
-                        for s in skills_list:
-                            if isinstance(s, dict):
-                                for name, desc in s.items():
-                                    desc_text = desc if desc else "(无描述)"
-                                    meta(f"    • {name}  —  {desc_text}")
-                    else:
-                        meta("    (无)")
-
-                    # 自进化沉淀 skill
-                    suggestion_path = Path(os.path.expanduser("~")) / ".jify" / "self_evolution" / "skills" / "cli_user.json"
-                    console.print()
-                    meta("  🧬 自进化沉淀 Skill:")
-                    if suggestion_path.exists():
-                        try:
-                            raw = suggestion_path.read_text(encoding="utf-8").strip()
-                            data = json.loads(raw) if raw else {}
-                            suggestions = data.get("suggestions", [])
-                            approved = set(data.get("approved", []))
-                            approved_skills = [s for s in suggestions if s.get("name") in approved]
-                            if approved_skills:
-                                for s in approved_skills:
-                                    name = s.get("name", "?")
-                                    desc = s.get("description", "(无描述)")
-                                    freq = s.get("frequency", 0)
-                                    meta(f"    • {name}  —  {desc}  (触发 {freq} 次)")
-                            else:
-                                meta("    (无)")
-                        except (json.JSONDecodeError, IOError) as e:
-                            meta(f"    ⚠ 读取失败: {e}")
-                    else:
-                        meta("    (无)")
                     # divider()
                     continue
                 elif cmd == "model":
@@ -2333,32 +2452,6 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                         meta("        /approve yes 重新开启")
                     # divider()
                     continue
-                elif cmd == "tools":
-                    engine = agent_cli.cli_console._output
-                    val = arg.strip().lower()
-                    if not val and _repl_ui is not None:
-                        opts = [("full", "参数完整展示（不截断）"),
-                                ("brief", "参数摘要展示（长参数折成短预览）")]
-                        cur = 0 if engine.show_tool_full else 1
-                        idx = _repl_ui.pick([f"{k}  {d}" for k, d in opts], current=cur)
-                        if idx is None:
-                            continue
-                        val = opts[idx][0]
-                    if val in ("full", "on", "yes"):
-                        engine.show_tool_full = True
-                        meta("  ✓ 工具参数完整展示（不截断）")
-                        meta("    切回摘要: /tools brief")
-                    elif val in ("brief", "off", "no"):
-                        engine.show_tool_full = False
-                        meta("  ✓ 工具参数摘要展示（长参数折成短预览）")
-                        meta("    切回完整: /tools full")
-                    else:
-                        state = "完整（不截断）" if engine.show_tool_full else "摘要（截断）"
-                        meta(f"  当前工具展示: {state}")
-                        meta("  用法: /tools full   参数完整展示")
-                        meta("        /tools brief  参数折成短预览")
-                    # divider()
-                    continue
                 elif cmd == "compact":
                     # 手动压缩：不检查阈值，用户要求压就压。同步调用摘要模型，
                     # 大历史下可能数十秒，故用 spinner 提示而不是静默等待。
@@ -2390,35 +2483,6 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                          f"{info['after_tokens']:,}（省 {saved:,}, 约 {pct:.0f}%）")
                     if info["after_tokens"] >= info["before_tokens"]:
                         meta("    注: 摘要比原文更长，历史已折叠但总量未降")
-                    # divider()
-                    continue
-                elif cmd == "sessions":
-                    try:
-                        sessions = agent_cli.agent.list_sessions(limit=20)
-                        if not sessions:
-                            meta("  (无历史会话)")
-                        else:
-                            meta(f"  最近 {len(sessions)} 个会话:")
-                            for s in sessions:
-                                sid = s.get("id", "?")
-                                created = _short_time(s.get("created_at", "?"))
-                                model = s.get("model", "?")
-                                count = s.get("message_count", 0)
-                                meta(f"    {sid}  {created}  {model}  ({count} 条消息)")
-                                # 预览：首条定题 → 末条收尾。压成单行后按显示宽度截断。
-                                first = " ".join(
-                                    (s.get("first_user_message") or "").split())
-                                last = " ".join(
-                                    (s.get("last_user_message") or "").split())
-                                if not first and not last:
-                                    meta("        (无用户输入)")
-                                elif first == last:
-                                    meta(f"        {_fit(first, 68)}")
-                                else:
-                                    meta(f"        {_fit(first, 44)} → "
-                                         f"{_fit(last, 24)}")
-                    except Exception as e:
-                        meta(f"  ⚠ 加载失败: {e}")
                     # divider()
                     continue
                 elif cmd == "resume":
