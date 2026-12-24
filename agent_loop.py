@@ -350,7 +350,8 @@ class AgentConfig:
         """
         return [m.name for m in self.models]
 
-    def activate_model(self, name: str, verify: bool = False) -> bool:
+    def activate_model(self, name: str, verify: bool = False,
+                       should_stop: Optional[Callable[[], bool]] = None) -> bool:
         """激活指定模型配置 —— 同步 provider / model / base_url / api_key / extra_body
 
         压缩五参数随模型的上下文窗口一起重算：切换到不同窗口的模型时，
@@ -364,6 +365,8 @@ class AgentConfig:
             name: 模型配置名
             verify: 切换前先同步发一条最小请求确认目标模型此刻可连通，通了才
                 真的切。它只判连通性，不回读内容、不据此推断窗口。
+            should_stop: 中断探针（返回 True 表示用户已请求中断），仅 verify 时
+                使用：命中即放弃本次连通性检查，不切换。
 
         Returns:
             模型是否存在、通过校验并已切换。失败原因写在 self.last_activate_error。
@@ -376,7 +379,7 @@ class AgentConfig:
         # 校验放在写任何字段之前：连不通就别动现场，否则用户当前这轮对话
         # 已经被换到不可用的端点上，压参数也一起被改成了错的值。
         if verify:
-            ok, reason = self.check_model_connectivity(mc)
+            ok, reason = self.check_model_connectivity(mc, should_stop=should_stop)
             if not ok:
                 self.last_activate_error = reason or "连通性检查失败"
                 return False
@@ -407,20 +410,27 @@ class AgentConfig:
     # 压到 1 会被部分端点以「max_tokens 过小」直接 400，误判成不可用。
     _CONNECT_MAX_TOKENS = 16
 
-    def check_model_connectivity(self, mc: "ModelConfig") -> Tuple[bool, str]:
+    def check_model_connectivity(self, mc: "ModelConfig",
+                                 should_stop: Optional[Callable[[], bool]] = None
+                                 ) -> Tuple[bool, str]:
         """同步发一条最小请求，确认目标模型此刻可连通。
 
         只回答「能通吗」：单次尝试、极小输出、不回读内容。不做窗口推断 ——
         连通性与上下文窗口是两件事，拿前者的结果当后者用只会把压缩判据带偏。
 
+        可中断：should_stop 命中时放弃本次检查并返回失败（不切换）；
+        同时掐掉在途连接，不等读超时。
+
         Returns:
             (是否可连通, 失败原因)。失败原因已由 format_api_error 收敛成
-            一行人类可读文本，可直接展示给用户。
+            一行人类可读文本，可直接展示给用户；被中断时为「已中断」。
         """
         try:
             client = get_model_client(
                 mc.provider, api_key=mc.api_key,
-                base_url=mc.base_url, timeout=self._CONNECT_TIMEOUT)
+                base_url=mc.base_url, timeout=self._CONNECT_TIMEOUT,
+                # SDK 自带重试会叠在单次尝试之上（默认 2 次），关掉
+                max_retries=0)
             client.chat(
                 messages=[{"role": "user", "content": "输出 1"}],
                 tool_schemas=[],
@@ -429,8 +439,19 @@ class AgentConfig:
                 max_tokens=self._CONNECT_MAX_TOKENS,
                 # 单次尝试：切换模型不该被重试链拖住，失败就如实报错
                 retry_timeout_seq=(self._CONNECT_TIMEOUT,),
+                should_stop=should_stop,
+                # 中断时连底层 socket 一起掐掉，不等读超时
+                shutdown_on_abort=True,
             )
             return True, ""
+        except RequestAborted:
+            logger.debug("connectivity check aborted for %s", mc.name)
+            return False, "已中断"
+        except KeyboardInterrupt:
+            # 非 TTY 兜底路径下 Ctrl+C 直接抛到这一层：与 should_stop 命中
+            # 同样处理，不改切模型
+            logger.debug("connectivity check interrupted for %s", mc.name)
+            return False, "已中断"
         except Exception as e:
             logger.debug("connectivity check failed for %s: %s", mc.name, e)
             try:

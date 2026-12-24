@@ -644,6 +644,14 @@ class JifyCLI:
         self._interrupt.set()
         self.agent.interrupt()
 
+    @property
+    def interrupt_requested(self) -> bool:
+        """是否已收到中断请求（Ctrl+C / 停止）：供同步阻塞的命令型操作读取"""
+        return self._interrupt.is_set()
+
+    def clear_interrupt(self) -> None:
+        self._interrupt.clear()
+
     @staticmethod
     def cleanup_p2p() -> None:
         try:
@@ -2261,8 +2269,19 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                     # 的端点上，当前这轮对话直接废掉，派生参数也一起被改成错的。
                     # 这一步只判连通性（单次、极小输出），不推断窗口 —— 窗口
                     # 只来自 name 标注与系列映射。
+                    # 检查可被 Ctrl+C 中断：信号经 should_stop 传入，命中即放弃
+                    # 检查并掐掉在途连接，不切换。
+                    agent_cli.clear_interrupt()
                     with busy("  正在检查模型连通性 (checking connectivity)..."):
-                        ok = agent_cli.config.activate_model(arg, verify=True)
+                        ok = agent_cli.config.activate_model(
+                            arg, verify=True,
+                            should_stop=lambda: agent_cli.interrupt_requested)
+                    interrupted = (agent_cli.interrupt_requested
+                                   or (not ok and agent_cli.config.last_activate_error == "已中断"))
+                    agent_cli.clear_interrupt()
+                    if interrupted:
+                        meta("  [已中断]")
+                        continue
                     if not ok:
                         reason = (agent_cli.config.last_activate_error
                                   or "连通性检查失败 (connectivity check failed)")

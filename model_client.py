@@ -9,6 +9,7 @@ Model Client — OpenAI / Anthropic API 客户端，统一结果封装层
 import os
 import json
 import random
+import socket
 import time
 import logging
 import threading
@@ -634,14 +635,59 @@ class RequestAborted(Exception):
     """
 
 
+def _collect_sockets(obj, depth: int = 0) -> List[Any]:
+    """递归找出 httpcore / httpx / ssl 对象里持有的底层 socket。"""
+    if depth > 8:
+        return []
+    if isinstance(obj, socket.socket):
+        return [obj]
+    if isinstance(obj, (list, tuple, set)):
+        out: List[Any] = []
+        for item in obj:
+            out.extend(_collect_sockets(item, depth + 1))
+        return out
+    if not type(obj).__module__.startswith(("httpcore", "httpx", "ssl")):
+        return []
+    out = []
+    for value in getattr(obj, "__dict__", {}).values():
+        out.extend(_collect_sockets(value, depth + 1))
+    return out
+
+
+def _shutdown_client_sockets(sdk_client: Any) -> None:
+    """强制掐断 SDK 客户端连接池里在途连接的 socket。
+
+    非流式请求阻塞在 recv 上时，client.close() 只标记关闭、不会唤醒读线程
+    （实测仍阻塞），必须 shutdown socket 才会立刻返回。
+    """
+    http_client = getattr(sdk_client, "_client", None) or sdk_client
+    transports = []
+    transport = getattr(http_client, "_transport", None)
+    if transport is not None:
+        transports.append(transport)
+    transports.extend((getattr(http_client, "_mounts", None) or {}).values())
+    for transport in transports:
+        pool = getattr(transport, "_pool", None)
+        if pool is None:
+            continue
+        for conn in list(getattr(pool, "_connections", None) or []):
+            for sock in _collect_sockets(conn):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 def _invoke_abortable(func, kwargs: Dict[str, Any],
-                      should_stop: Callable[[], bool]):
+                      should_stop: Callable[[], bool],
+                      on_abort: Optional[Callable[[], None]] = None):
     """发起一次请求，等待期间可被中断信号放弃。
 
     请求本身（建连 / TLS 握手 / 等服务端首包）无法从中途掐断，一旦它卡在
     一次阻塞读里，用户点停止也只会等到读超时才返回（实测 10s 级），上层
     因此一直判「任务运行中」。这里把请求丢进后台线程，主线程只做可中断的
-    等待：命中中断就立刻丢弃这次请求，线程按自身超时收尾后自行消失。
+    等待：命中中断就立刻丢弃这次请求，并由 on_abort 掐掉在途 socket，
+    让后台线程也马上退出（不掐就只能等它自身的超时）。
 
     丢弃的线程最多残留到本次请求的超时（10~15s），不累积、不阻塞调用方。
     """
@@ -653,12 +699,28 @@ def _invoke_abortable(func, kwargs: Dict[str, Any],
         except BaseException as exc:  # noqa: BLE001 - 后台线程：异常必须回传给主线程
             box["error"] = exc
 
+    def _abort() -> None:
+        if on_abort is not None:
+            try:
+                on_abort()
+            except Exception:
+                pass
+
     worker = threading.Thread(target=_call, daemon=True)
     worker.start()
-    while worker.is_alive():
-        if should_stop():
-            raise RequestAborted("请求已被用户中断")
-        worker.join(0.1)
+    try:
+        while worker.is_alive():
+            if should_stop():
+                _abort()
+                raise RequestAborted("请求已被用户中断")
+            worker.join(0.1)
+    except RequestAborted:
+        raise
+    except BaseException:
+        # 主线程被 KeyboardInterrupt 等打断：同样要掐掉在途连接，
+        # 否则后台线程会抱着 socket 挂到超时
+        _abort()
+        raise
     if "error" in box:
         raise box["error"]
     return box.get("result")
@@ -667,7 +729,8 @@ def _invoke_abortable(func, kwargs: Dict[str, Any],
 def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
            timeout_seq: Optional[List[float]] = None,
            should_stop: Optional[Callable[[], bool]] = None,
-           on_retry: Optional[Callable[[int, int, Exception], None]] = None):
+           on_retry: Optional[Callable[[int, int, Exception], None]] = None,
+           on_abort: Optional[Callable[[], None]] = None):
     """对可调用对象 func 进行重试，指数退避。
 
     仅对瞬时错误重试（网络、超时、限流、服务端 5xx）。
@@ -686,12 +749,18 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
         on_retry: (attempt, max_attempts, exc)。确认可重试、即将等待重试时回调。
                   挂起型故障（连接黑洞）最坏要熬 10 次 × 20-30s 才见错误，
                   没有这条回调，前端全程只能看到「思考中」。
+        on_abort: 中断命中时调用，用于掐掉正在阻塞的底层连接（socket shutdown）。
 
     Raises:
         最后一次尝试的异常；should_stop 命中时抛 RequestAborted。
     """
     def _check_stop() -> None:
         if should_stop is not None and should_stop():
+            if on_abort is not None:
+                try:
+                    on_abort()
+                except Exception:
+                    pass
             raise RequestAborted("请求已被用户中断")
 
     last_exc = None
@@ -702,7 +771,7 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
             if should_stop is None:
                 return func(**call_kwargs) if call_kwargs else func()
             # 有中断信号时走可放弃调用：阻塞中的请求不再把调用方挂在超时上
-            return _invoke_abortable(func, call_kwargs, should_stop)
+            return _invoke_abortable(func, call_kwargs, should_stop, on_abort=on_abort)
         except RequestAborted:
             raise
         except Exception as exc:
@@ -740,7 +809,8 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
 @lru_cache(maxsize=8)
 def get_openai_client(api_key: Optional[str] = None,
                       base_url: Optional[str] = None,
-                      timeout: float = 10.0) -> "OpenAIClient":
+                      timeout: float = 10.0,
+                      max_retries: Optional[int] = None) -> "OpenAIClient":
     """
     获取 OpenAI 客户端实例（自动缓存，同一参数不重复创建）。
 
@@ -748,7 +818,8 @@ def get_openai_client(api_key: Optional[str] = None,
         OPENAI_API_KEY
         OPENAI_BASE_URL
     """
-    return OpenAIClient(api_key=api_key, base_url=base_url, timeout=timeout)
+    return OpenAIClient(api_key=api_key, base_url=base_url, timeout=timeout,
+                        max_retries=max_retries)
 
 
 class OpenAIClient:
@@ -766,7 +837,8 @@ class OpenAIClient:
 
     def __init__(self, api_key: Optional[str] = None,
                  base_url: Optional[str] = None,
-                 timeout: float = 10.0):
+                 timeout: float = 10.0,
+                 max_retries: Optional[int] = None):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY") or "dummy"
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or ""
         self.timeout = timeout
@@ -779,6 +851,10 @@ class OpenAIClient:
             extra_kwargs = {"timeout": timeout}
             if self.base_url:
                 extra_kwargs["base_url"] = self.base_url
+            # SDK 自带重试默认 2 次，会叠加在调用方的重试链之上；
+            # 需要单次尝试的调用（如连通性检查）传 max_retries=0 关掉
+            if max_retries is not None:
+                extra_kwargs["max_retries"] = max_retries
             self._client_v1 = _OpenAI(api_key=self.api_key, **extra_kwargs)
         except ImportError:
             # 回退到旧版 SDK (< 1.0)
@@ -809,6 +885,12 @@ class OpenAIClient:
         _should_stop = kwargs.pop("should_stop", None)
         # 每次确认重试时回调调用方（AgentLoop 借此把「正在重试 N/M」提示给前端）
         _on_retry = kwargs.pop("on_retry", None)
+        # 调用方要求「中断时连底层连接一起掐掉」：非流式请求阻塞在 recv 上，
+        # 不掐 socket 后台线程要挂到读超时才退出。
+        _shutdown_on_abort = kwargs.pop("shutdown_on_abort", False)
+        _on_abort = (lambda: _shutdown_client_sockets(self._client_v1)) \
+            if (_shutdown_on_abort and _should_stop is not None
+                and self._client_v1 is not None) else None
 
         if self._legacy:
             import openai
@@ -849,6 +931,7 @@ class OpenAIClient:
                 timeout_seq=_timeout_seq,
                 should_stop=_should_stop,
                 on_retry=_on_retry,
+                on_abort=_on_abort,
             )
             if extra.get("stream"):
                 # 迭代中若在产出任何内容前中断，用同一组参数重开流
@@ -867,7 +950,8 @@ class OpenAIClient:
 @lru_cache(maxsize=8)
 def get_anthropic_client(api_key: Optional[str] = None,
                          base_url: Optional[str] = None,
-                         timeout: float = 10.0) -> "AnthropicClient":
+                         timeout: float = 10.0,
+                         max_retries: Optional[int] = None) -> "AnthropicClient":
     """
     获取 Anthropic 客户端实例。
 
@@ -875,7 +959,8 @@ def get_anthropic_client(api_key: Optional[str] = None,
         ANTHROPIC_API_KEY
         ANTHROPIC_BASE_URL
     """
-    return AnthropicClient(api_key=api_key, base_url=base_url, timeout=timeout)
+    return AnthropicClient(api_key=api_key, base_url=base_url, timeout=timeout,
+                           max_retries=max_retries)
 
 
 class AnthropicClient:
@@ -888,7 +973,8 @@ class AnthropicClient:
 
     def __init__(self, api_key: Optional[str] = None,
                  base_url: Optional[str] = None,
-                 timeout: float = 10.0):
+                 timeout: float = 10.0,
+                 max_retries: Optional[int] = None):
         try:
             from anthropic import Anthropic
         except ImportError:
@@ -902,6 +988,10 @@ class AnthropicClient:
         extra_kwargs = {"timeout": timeout}
         if self.base_url:
             extra_kwargs["base_url"] = self.base_url
+        # SDK 自带重试默认 2 次，会叠加在调用方的重试链之上；
+        # 需要单次尝试的调用（如连通性检查）传 max_retries=0 关掉
+        if max_retries is not None:
+            extra_kwargs["max_retries"] = max_retries
         self._client = Anthropic(api_key=self.api_key, **extra_kwargs)
 
     def chat(self, messages: List[Dict], tool_schemas: List[Dict],
@@ -1046,12 +1136,18 @@ class AnthropicClient:
         _timeout_seq = kwargs.pop("retry_timeout_seq", None) or [20.0] * 5 + [30.0] * 5
         _should_stop = kwargs.pop("should_stop", None)
         _on_retry = kwargs.pop("on_retry", None)
+        # 调用方要求「中断时连底层连接一起掐掉」：非流式请求阻塞在 recv 上，
+        # 不掐 socket 后台线程要挂到读超时才退出。
+        _shutdown_on_abort = kwargs.pop("shutdown_on_abort", False)
+        _on_abort = (lambda: _shutdown_client_sockets(self._client)) \
+            if (_shutdown_on_abort and _should_stop is not None) else None
         raw = _retry(
             lambda timeout: self._client.messages.create(**create_kwargs, extra_body=extra_body, timeout=timeout),
             max_attempts=len(_timeout_seq),
             timeout_seq=_timeout_seq,
             should_stop=_should_stop,
             on_retry=_on_retry,
+            on_abort=_on_abort,
         )
 
         if is_stream:
@@ -1481,7 +1577,8 @@ def _anthropic_raw_to_unified(raw) -> UnifiedResponse:
 def get_model_client(provider: str,
                      api_key: Optional[str] = None,
                      base_url: Optional[str] = None,
-                     timeout: float = 10.0) -> Any:
+                     timeout: float = 10.0,
+                     max_retries: Optional[int] = None) -> Any:
     """
     统一工厂函数，根据 provider 返回对应客户端实例。
 
@@ -1498,9 +1595,11 @@ def get_model_client(provider: str,
     provider = provider.lower().strip()
 
     if provider in ("openai", "groq", "together", "vllm", "lmdeploy", "ollama", "local"):
-        return get_openai_client(api_key=api_key, base_url=base_url, timeout=timeout)
+        return get_openai_client(api_key=api_key, base_url=base_url, timeout=timeout,
+                                 max_retries=max_retries)
     elif provider in ("anthropic", "claude"):
-        return get_anthropic_client(api_key=api_key, base_url=base_url, timeout=timeout)
+        return get_anthropic_client(api_key=api_key, base_url=base_url, timeout=timeout,
+                                    max_retries=max_retries)
     else:
         raise ValueError(f"Unknown provider: {provider!r}. "
                          f"Supported: openai, anthropic, groq, together, vllm, lmdeploy, ollama, local")
