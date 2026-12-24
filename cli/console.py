@@ -305,6 +305,7 @@ class CLIConsole(BaseStreamConsumer):
                     used += cw
                     kept.append(ch)
                 task_desc = "".join(kept) + "…"
+            self._output.queue_output(Text(""))
             self._output.queue_output(Text(f"Task({task_desc})…", style="bold white"))
 
         elif name.startswith("team_"):
