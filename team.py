@@ -101,6 +101,15 @@ DEFAULT_SQUAD = "default"
 # 其他独立 worker 也读不到 —— 独立 worker 之间没有共享通道。
 SOLO_SQUAD = "__solo__"
 
+# 权限遵从段：与主 Agent 的同名规则保持一致。Worker 的 system prompt 完全由
+# 调用方传入，不含主 Agent 那套全局行为准则，缺了这句就会在被拒后换个工具
+# 接着做同一件事（例如 write_file 被拒后改用 exec 重定向写入）。
+WORKER_APPROVAL_RULE = (
+    "\n\n## 权限遵从\n"
+    "所有工具调用都受用户设定的权限模式约束。当工具需要用户批准时，必须等待用户允许。"
+    "如果用户拒绝了某个工具调用，立即停止重试该工具，分析拒绝原因并调整方案。"
+)
+
 
 # 数据结构
 @dataclass
@@ -1124,12 +1133,16 @@ class TeamWorker:
         detail 为可变 dict（由 _execute 持有引用），跨事件累积：
         - stream:   工具调用活动流 [{kind: tool, text}]，新行滚入、旧行滚出。
         - think:    最近一段推理内容，压成单行并只保留尾部（状态栏跑马灯）。
+        - lines:    按发生顺序累积的 (kind, text) 条目（think / text / tool），
+                    供 /team 详情视图按主 Agent 的排版还原；连续同 kind 合并，
+                    只保留尾部固定字符数，快照是浅拷贝（元组不可变，旧快照不受影响）。
         - last_tool: 最近一次工具名
         - sent_est / recv_est: token 估算
         """
         engine = get_output_engine()
         _STREAM_MAX = 40   # 活动流条目上限
         _THINK_TAIL = 72   # think 跑马灯窗口：只留尾部这段字符
+        _LINES_MAX_CHARS = 20000   # 有序行总字符预算，超出从头部裁
 
         def _push(kind: str, text: str) -> None:
             """追加活动流条目。"""
@@ -1137,6 +1150,24 @@ class TeamWorker:
             stream.append({"kind": kind, "text": text})
             if len(stream) > _STREAM_MAX:
                 del stream[:-_STREAM_MAX]
+
+        def _append_line(kind: str, text: str) -> None:
+            """追加有序行条目；连续同 kind 的 think/text 合并成一段。"""
+            lines = detail["lines"]
+            if kind != "tool" and lines and lines[-1][0] == kind:
+                lines[-1] = (kind, lines[-1][1] + text)
+            else:
+                lines.append((kind, text))
+            detail["_chars"] = detail.get("_chars", 0) + len(text)
+            while detail["_chars"] > _LINES_MAX_CHARS and len(lines) > 1:
+                head_kind, head_text = lines[0]
+                over = detail["_chars"] - _LINES_MAX_CHARS
+                if len(head_text) <= over:
+                    detail["_chars"] -= len(head_text)
+                    lines.pop(0)
+                else:
+                    lines[0] = (head_kind, head_text[over:])
+                    detail["_chars"] -= over
 
         def _emit() -> None:
             info = {
@@ -1153,7 +1184,9 @@ class TeamWorker:
             _emit_team_update(self.worker_id, info, key=self.team_key)
             self._last_info = info
             if engine:
-                engine.set_team_worker(self.worker_id, info)
+                # 详情视图需要逐行原文；只给本地 CLI 的 OutputEngine，
+                # 不进事件流 / 重连快照（大文本高频发给前端没有意义）
+                engine.set_team_worker(self.worker_id, {**info, "lines": list(detail["lines"])})
 
         def _on_progress(event_type: str, data: Dict) -> None:
             if event_type == "tool_start":
@@ -1164,9 +1197,14 @@ class TeamWorker:
                 detail["think"] = ""
                 args = data.get("args", {}) or {}
                 args_str = json.dumps(args, ensure_ascii=False) if args else ""
-                if len(args_str) > 80:
-                    args_str = args_str[:77] + "\u2026"
-                _push("tool", f"{name}({args_str})")
+                preview = args_str
+                if len(preview) > 80:
+                    preview = preview[:77] + "\u2026"
+                _push("tool", f"{name}({preview})")
+                # 详情视图要按主 Agent 的 format_tool_call 排版（含它自己的
+                # 截断与 ⎿ 详情行），这里存完整参数，不预先截断
+                _append_line("tool", json.dumps({"name": name, "args": args_str},
+                                               ensure_ascii=False))
             elif event_type == "thinking":
                 # 压成单行 + 只留尾部：新字符从右进、旧字符从左出，形成滚动效果。
                 # 不保留全文是刻意的，状态栏只提供「它此刻在想什么」的粗粒度感知。
@@ -1174,6 +1212,9 @@ class TeamWorker:
                 # 保留它会让 think 行实际渲染宽度超出列宽被 fold 成两行
                 seg = (data.get("text") or "").replace("\n", " ").replace("\r", " ").replace("\t", " ")
                 detail["think"] = (detail.get("think", "") + seg)[-_THINK_TAIL:]
+                _append_line("think", data.get("text") or "")
+            elif event_type == "text":
+                _append_line("text", data.get("text") or "")
             elif event_type == "token_update":
                 detail["sent_est"] = data.get("sent", 0)
                 detail["recv_est"] = data.get("recv", 0)
@@ -1196,7 +1237,7 @@ class TeamWorker:
         花名册每次现场取而非构造时固化：团队是动态的，leader 后续 add_worker
         加进来的成员，已有 worker 也必须能在下一轮看到，否则它不知道能找谁。
         """
-        prompt = self.system_prompt
+        prompt = self.system_prompt + WORKER_APPROVAL_RULE
 
         if self._roster_provider is not None:
             try:
@@ -1529,6 +1570,7 @@ class TeamWorker:
         engine = get_output_engine()
         detail = {
             "stream": [],
+            "lines": [],
             "think": "",
             "last_tool": "",
             "sent_est": 0,
@@ -1549,6 +1591,7 @@ class TeamWorker:
             engine.set_team_worker(self.worker_id, {
                 **start_info,
                 "stream": [],
+                "lines": [],
                 "think": "",
                 "last_tool": "",
                 "sent_est": 0,
@@ -1670,7 +1713,8 @@ class TeamWorker:
                 "last_status": self._last_status,
             }
             if engine:
-                engine.set_team_worker(self.worker_id, dict(final_info))
+                engine.set_team_worker(
+                    self.worker_id, {**final_info, "lines": list(detail["lines"])})
             _emit_team_update(self.worker_id, final_info, key=self.team_key)
             self._last_info = final_info
 

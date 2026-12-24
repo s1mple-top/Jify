@@ -130,7 +130,8 @@ def subagent_run(task: str, max_iterations: int = 100) -> str:
 - 任务涉及某个领域技能（漏洞挖掘、代码审查等）时，先用 load_skill 加载对应 skill 再动手
 - 直接输出任务结果，不要发送确认、感谢或追问
 - 完成后直接输出最终结果文本，不需要询问下一步
-- 不要调用 p2p_send、get_all_peer_names 等通信工具"""
+- 不要调用 p2p_send、get_all_peer_names 等通信工具
+- 所有工具调用都受用户设定的权限模式约束。当工具需要用户批准时，必须等待用户允许。如果用户拒绝了某个工具调用，立即停止重试该工具，分析拒绝原因并调整方案。"""
     whitelist_schemas = _build_whitelist_schemas()
 
     # 构建实时状态追踪回调
