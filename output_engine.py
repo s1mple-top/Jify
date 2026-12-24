@@ -299,10 +299,10 @@ class OutputEngine:
 
         self._md_cache: Dict[str, Markdown] = {}
 
-        # 工具调用行渲染完置位，下次正文输出前补一个空行。
-        # 不这么做的话「⎿ "命令"」和紧随其后的正文会贴在一起 —— rich 只在
-        # 每个 print 末尾换行，不会自己插图与段之间的空行。
-        self._tool_gap_pending: bool = False
+        # 上一块输出不是正文（工具调用行 / 思考块 / 用户输入回显）时置位，
+        # 下次正文输出前补一个空行。rich 只在每个 print 末尾换行，不会自己
+        # 插两块之间的空行，不置位的话正文会紧贴着上一块，看起来像同一段。
+        self._gap_pending: bool = False
 
         self._input_active = threading.Event()  # 初始 cleared = 非活跃
         self._pending_output: list = []
@@ -721,13 +721,18 @@ class OutputEngine:
             priority_order = {"high": 0, "medium": 1, "low": 2}
             sorted_todos = sorted(todos, key=lambda td: priority_order.get(td.get("priority", "low"), 2))
             # 超出预算截掉低优先级尾部（排序后 low 在尾部）
-            for td in sorted_todos[:_todo_visible]:
+            for i, td in enumerate(sorted_todos[:_todo_visible]):
                 s = td.get("status", "pending")
                 icon = status_icon.get(s, "☐")
                 color = status_color.get(s, JifyTheme.SUBTLE)
                 content = td.get("content", "")
                 t.append("\n")
-                t.append(f"  {icon}  {content}", style=color)
+                # 首行挂 ⎿ 表示归属上面那条状态行，后续行缩进对齐到图标列
+                if i == 0:
+                    t.append("   ⎿  ", style=JifyTheme.SUBTLE)
+                else:
+                    t.append("      ")
+                t.append(f"{icon}  {content}", style=color)
 
         # subagent 行式展示：● subagentN 任务片段（+ 可选 ⎿ 最近工具行）。
         # 行预算不足时降级：先砍工具行，再砍实例数收成 ×N 摘要。
@@ -1236,18 +1241,19 @@ class OutputEngine:
             self._md_cache[text] = _AnswerMarkdown(text, code_theme=JifyTheme.CodeMonokai)
         return self._md_cache[text]
 
-    def mark_tool_output(self) -> None:
-        """标记「刚渲染完工具调用行」，下次正文前补一个空行。
+    def mark_gap(self) -> None:
+        """标记「上一块输出不是正文」，下次正文前补一个空行。
 
-        由渲染层在工具调用（含 ⎿ 详情行）输出完后调用。只置位不输出 ——
-        真正的空行等正文要出来时才补，避免「有工具但没后续正文」也空一行。
+        用户输入回显、思考块、工具调用行（含 ⎿ 详情行）输出完后调用。
+        只置位不输出 —— 真正的空行等正文要出来时才补，避免「有工具但
+        没后续正文」也空一行。
         """
-        self._tool_gap_pending = True
+        self._gap_pending = True
 
     def output_markdown(self, text: str) -> None:
         text = _strip_ansi(text)
-        if text.strip() and self._tool_gap_pending:
-            self._tool_gap_pending = False
+        if text.strip() and self._gap_pending:
+            self._gap_pending = False
             self.queue_output(Text(""))
         if self._has_table(text):
             renderables = self._render_table_segments(text)
@@ -1594,7 +1600,7 @@ class OutputEngine:
         if self._stream_buffer.strip():
             if is_final:
                 # 正文前留一个空行，隔开上一条工具行 / 用户输入行。
-                self._tool_gap_pending = False
+                self._gap_pending = False
                 self.queue_output(Text(""))
                 # 固定长度分隔线：用 Text 直出，避免交给 Markdown 解析成整行 hr
                 self.queue_output(Text(self.SEPARATOR, style="white"))
@@ -1667,6 +1673,8 @@ class OutputEngine:
         if flush:
             self.queue_output(Text(self._think_buffer, style=JifyTheme.SUBTLE))
             self._think_buffer = ""
+            # 思考块结束后接正文（或工具调用）时留空行，不贴着思考文字排版
+            self._gap_pending = True
 
     # Workflow
     def process_workflow_event(self, data: Dict) -> None:

@@ -1579,6 +1579,13 @@ def _chat_with_interrupt(agent_cli: JifyCLI, user_input: str) -> None:
     内部（连续 Ctrl+C、rich Live 停摆中抛异常），此时 status 会残留。
     中断路径在这里再兜底 finalize 一次（幂等）。
     """
+    # 用户输入回显（或上一条命令输出）与本次回复正文之间留一个空行：
+    # 只置位不立刻输出，由正文渲染时消费 —— 本轮若没有正文、直接进工具调用，
+    # 不会多出空行。
+    try:
+        agent_cli.cli_console._output.mark_gap()
+    except Exception:
+        pass
     try:
         agent_cli.chat(user_input)
     except KeyboardInterrupt:
