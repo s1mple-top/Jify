@@ -142,6 +142,38 @@ def set_auto_approve(enabled: bool, owner: Optional[str] = None) -> None:
             _auto_approve_owners.add(key)
         else:
             _auto_approve_owners.discard(key)
+    if enabled:
+        _approve_pending_for_owner(key)
+
+
+def _approve_pending_for_owner(owner_key: str) -> int:
+    """把该会话已在排队/等在途的审批直接放行（轮次免审批开启时调用）。
+
+    这些请求在开启之前就已登记，工具线程阻塞在 Future 上，不会再经过
+    _request_approval 入口的 is_auto_approve 判断；不在这里放行的话，
+    用户选了 shift 之后队列里剩下的还要逐个审批一遍。
+
+    正在渲染中的那一个不在队列里（已被取出），不会重复回填。
+    """
+    aids = []
+    with _cli_lock:
+        for req in _cli_queue:
+            if req.get("kind") == "question":
+                continue
+            aid = req.get("id", "")
+            item = _cli_pending.get(aid)
+            if item is None:
+                continue
+            if (item[2].get("owner") or "") == owner_key:
+                aids.append(aid)
+    finished = 0
+    for aid in aids:
+        if _finish(aid, approved=True, break_loop=False):
+            finished += 1
+    bridge = _web_bridge
+    if bridge is not None:
+        finished += bridge.approve_pending(owner_key)
+    return finished
 
 
 def is_auto_approve(owner: Optional[str] = None) -> bool:
@@ -333,6 +365,24 @@ class ApprovalBridge:
                 self._pending.pop(aid, None)
                 self._queue = [it for it in self._queue if it.get("id") != aid]
 
+    def approve_pending(self, owner_key: str) -> int:
+        """把该会话已排队的审批直接放行（轮次免审批开启时调用），返回处理数量。
+
+        与 CLI 队列同因：这些请求在开启免审批前就已登记，工具线程已阻塞在
+        Future 上，不会再走 _request_approval 入口的 is_auto_approve 判断。
+        仅放行审批请求，ask_user 提问不受免审批影响。
+        """
+        with self._lock:
+            aids = [
+                aid for aid, (f, tool_name, owner) in self._pending.items()
+                if tool_name != "ask_user"
+                and (owner or "") == owner_key
+                and not f.done()
+            ]
+        for aid in aids:
+            self.respond(aid, approved=True, break_loop=False)
+        return len(aids)
+
     def respond_question(self, aid: str, index) -> bool:
         """前端回传选项下标（None 表示跳过/Esc），回填 Future。"""
         with self._lock:
@@ -454,6 +504,8 @@ def _finish(aid: str, approved: bool, break_loop: bool,
     """
     with _cli_lock:
         item = _cli_pending.pop(aid, None)
+        if item is not None:
+            _cli_queue[:] = [it for it in _cli_queue if it.get("id") != aid]
     if item is None:
         return False
     f, tool_name, _state = item
@@ -522,6 +574,13 @@ def service_pending_approval() -> str:
             raise
         _finish_value(aid, choice)
         return "question"
+
+    # 兜底：轮次免审批刚开启时可能有请求恰好错过登记时的判断（或刚被取出），
+    # 直接放行，不再弹审批面板。
+    item = _cli_pending.get(aid)
+    if is_auto_approve((item[2].get("owner") if item else None) or ""):
+        _finish(aid, approved=True, break_loop=False)
+        return "approve"
 
     if renderer is None:
         _finish(aid, approved=False, break_loop=True)
@@ -928,7 +987,8 @@ def _request_approval(tool_name: str, args: dict, preview: Optional[str] = None,
     f: Future = Future()
     # taken_at 由渲染侧在取走请求时写入（见 _take_pending_approval）：
     # 排队时间不计入本次审批的预算，避免多个审批串行渲染时后面的被饿死。
-    state: Dict[str, Any] = {"taken_at": None}
+    # owner 记下请求归属：开启轮次免审批时按归属把已排队的请求一并放行。
+    state: Dict[str, Any] = {"taken_at": None, "owner": get_approval_owner() or ""}
     with _cli_lock:
         _cli_pending[aid] = (f, tool_name, state)
         _cli_queue.append({
@@ -1010,7 +1070,7 @@ def _request_user_choice(question: str, options: List[str], timeout: float,
                          ctx) -> Optional[int]:
     aid = uuid.uuid4().hex
     f: Future = Future()
-    state: Dict[str, Any] = {"taken_at": None}
+    state: Dict[str, Any] = {"taken_at": None, "owner": get_approval_owner() or ""}
     with _cli_lock:
         _cli_pending[aid] = (f, "ask_user", state)
         _cli_queue.append({
