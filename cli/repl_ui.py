@@ -310,6 +310,20 @@ class ReplUI:
     def _render_submit_button(self):
         return FormattedText([("class:submit-button", " ↵ Enter ")])
 
+    def _picker_window(self, total: int, index: int, label: bool) -> tuple:
+        """选择器可见区间 [start, end)：选项超出屏幕高度时只渲染一屏并跟随选中项滚动。"""
+        try:
+            rows = get_app().output.get_size().rows
+        except Exception:
+            rows = 24
+        # 扣除分隔线 / 输入框 / 底部提示行 / 标题行 / 状态区
+        avail = max(1, rows - 6 - (1 if label else 0))
+        if total <= avail:
+            return 0, total
+        start = index - avail // 2
+        start = max(0, min(start, total - avail))
+        return start, start + avail
+
     def _render_picker(self):
         with self._pick_cond:
             if not self._picker_active:
@@ -322,8 +336,10 @@ class ReplUI:
         if label:
             title = label.rstrip(":").rstrip()
             frags.append(("class:prompt", f"{title}({self._PICK_KEY_HINT}) :\n"))
-        for i, opt in enumerate(options):
-            if i:
+        start, end = self._picker_window(len(options), index, bool(label))
+        for i in range(start, end):
+            opt = options[i]
+            if i > start:
                 frags.append(("", "\n"))
             selected = i == index
             text = ("  ❯ " if selected else "    ") + opt
