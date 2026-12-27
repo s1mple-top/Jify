@@ -169,6 +169,7 @@ Type `/` in a chat to trigger autocompletion:
 | `/jify`         | 分析当前工作目录(cwd)下的项目，生成 Jify.md / Analyze the project in cwd and generate Jify.md |
 | `/approve <yes\|no>` | 查看/切换工具调用审批模式（`no` 关闭免审批，`yes` 重新开启） / Show or toggle tool-call approval (`no` to disable, `yes` to re-enable) |
 | `/back <prompt>` | 把一条提问转入后台执行，期间可继续对话，完成后结果自动并入当前对话；省略 prompt 时下一条输入作为后台提问（以 `/` 开头则取消） / Run a query in the background while you keep chatting; the result is merged back into the conversation when done. Omit the prompt to use the next input as the background query (a `/`-prefixed input cancels it) |
+| `/team`         | 查看正在运行的 team worker 运行细节（进度、thinking、工具调用等），Esc 返回 / Inspect running team workers in detail (progress, thinking, tool calls); Esc to exit |
 | `/exit`         | 退出程序 / Exit                                              |
 
 ### 命令行参数 / CLI Flags
