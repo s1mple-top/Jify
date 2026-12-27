@@ -923,6 +923,9 @@ class ReplUI:
             paste_data = event.data
             if not paste_data:
                 return
+            # 终端粘贴可能带 \r\n 或 \r 行尾（部分终端多行粘贴只发 \r）。不归一化
+            # 的话 \r 会留在 buffer 里（渲染成 ^M），且 "\n" 判定失效走不到遮蔽分支
+            paste_data = paste_data.replace("\r\n", "\n").replace("\r", "\n")
             buf = event.app.current_buffer
             if buf.selection_state:
                 buf.cut_selection()

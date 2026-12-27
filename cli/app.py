@@ -199,6 +199,9 @@ def _create_cli_keybindings() -> KeyBindings:
         paste_data = event.data
         if not paste_data:
             return
+        # 终端粘贴的行尾可能是 \r\n 或 \r（部分终端多行粘贴只发 \r）。不归一化
+        # 的话 \r 留在 buffer 里被渲染成 ^M，且走不到下面的遮蔽分支
+        paste_data = paste_data.replace("\r\n", "\n").replace("\r", "\n")
 
         buffer = event.app.current_buffer
         if buffer.selection_state:
