@@ -3533,7 +3533,7 @@ class AgentLoop:
         return self._estimate_tokens_calibrated(self.messages)
 
     def _context_tokens_legacy(self) -> int:
-        """字符口径的 token 估算（字符数 ÷ 2），与 UI 计数同一口径。
+        """字符口径的 token 估算（字符数 ÷ 2），与 _context_tokens 共用同一锚点。
 
         与 _context_tokens 并行的第二道判据。两者偏差方向相反：
           - 中文：字节/4 估 0.75 tok/字（偏低），字符/2 估 0.5 tok/字（更低）
@@ -3541,10 +3541,18 @@ class AgentLoop:
         取两者较大值判定，任一口径认为该压就压 —— 宁可早压一次，也不要
         因为某一口径低估而撞上服务端硬限制。
 
+        基线取服务端 usage 锚点（与 token 口径同一个），锚点之后的新增内容
+        才用字符估算：锚点前是真实量，不会因字符 ÷2 的系统性偏差反复触发
+        清理；锚点失效（清理工具结果、压缩替换正文）后退回全量字符估算，
+        等下一次请求返回 usage 再重建。
+
         字符数由 estimate_chars 统计（只算上行字段），不能用 len(str(m))：
         后者把 dataclass 的字段名与 None 也算进去，短消息上虚高可达数十倍，
         会让本口径在上下文仅用掉三成窗口时就判超阈值、提前触发压缩。
         """
+        if self._usage_anchor_tokens and 0 < self._usage_anchor_count <= len(self.messages):
+            fresh = self.messages[self._usage_anchor_count:]
+            return self._usage_anchor_tokens + estimate_chars(fresh) // 2
         return estimate_chars(self.messages) // 2
 
     def _should_compress(self) -> bool:

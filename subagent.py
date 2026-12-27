@@ -445,7 +445,13 @@ class SubagentRunner:
         return self._estimate_tokens_calibrated(messages)
 
     def _context_tokens_legacy(self, messages: List[Dict]) -> int:
-        """字符口径（字符数 ÷ 2），与主 agent 的 _context_tokens_legacy 同口径。"""
+        """字符口径（字符数 ÷ 2），与主 agent 的 _context_tokens_legacy 同口径。
+
+        基线同样取服务端 usage 锚点，锚点之后的新增内容才用字符估算。
+        """
+        b = self._budget
+        if b.anchor_tokens and 0 < b.anchor_count <= len(messages):
+            return b.anchor_tokens + estimate_chars(messages[b.anchor_count:]) // 2
         return estimate_chars(messages) // 2
 
     def _calibrate_estimate_ratio(self, messages: List[Dict],
