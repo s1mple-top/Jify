@@ -1229,15 +1229,29 @@ def _echo_submitted(prompt_text: str, text: str) -> None:
     按显示宽度逐字符折行，续行用空格缩进到与正文对齐（同输入框内的续行）。
     不能交给 rich 自动折行：它只在空格处断词，中文整段会被当成一个超长
     word 整体挪到下一行，首行只剩 `> `，且续行不带缩进。
+
+    整行铺灰底（与运行中提交后待处理输入的 pending 块同色），补空格到终端
+    宽度让底色铺满整行。
     """
     from rich.cells import cell_len
 
-    prompt_style = f"bold {JifyTheme.ACCENT}"
+    bg = "on #45475a"
+    prompt_style = f"bold {JifyTheme.ACCENT} {bg}"
+    text_style = f"bold {bg}"
     prefix_w = cell_len(prompt_text)
     cont = " " * prefix_w
     avail = max(1, console.width - prefix_w)
 
     out = Text()
+
+    def flush_line(prefix: str, prefix_style: str, content: str, used: int) -> None:
+        out.append(prefix, prefix_style)
+        out.append(content, text_style)
+        pad = console.width - prefix_w - used
+        if pad > 0:
+            out.append(" " * pad, text_style)
+        out.append("\n")
+
     first = True
     for para in text.strip().split("\n"):
         line, used = [], 0
@@ -1245,24 +1259,21 @@ def _echo_submitted(prompt_text: str, text: str) -> None:
             w = cell_len(ch)
             if line and used + w > avail:
                 if first:
-                    out.append(prompt_text, prompt_style)
+                    flush_line(prompt_text, prompt_style, "".join(line), used)
                     first = False
                 else:
-                    out.append(cont)
-                out.append("".join(line), "bold")
-                out.append("\n")
+                    flush_line(cont, "", "".join(line), used)
                 line, used = [], 0
             line.append(ch)
             used += w
         if first:
-            out.append(prompt_text, prompt_style)
+            flush_line(prompt_text, prompt_style, "".join(line), used)
             first = False
         else:
-            out.append(cont)
-        out.append("".join(line), "bold")
-        out.append("\n")
+            flush_line(cont, "", "".join(line), used)
     if out.plain.endswith("\n"):
-        out.rstrip()
+        # 只去掉行尾换行；不能用 strip 类方法，会把最后一行的底色补白一并削掉
+        out.remove_suffix("\n")
     console.print()
     console.print(out)
 
