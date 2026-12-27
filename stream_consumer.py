@@ -90,6 +90,7 @@ class BaseStreamConsumer:
             _chunk_iter = response
 
         stream_error: Optional[Exception] = None
+        _broke_early = False
         last_seen_idx = -1
         _last_chunk_time = time.monotonic()
         _first_chunk_done = False
@@ -113,8 +114,10 @@ class BaseStreamConsumer:
 
                 from tools.approval import break_requested  # sys 缓存
                 if interrupt_event is not None and interrupt_event.is_set():
+                    _broke_early = True
                     break
                 if break_requested.is_set():  # 审批选择 break 传递信号到此直接 break 掉
+                    _broke_early = True
                     break
 
                 if (chunk.content or chunk.thinking or chunk.tool_call_deltas
@@ -212,6 +215,14 @@ class BaseStreamConsumer:
                 # 唯一准确来源（异常类名不携带秒数，httpx 的 message 里也没有）
                 self.last_stall_seconds = time.monotonic() - _last_chunk_time
                 self._handle_stream_error(e, interrupt_event)
+
+        if _broke_early:
+            # 中断/审批 break 提前跳出循环：响应流没被消费完，显式关掉，
+            # 释放它占着的连接（之后没人再读，不关就一直挂在池里）
+            try:
+                response.close()
+            except Exception:
+                pass
 
         self._post_stream()
 

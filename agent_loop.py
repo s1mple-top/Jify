@@ -2483,6 +2483,14 @@ class AgentLoop:
                     extra_body["reasoning_content"] = reasoning_content
                 chat_kwargs["extra_body"] = extra_body
                 response = self.model_client.chat(**chat_kwargs)
+            if self._interrupt_requested:
+                # 中断落在「请求已返回、活跃流引用还没登记」的窗口：interrupt()
+                # 那时看不到这条流，这里补关一次，避免它占着的连接没人释放
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                raise RequestAborted("流已被用户中断")
             # 本次请求实际发送的消息条数：usage 锚点的游标。其后新增的工具结果
             # 尚未被服务端计费，压缩判定时需对这部分做本地估算。
             # 取 messages 而非 api_messages 的条数：相邻 user 合并只影响线上形态，

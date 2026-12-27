@@ -7,6 +7,7 @@ Model Client — OpenAI / Anthropic API 客户端，统一结果封装层
 """
 
 import os
+import sys
 import json
 import random
 import socket
@@ -678,26 +679,108 @@ def _shutdown_client_sockets(sdk_client: Any) -> None:
                     pass
 
 
+def _close_quietly(obj: Any) -> None:
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
+def _requests_in_thread(thread_id: int) -> List[Any]:
+    """找出指定线程当前正在等待响应的 httpcore PoolRequest 所用的连接。
+
+    通过该线程的调用栈拿 httpcore 里的 `pool_request` 局部变量，再取它
+    绑定的 connection。线程还没走到发请求那步（建连、排队等槽位）或已
+    退出时返回空。
+    """
+    out: List[Any] = []
+    frame = sys._current_frames().get(thread_id)
+    while frame is not None:
+        pool_request = frame.f_locals.get("pool_request")
+        if (pool_request is not None
+                and type(pool_request).__name__ == "PoolRequest"):
+            conn = getattr(pool_request, "connection", None)
+            if conn is not None:
+                out.append(conn)
+        frame = frame.f_back
+    return out
+
+
+def _shutdown_thread_request_sockets(sdk_client: Any, thread_id: int,
+                                     timeout: float = 0.5) -> None:
+    """掐断指定线程那条在途请求所用的 socket。
+
+    与 _shutdown_client_sockets 关整个连接池不同：只动这个线程自己那一条
+    连接，同客户端上并发的其它请求（后台对话 / 团队 worker / 子 agent）
+    不受影响。
+
+    线程可能还没走到 httpcore 发请求那一步，短时间内重试几次；找不到就
+    放弃（响应之后到达时由 _invoke_abortable 的放弃分支关掉）。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if thread_id not in sys._current_frames():
+            return  # 线程已退出，没有可掐的连接
+        conns = _requests_in_thread(thread_id)
+        if conns:
+            for conn in conns:
+                for sock in _collect_sockets(conn):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
+
+
 def _invoke_abortable(func, kwargs: Dict[str, Any],
                       should_stop: Callable[[], bool],
-                      on_abort: Optional[Callable[[], None]] = None):
+                      on_abort: Optional[Callable[[], None]] = None,
+                      abort_client: Optional[Any] = None):
     """发起一次请求，等待期间可被中断信号放弃。
 
     请求本身（建连 / TLS 握手 / 等服务端首包）无法从中途掐断，一旦它卡在
     一次阻塞读里，用户点停止也只会等到读超时才返回（实测 10s 级），上层
     因此一直判「任务运行中」。这里把请求丢进后台线程，主线程只做可中断的
-    等待：命中中断就立刻丢弃这次请求，并由 on_abort 掐掉在途 socket，
-    让后台线程也马上退出（不掐就只能等它自身的超时）。
+    等待：命中中断就立刻丢弃这次请求，并由 on_abort / abort_client 掐掉
+    在途 socket，让后台线程也马上退出（不掐就只能等它自身的超时）。
 
-    丢弃的线程最多残留到本次请求的超时（10~15s），不累积、不阻塞调用方。
+    被放弃的请求如果事后还是拿到了响应（服务端慢、还没来得及掐断），
+    没人会去消费它，这里顺手关掉，释放它占着的连接。
     """
     box: Dict[str, Any] = {}
+    abandoned = threading.Event()
+    lock = threading.Lock()
 
     def _call() -> None:
         try:
-            box["result"] = func(**kwargs)
+            result = func(**kwargs)
         except BaseException as exc:  # noqa: BLE001 - 后台线程：异常必须回传给主线程
-            box["error"] = exc
+            with lock:
+                if not abandoned.is_set():
+                    box["error"] = exc
+            return
+        with lock:
+            if abandoned.is_set():
+                discard = True
+            else:
+                box["result"] = result
+                discard = False
+        if discard:
+            _close_quietly(result)
+
+    worker = threading.Thread(target=_call, daemon=True)
+    worker.start()
+
+    def _abandon() -> None:
+        """标记放弃，并收走/关掉可能已经落到 box 里的响应。"""
+        with lock:
+            abandoned.set()
+            pending = box.pop("result", None)
+        if pending is not None:
+            _close_quietly(pending)
 
     def _abort() -> None:
         if on_abort is not None:
@@ -705,12 +788,13 @@ def _invoke_abortable(func, kwargs: Dict[str, Any],
                 on_abort()
             except Exception:
                 pass
+        elif abort_client is not None:
+            _shutdown_thread_request_sockets(abort_client, worker.ident)
 
-    worker = threading.Thread(target=_call, daemon=True)
-    worker.start()
     try:
         while worker.is_alive():
             if should_stop():
+                _abandon()
                 _abort()
                 raise RequestAborted("请求已被用户中断")
             worker.join(0.1)
@@ -719,6 +803,7 @@ def _invoke_abortable(func, kwargs: Dict[str, Any],
     except BaseException:
         # 主线程被 KeyboardInterrupt 等打断：同样要掐掉在途连接，
         # 否则后台线程会抱着 socket 挂到超时
+        _abandon()
         _abort()
         raise
     if "error" in box:
@@ -730,7 +815,8 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
            timeout_seq: Optional[List[float]] = None,
            should_stop: Optional[Callable[[], bool]] = None,
            on_retry: Optional[Callable[[int, int, Exception], None]] = None,
-           on_abort: Optional[Callable[[], None]] = None):
+           on_abort: Optional[Callable[[], None]] = None,
+           abort_client: Optional[Any] = None):
     """对可调用对象 func 进行重试，指数退避。
 
     仅对瞬时错误重试（网络、超时、限流、服务端 5xx）。
@@ -750,6 +836,8 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
                   挂起型故障（连接黑洞）最坏要熬 10 次 × 20-30s 才见错误，
                   没有这条回调，前端全程只能看到「思考中」。
         on_abort: 中断命中时调用，用于掐掉正在阻塞的底层连接（socket shutdown）。
+        abort_client: 未传 on_abort 时用：中断命中时只掐掉本线程那条在途
+                  请求的连接（不动连接池里其它连接）。
 
     Raises:
         最后一次尝试的异常；should_stop 命中时抛 RequestAborted。
@@ -771,7 +859,8 @@ def _retry(func, max_attempts: int = 3, backoff_base: float = 3.0,
             if should_stop is None:
                 return func(**call_kwargs) if call_kwargs else func()
             # 有中断信号时走可放弃调用：阻塞中的请求不再把调用方挂在超时上
-            return _invoke_abortable(func, call_kwargs, should_stop, on_abort=on_abort)
+            return _invoke_abortable(func, call_kwargs, should_stop,
+                                     on_abort=on_abort, abort_client=abort_client)
         except RequestAborted:
             raise
         except Exception as exc:
@@ -932,6 +1021,7 @@ class OpenAIClient:
                 should_stop=_should_stop,
                 on_retry=_on_retry,
                 on_abort=_on_abort,
+                abort_client=self._client_v1,
             )
             if extra.get("stream"):
                 # 迭代中若在产出任何内容前中断，用同一组参数重开流
@@ -1148,6 +1238,7 @@ class AnthropicClient:
             should_stop=_should_stop,
             on_retry=_on_retry,
             on_abort=_on_abort,
+            abort_client=self._client,
         )
 
         if is_stream:
