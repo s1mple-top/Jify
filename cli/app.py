@@ -46,6 +46,7 @@ from agent_p2p import (
 )
 from output_engine import JifyTheme
 from cli.console import CLIConsole
+from cli.repl_ui import UI_CLOSED
 from .bootstrap import ensure_jify_home
 from version_check import check_update
 
@@ -2256,6 +2257,20 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                 agent_cli.cli_console.prepare_for_input()
                 user_input = read_input("> ")
                 agent_cli.cli_console.set_input_active(False)
+
+            # 常驻 UI 已停止（终端关闭 / stdin EOF / 异常退出）：按 EOF 收尾。
+            # 不处理的话这里会空转，主线程还卡在 worker.join() 上，进程不退出。
+            if user_input is UI_CLOSED:
+                session_id = agent_cli.agent.save_conversation()
+                _conversation_saved = True
+                text = (f"  再见！本次全程对话已保存，使用 /resume {session_id} 可恢复"
+                        if session_id else "  再见！")
+                if ui is not None:
+                    _farewell = text
+                else:
+                    meta(text)
+                    console.print()
+                break
 
             # 审批唤醒：prompt 已退出，此刻主线程独占终端，可以安全渲染面板。
             # 处理完一个就回到输入框；队列里若还有，下一次 read_input 会立刻

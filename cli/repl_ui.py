@@ -33,6 +33,11 @@ from rich.console import Console as RichConsole
 
 from theme import JifyTheme
 
+# UI 已停止（run() 返回 / stdin EOF / 异常）时 read_line 的返回值。
+# worker 据此按 EOF 处理，否则它会一直阻塞在输入信箱上，而主线程在
+# worker.join() 上等它，形成永久死锁（进程留在后台不退）。
+UI_CLOSED = object()
+
 
 _REPL_STYLE = Style.from_dict({
     "": "#ffffff",
@@ -126,6 +131,7 @@ class ReplUI:
         self.detail_provider: Optional[Callable[[str], Optional[dict]]] = None
 
         self._stopped = threading.Event()
+        self._closed = False  # UI 已停止：read_line 直接返回 UI_CLOSED
         # worker 首次进入 read_line（banner 已打完）时置位，用于延后启动 UI
         self._first_prompt = threading.Event()
 
@@ -778,6 +784,8 @@ class ReplUI:
         """
         display = self._normalize_prompt(prompt)
         with self._cond:
+            if self._closed:
+                return UI_CLOSED
             self._prompt_text = display
             self._waiting = True
             self._first_prompt.set()
@@ -809,6 +817,8 @@ class ReplUI:
         with self._cond:
             try:
                 while not self._inbox:
+                    if self._closed:
+                        return UI_CLOSED
                     remain = None if deadline is None else deadline - time.monotonic()
                     if remain is not None and remain <= 0:
                         # 模态超时：清掉输入的草稿，否则会滞留到下一次普通提示，
@@ -1030,6 +1040,11 @@ class ReplUI:
         except (EOFError, KeyboardInterrupt):
             pass
         finally:
+            # UI 停了就唤走还在 read_line 阻塞的 worker（按 EOF 走退出流程），
+            # 否则主线程卡在 worker.join() 上永不返回
+            with self._cond:
+                self._closed = True
+                self._cond.notify_all()
             self._stopped.set()
             with self._pick_cond:
                 self._picker_done = True
