@@ -1233,8 +1233,8 @@ def _echo_submitted(prompt_text: str, text: str) -> None:
     不能交给 rich 自动折行：它只在空格处断词，中文整段会被当成一个超长
     word 整体挪到下一行，首行只剩 `> `，且续行不带缩进。
 
-    整行铺灰底（与运行中提交后待处理输入的 pending 块同色），补空格到终端
-    宽度让底色铺满整行。
+    灰底（与运行中提交后待处理输入的 pending 块同色）只铺在文字上，不补
+    空格到终端宽度：底色跟着内容走，长内容自然折行，短内容不占满一整行。
     """
     from rich.cells import cell_len
 
@@ -1250,9 +1250,6 @@ def _echo_submitted(prompt_text: str, text: str) -> None:
     def flush_line(prefix: str, prefix_style: str, content: str, used: int) -> None:
         out.append(prefix, prefix_style)
         out.append(content, text_style)
-        pad = console.width - prefix_w - used
-        if pad > 0:
-            out.append(" " * pad, text_style)
         out.append("\n")
 
     first = True

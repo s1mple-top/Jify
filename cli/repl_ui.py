@@ -179,12 +179,13 @@ class ReplUI:
             ),
             filter=Condition(lambda: self._status is not None and self._detail_worker is None),
         )
+        # 不设 Window 级 style：Window 的 style 会给整个窗口矩形（含行尾空白）
+        # 铺底色；底色改由 _render_pending 的每个文本片段自带，只覆盖文字部分。
         pending_window = ConditionalContainer(
             content=Window(
                 FormattedTextControl(self._render_pending),
                 wrap_lines=True,
                 dont_extend_height=True,
-                style="class:pending",
             ),
             filter=Condition(self._has_pending_input),
         )
