@@ -1197,7 +1197,7 @@ def _echo_submitted(prompt_text: str, text: str) -> None:
     console.print(out)
 
 
-_ctx_hint_cache = {"t": 0.0, "text": ""}
+_ctx_hint_cache = {"t": 0.0, "text": "", "key": None}
 
 
 def _context_usage_hint() -> str:
@@ -1207,11 +1207,23 @@ def _context_usage_hint() -> str:
     if agent is None:
         return ""
     now = time.monotonic()
-    if now - _ctx_hint_cache["t"] < 0.3:   # ticker 每 0.2s 刷新，估算不必每次都跑
+    # 估算只在输入指纹变化时才跑：空转时 messages 冻结、锚点未动，
+    # 结果必然与上次相同；锚点失效（压缩/清理后）时全量估算要遍历整段
+    # 上下文，按 0.3s 时间窗重算等于反复白算。指纹取消息条数 + 锚点值 +
+    # 当前模型窗口：append（发消息/回复/工具结果）、压缩重写（条数骤减、
+    # 锚点清零）、重建锚点（拿到新 usage）、/model 切换（窗口缩放）都会变。
+    _msgs = getattr(agent, "messages", None)
+    try:
+        window = int(agent._active_context_window())
+    except Exception:
+        return ""
+    key = (len(_msgs) if _msgs is not None else -1,
+           getattr(agent, "_usage_anchor_tokens", 0),
+           window)
+    if key == _ctx_hint_cache["key"] and now - _ctx_hint_cache["t"] < 30:
         return _ctx_hint_cache["text"]
     try:
         used = int(agent._context_tokens())
-        window = int(agent._active_context_window())
     except Exception:
         return ""
     if window <= 0:
@@ -1225,7 +1237,7 @@ def _context_usage_hint() -> str:
         pct_val = max(1, pct_val)
     pct = f"{pct_val}%"
     text = f"ctx: {'█' * filled}{'░' * (bar_w - filled)} {pct}"
-    _ctx_hint_cache.update(t=now, text=text)
+    _ctx_hint_cache.update(t=now, text=text, key=key)
     return text
 
 
