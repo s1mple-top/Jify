@@ -43,7 +43,11 @@ def _preview_patch_replace(path, old_string, new_string, replace_all):
 
     diff = _unified_diff(content, new_content, path)
 
+    # 只留最近一条：预览算出的 new_content 是整份文件内容，审批被拒 / 中断时
+    # 没人 pop，按次累积会随拒绝次数线性涨内存。保留最近一条即可命中
+    # 「预览 → 批准 → 执行」这条正常路径。
     with _preview_cache_lock:
+        _preview_cache.clear()
         _preview_cache[(path, old_string, new_string)] = new_content
 
     return diff
