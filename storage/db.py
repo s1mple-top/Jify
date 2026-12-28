@@ -43,7 +43,9 @@ class ConversationDB:
                     ended_at      TEXT,
                     jify_name     TEXT,
                     model         TEXT,
-                    message_count INTEGER DEFAULT 0
+                    message_count INTEGER DEFAULT 0,
+                    context_tokens INTEGER,
+                    context_message_count INTEGER
                 )
             """)
             conn.execute("""
@@ -73,6 +75,18 @@ class ConversationDB:
                     continue
                 try:
                     conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {decl}")
+                except sqlite3.OperationalError:
+                    pass
+            # sessions 表老库补列：上下文用量（恢复会话时免于全量估算）
+            scols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+            for name, decl in (
+                ("context_tokens", "INTEGER"),
+                ("context_message_count", "INTEGER"),
+            ):
+                if name in scols:
+                    continue
+                try:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {decl}")
                 except sqlite3.OperationalError:
                     pass
             # 加速按会话查询消息
@@ -106,7 +120,8 @@ class ConversationDB:
         """获取会话元信息"""
         with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
             row = conn.execute(
-                "SELECT id, created_at, ended_at, jify_name, model, message_count "
+                "SELECT id, created_at, ended_at, jify_name, model, message_count, "
+                "context_tokens, context_message_count "
                 "FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
@@ -119,6 +134,8 @@ class ConversationDB:
             "jify_name": row[3],
             "model": row[4],
             "message_count": row[5],
+            "context_tokens": row[6] or 0,
+            "context_message_count": row[7] or 0,
         }
 
     def list_sessions(self, limit: int = 20) -> List[Dict[str, Any]]:
@@ -136,7 +153,8 @@ class ConversationDB:
                 "   ORDER BY m.seq ASC LIMIT 1) AS first_user_message, "
                 "  (SELECT substr(m.content, 1, 200) FROM messages m "
                 "   WHERE m.session_id = s.id AND m.role = 'user' "
-                "   ORDER BY m.seq DESC LIMIT 1) AS last_user_message "
+                "   ORDER BY m.seq DESC LIMIT 1) AS last_user_message, "
+                "  s.context_tokens, s.context_message_count "
                 "FROM sessions s ORDER BY s.created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -150,6 +168,8 @@ class ConversationDB:
                 "message_count": r[5],
                 "first_user_message": r[6] or "",
                 "last_user_message": r[7] or "",
+                "context_tokens": r[8] or 0,
+                "context_message_count": r[9] or 0,
             }
             for r in rows
         ]
@@ -179,11 +199,14 @@ class ConversationDB:
         messages: List[Dict[str, Any]],
         jify_name: str = "",
         model: str = "",
+        context_tokens: Optional[int] = None,
     ) -> None:
         """
         批量保存消息列表。先删旧消息再全量写入（幂等）。
 
         messages 格式: [{"role", "content", "tool_calls"?, "tool_call_id"?, "reasoning_content"?}, ...]
+        context_tokens: 保存时刻的上下文 token 估算值，恢复会话时作为估算基线；
+                        传 None 表示不记录（老版本数据/无法估算时）。
 
         注意：本方法内部先 DELETE 该 session 的全部消息再 INSERT，是**全量覆盖**语义。
         调用方传入的必须是该会话的完整历史（当前活上下文），不能只传增量/本次新增，
@@ -196,14 +219,18 @@ class ConversationDB:
             # 会话的身份与模型可能在中途变化（换模型、/clear 后重建），
             # 落库时以本次调用的入参为准，否则 sessions 表会一直停留在首次写入的值。
             conn.execute(
-                "INSERT INTO sessions (id, created_at, ended_at, jify_name, model, message_count) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
+                "INSERT INTO sessions (id, created_at, ended_at, jify_name, model, message_count, "
+                "context_tokens, context_message_count) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "ended_at = excluded.ended_at, "
                 "jify_name = excluded.jify_name, "
                 "model = excluded.model, "
-                "message_count = excluded.message_count",
-                (session_id, now, now, jify_name, model, len(messages)),
+                "message_count = excluded.message_count, "
+                "context_tokens = excluded.context_tokens, "
+                "context_message_count = excluded.context_message_count",
+                (session_id, now, now, jify_name, model, len(messages),
+                 context_tokens, len(messages) if context_tokens else None),
             )
             # 清除旧消息
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))

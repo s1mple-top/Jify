@@ -1448,7 +1448,9 @@ def _exec_inline_slash(agent_cli, cmd: str, arg: str) -> None:
                     created = _short_time(s.get("created_at", "?"))
                     model = s.get("model", "?")
                     count = s.get("message_count", 0)
-                    meta(f"    {sid}  {created}  {model}  ({count} 条消息)")
+                    _ctx_tok = s.get("context_tokens", 0) or 0
+                    _ctx_part = f" · ctx {_fmt_tokens(_ctx_tok)}" if _ctx_tok > 0 else ""
+                    meta(f"    {sid}  {created}  {model}  ({count} 条消息{_ctx_part})")
                     # 预览：首条定题 → 末条收尾。压成单行后按显示宽度截断。
                     first = " ".join(
                         (s.get("first_user_message") or "").split())
@@ -1775,6 +1777,13 @@ def _fit(content: str, width: int) -> str:
         out.append(ch)
         w += cw
     return "".join(out) + suffix
+
+
+def _fmt_tokens(n: int) -> str:
+    """token 数压成紧凑文本：1234 → 1.2k。"""
+    if n < 1000:
+        return str(n)
+    return f"{n / 1000:.1f}k"
 
 
 def _short_time(ts: str) -> str:
@@ -2453,8 +2462,10 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
                             created = _short_time(s.get("created_at", "?"))
                             model = s.get("model", "?")
                             count = s.get("message_count", 0)
+                            _ctx_tok = s.get("context_tokens", 0) or 0
+                            _ctx_part = f" · ctx {_fmt_tokens(_ctx_tok)}" if _ctx_tok > 0 else ""
                             first = " ".join((s.get("first_user_message") or "").split())
-                            options.append(f"{sid}  {created}  {model}  ({count} 条)  {_fit(first, 40)}")
+                            options.append(f"{sid}  {created}  {model}  ({count} 条{_ctx_part})  {_fit(first, 40)}")
                         idx = _repl_ui.pick(options)
                         if idx is None:
                             continue

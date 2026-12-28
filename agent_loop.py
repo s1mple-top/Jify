@@ -972,6 +972,10 @@ class AgentLoop:
         # 避免「只建连接 / 新建后一言不发 / 刷新页面」留下空壳会话记录。
         self._session_row_created: bool = False
         self._resume_messages: List[Message] = []  # /resume 加载的历史消息
+        # resume 会话保存时记录的上下文用量（token 估算 + 覆盖的消息条数），
+        # 注入历史后用作估算基线，避免首轮退回全量估算（字符口径高估会提前压缩）
+        self._resume_context_tokens: int = 0
+        self._resume_context_msg_count: int = 0
         self._last_api_error: Optional[str] = None
         # 拒收思考强度参数的模型（400 后 latch，后续请求直接跳过注入，不反复撞错）
         self._effort_rejected_models: set = set()
@@ -1419,10 +1423,26 @@ class AgentLoop:
         session_id = self._ensure_session_row()
         if session_id is None:
             return None
+        # 上下文用量一并落库：/resume 后首轮直接用这个值做估算基线，
+        # 不必退回全量字符估算（对英文/代码高估，会在实际用量很低时误触发压缩）。
+        # 一轮正常结束时锚点即服务端回报的真实总量，此时末条 assistant 尚未
+        # 计入锚点游标（anchor_count = len - 1），直接用锚点；其余情况
+        # （中断、API 报错、压缩后锚点已作废）退回估算。
+        try:
+            if (self._usage_anchor_tokens
+                    and self._usage_anchor_count == len(self.messages) - 1
+                    and self.messages
+                    and self.messages[-1].role == "assistant"):
+                context_tokens = int(self._usage_anchor_tokens)
+            else:
+                context_tokens = int(self._context_tokens())
+        except Exception:
+            context_tokens = None
         db.save_messages(
             session_id, raw,
             jify_name="cli",
             model=getattr(self.config, "model", ""),
+            context_tokens=context_tokens or None,
         )
         # 保存后清空，防止重复保存
         with self._session_messages_lock:
@@ -1537,6 +1557,11 @@ class AgentLoop:
             messages.append(m)
 
         self._resume_messages = messages
+        # 上次保存时记下的上下文用量，注入历史后作为估算基线。
+        # 老会话没有这两列（NULL）时取 0，行为与之前一致（全量估算）。
+        meta = db.get_session(session_id) or {}
+        self._resume_context_tokens = int(meta.get("context_tokens") or 0)
+        self._resume_context_msg_count = int(meta.get("context_message_count") or 0)
         with self._session_id_lock:
             self._session_id = session_id
         # 旁路摘要回灌：摘要正文只存在于序列里的合成消息（role=user 且以
@@ -1692,6 +1717,11 @@ class AgentLoop:
         # clear 之后 _resume 可能变成空列表（它常是 _resume_messages 本体），
         # 故先记下「本次是否真注入了历史」，供后面的 resume 接管判断使用
         _resume_injected = bool(_resume)
+        # 会话进行中 /resume 时既有消息保留，其用量走现有锚点口径（服务端 usage），
+        # 与恢复段保存的用量相加后作为拼接后序列的锚点
+        _pre_count = len(self.messages)
+        _pre_sys_off = 1 if (self.messages and self.messages[0].role == "system") else 0
+        _pre_tokens = self._context_tokens() if _pre_count - _pre_sys_off > 0 else 0
         if _resume:
             for msg in _resume:
                 if msg.role == "system":
@@ -1709,6 +1739,7 @@ class AgentLoop:
         # 会跳过摘要消息却取不到 existing summary，旧历史被整体替换掉。
         if _resume_injected:
             self._adopt_resume_context()
+            self._restore_resume_context_anchor(_pre_count, _pre_tokens)
 
         # append-only：历史不再重格式化，用户消息作为真实 message 追加到序列末尾
         self.messages.append(Message(role="user", content=user_message))
@@ -3115,6 +3146,25 @@ class AgentLoop:
             pending.append(self._turn_record(start, len(self.messages)))
 
         self.ctx.adopt_resume(summary_text, pending)
+
+    def _restore_resume_context_anchor(self, pre_count: int = 0,
+                                       pre_tokens: int = 0) -> None:
+        """把保存会话时记录的用量设为 usage 锚点。注入条数少于记录时不设。
+
+        pre_count / pre_tokens 是注入历史前既有消息的条数与用量（会话进行中
+        /resume 时存在）：两者相加后锚定整个拼接序列。注入后条数可能多于
+        记录（_repair_dangling_tool_calls 补了中断占位），多出的按增量估算。
+        """
+        tokens = self._resume_context_tokens
+        count = self._resume_context_msg_count
+        self._resume_context_tokens = 0
+        self._resume_context_msg_count = 0
+        if tokens <= 0 or count <= 0:
+            return
+        if len(self.messages) - pre_count < count:
+            return
+        self._usage_anchor_tokens = pre_tokens + tokens
+        self._usage_anchor_count = len(self.messages)
 
     def _turn_record(self, start: int, end: int) -> TurnRecord:
         """把 [start, end) 这段消息折叠成一条 TurnRecord（只取 user/assistant 文本）。"""
