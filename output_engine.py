@@ -269,7 +269,6 @@ class OutputEngine:
         self._subagents: Dict[str, int] = {}
 
         self._model_phase: str = "idle"
-        self._workflow_status: Optional[Dict] = None
         self._team_workers: Dict[str, Dict] = {}
         self._todos: Optional[list] = None
 
@@ -470,7 +469,6 @@ class OutputEngine:
 
     def status_line(self, phrase: str, elapsed: float, sent: int, recv: int,
                     wave_offset: float = 0.0, model_phase: str = "idle",
-                    workflow_status: Optional[Dict] = None,
                     todos: Optional[list] = None,
                     subagents: Optional[Dict[str, int]] = None,
                     tip: str = "") -> Any:
@@ -487,7 +485,6 @@ class OutputEngine:
         _rail_items = []
         if subagents:
             _rail_items = sorted(subagents.items(), key=lambda kv: (kv[1].get("seq", 0), str(kv[0])))
-        _wf_lines = 0
 
         t.append("✦ ", style=f"italic {JifyTheme.SUBTLE}")
         if wave_offset:
@@ -536,22 +533,11 @@ class OutputEngine:
         #     t.append(" ●", style="bold yellow")
         t.append(")", style=JifyTheme.SUBTLE)
 
-        if workflow_status:
-            wf = workflow_status
-            parts = []
-            for s in wf.get("steps", []):
-                symbol = {"running": "⏳", "done": "✓", "error": "✗"}.get(s.get("state", ""), "○")
-                parts.append(f"{s['id']} {symbol}")
-            if parts:
-                _wf_lines = 1
-                t.append("\n")
-                t.append(f"  ⚙ {wf['name']} › {' · '.join(parts)}", style=JifyTheme.SUBTLE)
-
-        # 行数预算分配：状态行(1) + workflow 行先扣除，剩下的给 subagent / todos。
+        # 行数预算分配：状态行(1)先扣除，剩下的给 subagent / todos。
         # team worker 的实时状态已改到 /team 详情视图，不再占状态栏。
         _n_todo = len(todos) if todos else 0
         _tip_lines = 3 if tip else 0          # tips 正文 1 行 + 前后空行 2 行
-        _remaining = _max_lines - 1 - _wf_lines - _tip_lines
+        _remaining = _max_lines - 1 - _tip_lines
 
         # 行数预算：subagent 行式展示与 todos 共用剩余额度。
         # 有 subagent 时先保底 1 行（放不下逐实例就 ×N 摘要），todos 不能把它挤没。
@@ -856,7 +842,6 @@ class OutputEngine:
         self._anim_target = 0
         self._anim_recv = 0
         self._anim_recv_target = 0
-        self._workflow_status = None
         self._team_workers.clear()
         self._subagents.clear()
         self._todos = None
@@ -923,7 +908,6 @@ class OutputEngine:
             sent = self._anim_sent
             recv = self._anim_recv
             phase = self._model_phase
-            wf_status = self._workflow_status
             team_snapshot = dict(self._team_workers)
             todos_snapshot = list(self._todos) if self._todos else None
             subagent_snapshot = {k: dict(v) for k, v in self._subagents.items()}
@@ -933,7 +917,7 @@ class OutputEngine:
                 self._tip_index = (self._tip_index + 1) % len(self.TIPS)
                 self._tip_last_tick = now_tip
             tip_text = self.TIPS[self._tip_index] if (self.SHOW_TIPS and not team_snapshot
-                                                       and not todos_snapshot and not wf_status
+                                                       and not todos_snapshot
                                                        and not subagent_snapshot) else ""
 
             if self._chrome is not None:
@@ -950,7 +934,7 @@ class OutputEngine:
                     self._chrome.set_status(
                         self.status_line(phrase, elapsed, sent, recv,
                                          time.monotonic() * 3.0, phase,
-                                         wf_status, todos_snapshot,
+                                         todos_snapshot,
                                          subagents=subagent_snapshot or None,
                                          tip=tip_text))
                 return
@@ -963,7 +947,7 @@ class OutputEngine:
                 # 光标定位交错的残影。
                 self._live.update(
                     self.status_line(phrase, elapsed, sent, recv, wave, phase,
-                                     wf_status, todos_snapshot,
+                                     todos_snapshot,
                                      subagents=subagent_snapshot or None,
                                      tip=tip_text),
                     refresh=True,
@@ -1535,26 +1519,6 @@ class OutputEngine:
             self._think_buffer = ""
             # 思考块结束后接正文（或工具调用）时留空行，不贴着思考文字排版
             self._gap_pending = True
-
-    # Workflow
-    def process_workflow_event(self, data: Dict) -> None:
-        event_type = data.get("event", "")
-        if event_type == "init":
-            self._workflow_status = {
-                "name": data["workflow_name"],
-                "steps": [
-                    {"id": s["id"], "state": s.get("state", "pending"), "tool": s.get("tool", "")}
-                    for s in data.get("steps", [])
-                ],
-            }
-        elif event_type == "step":
-            if self._workflow_status:
-                for s in self._workflow_status["steps"]:
-                    if s["id"] == data.get("step_id"):
-                        s["state"] = data.get("state", "pending")
-                        break
-        elif event_type == "done":
-            self._workflow_status = None
 
     # Tool call formatting
     @classmethod

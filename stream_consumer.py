@@ -12,12 +12,15 @@ from __future__ import annotations
 import concurrent.futures
 import contextvars
 import json
+import logging
 import time
 from typing import Any, Dict, Optional
 
 from tools.call_context import CallContext, set_call_context, reset_call_context
 from tools.parallel import FIRE_SAFE_TOOLS
 from event_bus import event_bus, UIEvent
+
+logger = logging.getLogger(__name__)
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -206,10 +209,12 @@ class BaseStreamConsumer:
             if _aborted:
                 # 用户中断引起的流读取异常（BrokenPipe / EBADF 等）不是 API
                 # 故障：不记流错误、不上报，只丢掉半截缓冲。
+                logger.debug("stream read aborted by interrupt: %r", e, exc_info=True)
                 _out = getattr(self, "_output", None)
                 if _out is not None:
                     _out.stream_buffer = ""
             else:
+                logger.warning("stream read error: %r", e, exc_info=True)
                 stream_error = e
                 # 抛错时刻距上一个 payload chunk 的真实间隔：是「实际等了多久」的
                 # 唯一准确来源（异常类名不携带秒数，httpx 的 message 里也没有）

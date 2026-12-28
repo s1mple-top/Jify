@@ -152,8 +152,6 @@ class WebSocketConsole(BaseStreamConsumer):
                 "info": data.get("info"),
                 "clear": data.get("clear", False),
             }
-        if ev_type == 'workflow_step':
-            return {"type": "workflow_step", "data": ev.data}
         return None
 
     # BaseStreamConsumer 钩子实现

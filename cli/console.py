@@ -122,8 +122,6 @@ class CLIConsole(BaseStreamConsumer):
                             self._output.queue_output(Text(data_str))
                     elif ev.type == 'todo_update':
                         self._output.set_todos(ev.data)
-                    # elif ev.type == 'workflow_step':
-                    #     self._output.process_workflow_event(ev.data)
             except queue.Empty:
                 break
 
@@ -146,8 +144,6 @@ class CLIConsole(BaseStreamConsumer):
                             self._output.queue_output(Text(data_str))
                     elif ev.type == 'todo_update':
                         self._output.set_todos(ev.data)
-                    elif ev.type == 'workflow_step':
-                        self._output.process_workflow_event(ev.data)
             except queue.Empty:
                 break
 

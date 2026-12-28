@@ -24,7 +24,6 @@ from typing import Callable, Dict, List, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application
-from prompt_toolkit.completion import Completer, WordCompleter, Completion
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.key_binding import KeyBindings
@@ -140,7 +139,6 @@ def _create_cli_keybindings() -> KeyBindings:
 
 
 _cli_session = PromptSession(
-    # completer=SlashCompleter(SLASH_COMMANDS),  # 2026-12-19 注释掉：Tab 补全下线
     key_bindings=_create_cli_keybindings(),
     history=InMemoryHistory(),
     style=PTStyle.from_dict({
@@ -1975,7 +1973,6 @@ def _run_repl_with_chrome(think_stream: bool, safe_exec: bool,
     _install_sync_output_patch()
 
     ui = ReplUI(
-        # completer=SlashCompleter(SLASH_COMMANDS),  # 2026-12-19 注释掉：Tab 补全下线
         wake_provider=_wake_sentinel,
         echo_fn=_echo_submitted,
         hint_provider=_hint_text,
@@ -2035,9 +2032,6 @@ def _repl_main(think_stream: bool = False, safe_exec: bool = False,
         # /team 详情视图的数据来源：读 OutputEngine 里 worker 的进度快照
         ui.detail_provider = agent_cli.cli_console._output.team_worker_info
     agent_cli.start_mcp_async()
-
-    # 注入可用模型名，供 /model 命令 Tab 补全（2026-12-19 注释掉：Tab 补全下线）
-    # _set_model_names_provider(lambda: agent_cli.config.model_names)
 
     # 同步 skill 使用记录（启动时确保 usage.json 覆盖所有已安装 skill）
     _sync_usage_file()
