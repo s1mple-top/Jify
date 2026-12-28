@@ -255,6 +255,12 @@ def _match_anchored_block(content: str, pattern: str) -> List[Tuple[int, int]]:
     return matches
 
 
+# 模糊兜底的规模预算：每个候选窗口都要对 n 行各跑一次 SequenceMatcher，
+# 实测耗时与 len(content) * n 近似成正比（约 0.5~0.8 µs 每单位）。
+# 不限规模时大文件就是几十秒的静默卡顿（预览和真正执行各跑一遍，翻倍）。
+_FUZZY_MAX_WORK = 2_000_000
+
+
 def _match_fuzzy_context(content: str, pattern: str) -> List[Tuple[int, int]]:
     """Sliding window: at least 50% of lines must achieve 80% similarity."""
     pattern_lines = pattern.split("\n")
@@ -262,8 +268,13 @@ def _match_fuzzy_context(content: str, pattern: str) -> List[Tuple[int, int]]:
     if not pattern_lines:
         return []
 
-    matches = []
     n = len(pattern_lines)
+    # 超出预算直接放弃：这种规模下即使命中，也多半会因候选过多报歧义，
+    # 让模型补充上下文重试比空等更有效。
+    if len(content) * n > _FUZZY_MAX_WORK:
+        return []
+
+    matches = []
 
     for i in range(len(content_lines) - n + 1):
         block = content_lines[i:i + n]
