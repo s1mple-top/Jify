@@ -1795,8 +1795,8 @@ class AgentLoop:
                     tool_calls = []
                     text_content = ""
                     break
-                # 完整堆栈只在 debug 级别留档，默认只给一行友好提示
-                logger.debug("API call failed at iteration %d", self.iteration_count, exc_info=True)
+                # 完整堆栈落盘（WARNING 默认写入 error.log），界面仍只给一行友好提示
+                logger.warning("API call failed at iteration %d", self.iteration_count, exc_info=True)
                 # 紧急压缩：上下文溢出 → 阶梯压缩后重试。额度默认不限（见
                 # emergency_compress_limit），终止由阶梯自身的 done 标记保证。
                 if (self._emergency_budget_left()
@@ -1867,6 +1867,10 @@ class AgentLoop:
                 "tool_calls", "stop", "length", "content_filter", "pause_turn")
             if (_stream_error is not None and not _stream_complete
                     and not self._interrupt_requested):
+                # 异常本体已在 consume_stream 抛出点记过 WARNING（含堆栈），
+                # 这里只留一条带迭代轮次的 debug 痕迹。
+                logger.debug("stream read failed at iteration %d: %r",
+                             self.iteration_count, _stream_error)
                 if (self._emergency_budget_left()
                         and self._looks_like_context_overflow(
                             _stream_error, self._last_request_est_tokens,
