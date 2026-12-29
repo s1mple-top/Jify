@@ -76,10 +76,12 @@
   --font-prose: "Songti SC", "STSong", Georgia, "Times New Roman", serif;
   --font-mono: "SF Mono", Menlo, Monaco, "Courier New", monospace;
 
-  /* 动效：缓出曲线，起步快、收尾软。时长分两档，全站过渡统一走这两个。 */
+  /* 动效：缓出曲线，起步快、收尾软。时长分三档，全站过渡统一走这三个。
+     slow 只给「高度折叠」这类内容位移大的过渡，快档给 hover、中档给入场。 */
   --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 160ms;
   --dur-mid: 220ms;
+  --dur-slow: 320ms;
 }
 
 /* 灰白：去掉纸的暖调，换成中性冷灰。只覆盖"底色系"的 token，重音色
@@ -330,6 +332,8 @@ button {
 .worker {
   padding: 7px 0;
   border-bottom: 1px dotted var(--rule-soft);
+  /* worker 上线/首次上报时淡入；既有 worker 按 id 复用节点不会重放 */
+  animation: rise-in var(--dur-mid) var(--ease-soft);
 }
 
 .worker:last-child {
@@ -491,6 +495,8 @@ button {
   border-radius: 7px;
   cursor: pointer;
   outline: none;
+  /* 新出现的会话条目淡入；既有条目按 key 复用节点不会重放 */
+  animation: rise-in var(--dur-mid) var(--ease-soft);
   transition: background var(--dur-fast) var(--ease-soft),
     box-shadow var(--dur-fast) var(--ease-soft);
 }
@@ -759,11 +765,30 @@ button {
 /* 对话流 */
 
 .stream {
-  flex: 1;
+  flex: 1 1 0;
   overflow-y: auto;
   overflow-x: hidden;
   /* 关掉浏览器自动锚定：滚动位置由跟随逻辑独占，避免两边互相拉扯 */
   overflow-anchor: none;
+  /* 空态收成零高（问候移到输入框上方、由配重居中），首条消息发出时
+     flex-grow 0→1 过渡：内容块从屏幕中央滑到顶部、输入框同时落底 */
+  transition: flex var(--dur-slow) var(--ease-soft);
+}
+
+.main[data-empty='true'] .stream {
+  flex: 0 1 auto;
+}
+
+/* 上下配重：空态各分一半富余空间，把「问候 + 输入框」这组顶到屏幕中央；
+   发送后收拢为 0，输入框落回底部。flex-grow 是可插值属性，
+   「中央 ↔ 底部」的滑落/升回就是这两个元素在过渡。 */
+.lift {
+  flex: 0 1 0;
+  transition: flex var(--dur-slow) var(--ease-soft);
+}
+
+.main[data-empty='true'] .lift {
+  flex: 1 1 0;
 }
 
 .stream-inner {
@@ -778,6 +803,14 @@ button {
 .turn {
   min-width: 0;
   animation: rise-in var(--dur-mid) var(--ease-soft);
+}
+
+/* 分片入场：回答内部的每个段落（正文 / 思考 / 工具 / diff / 提示）淡入上浮，
+   整轮一次性挂载（历史回填、切会话）时按段落序交错，流式新到的分片立即出现
+   （交错延迟由 TurnView 按「挂载时已有几个分片」判定，动态分片不排队）。 */
+.part {
+  min-width: 0;
+  animation: rise-in var(--dur-mid) var(--ease-soft) backwards;
 }
 
 .turn-user {
@@ -962,49 +995,95 @@ button {
   white-space: pre;
 }
 
-/* 思考：虚线左规，小一号的界面字体 */
+/* 思考：虚线左规，小一号的界面字体。
+   结构是自绘折叠面板（不是 <details>）：<details> 的开合是离散跳变，
+   折叠体用 grid 行高 0fr→1fr 过渡才能做出连续的收拢动画。 */
 .thinking {
   border-left: 1px dashed var(--rule-strong);
   padding: 1px 0 1px 12px;
 }
 
-.thinking > summary {
+.thinking-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   cursor: pointer;
-  list-style: none;
-  font-size: 11.5px;
+  user-select: none;
   color: var(--ink-faint);
   letter-spacing: 0.06em;
-  user-select: none;
+  font-size: 11.5px;
 }
 
-.thinking > summary::-webkit-details-marker {
-  display: none;
+.thinking-caret {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--rule-strong);
+  border-bottom: 1.5px solid var(--rule-strong);
+  transform: rotate(-45deg);
+  transition: transform var(--dur-mid) var(--ease-soft);
 }
 
-.thinking > summary::before {
-  content: '＋';
-  font-size: 10px;
-  margin-right: 6px;
-  color: var(--rule-strong);
+.thinking.is-open .thinking-caret {
+  transform: rotate(45deg);
 }
 
-.thinking[open] > summary::before {
-  content: '－';
+/* 直播中：标签转靛蓝并缀一枚呼吸点，和工具节点的进行态同语言 */
+.thinking.is-live .thinking-label {
+  color: var(--indigo);
+}
+
+.thinking.is-live .thinking-label::after {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-left: 6px;
+  vertical-align: 1px;
+  border-radius: 50%;
+  background: var(--indigo);
+  animation: pulse 1.4s ease-in-out infinite;
 }
 
 .thinking-meta {
-  margin-left: 8px;
+  margin-left: 2px;
   font-family: var(--font-mono);
   font-size: 10px;
 }
 
+/* 折叠体：grid 0fr 行 + 子项 overflow hidden，是唯一无需 JS 测高就能
+   平滑开合的写法。is-live 时保持展开，正文边流出边撑高。 */
+.thinking-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--dur-slow) var(--ease-soft);
+}
+
+.thinking.is-open .thinking-fold {
+  grid-template-rows: 1fr;
+}
+
 .thinking-body {
-  margin-top: 6px;
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
   font-size: 12.5px;
   line-height: 1.72;
   color: var(--ink-soft);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  transition: opacity var(--dur-mid) var(--ease-soft);
+}
+
+.thinking.is-open .thinking-body {
+  opacity: 1;
+}
+
+/* 收拢时正文首行与头部的呼吸间距：放在折叠体内部，随 0fr 一起收干净 */
+.thinking-body::before {
+  content: '';
+  display: block;
+  height: 6px;
 }
 
 /* 工具调用：左边距上的一枚节点 + 竖规 */
@@ -1039,6 +1118,9 @@ button {
   background: var(--paper);
   border: 1px solid var(--rule-strong);
   transform: rotate(45deg);
+  /* 状态切换（执行→完成/失败）是颜色渐变而不是跳变 */
+  transition: border-color var(--dur-mid) var(--ease-soft),
+    background-color var(--dur-mid) var(--ease-soft);
 }
 
 .tool.is-running .tool-node {
@@ -1062,6 +1144,7 @@ button {
   font-size: 10.5px;
   letter-spacing: 0.08em;
   color: var(--ink-faint);
+  transition: color var(--dur-mid) var(--ease-soft);
 }
 
 .tool.is-error .tool-status {
@@ -1226,10 +1309,10 @@ button {
   animation: breathe 1.2s ease-in-out infinite;
 }
 
-/* 空态 */
-
+/* 空态：一句问候 + 内核状态小字，挂在输入框上方随配重居中，整块淡入 */
 .empty {
-  padding-top: 12vh;
+  margin-bottom: 8px;
+  animation: rise-in var(--dur-slow) var(--ease-soft) backwards;
 }
 
 .empty-line {
@@ -1240,34 +1323,13 @@ button {
   text-align: center;
 }
 
-.empty-examples {
-  margin-top: 26px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  align-items: center;
-}
-
-.example {
-  max-width: 100%;
-  padding: 8px 14px;
-  border: 1px solid var(--rule);
-  border-radius: 8px;
-  background: var(--paper-raised);
-  color: var(--ink-soft);
-  font-size: 12.5px;
-  transition: border-color var(--dur-fast) var(--ease-soft),
-    color var(--dur-fast) var(--ease-soft), transform var(--dur-fast) var(--ease-soft);
-}
-
-.example:hover {
-  border-color: var(--rule-strong);
-  color: var(--ink);
-  transform: translateY(-1px);
-}
-
-.example:active {
-  transform: translateY(0) scale(0.99);
+/* 内核状态提示：退到问候语下方，小一号淡字，不抢主句 */
+.empty-hint {
+  margin-top: 14px;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  color: var(--ink-faint);
+  text-align: center;
 }
 
 /* 审批印章 */
@@ -1375,63 +1437,6 @@ button {
   gap: 8px;
 }
 
-/* 向用户提问（ask_user）：与审批同一张卡片壳，靛蓝区分，选项一行一个占满整行 */
-
-.q-card {
-  border-color: var(--indigo-line);
-}
-
-.q-card .seal-stamp {
-  color: var(--indigo);
-  border-color: var(--indigo-line);
-}
-
-.q-queued {
-  margin-left: auto;
-}
-
-.q-text {
-  margin-top: 9px;
-  font-size: 13px;
-  line-height: 1.65;
-  color: var(--ink);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.q-opts {
-  margin-top: 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.q-opt {
-  width: 100%;
-  text-align: left;
-  padding: 9px 12px;
-  border: 1px solid var(--rule);
-  border-radius: 7px;
-  background: var(--paper);
-  color: var(--ink);
-  font-size: 12.5px;
-  line-height: 1.5;
-  cursor: pointer;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  transition: border-color var(--dur-fast) var(--ease-soft),
-    background var(--dur-fast) var(--ease-soft);
-}
-
-.q-opt:hover {
-  border-color: var(--indigo-line);
-  background: var(--indigo-wash);
-}
-
-.q-card .seal-actions {
-  margin-top: 10px;
-}
-
 /* 按钮 */
 
 .btn {
@@ -1497,6 +1502,12 @@ button {
 
 .btn-break:hover {
   color: var(--seal);
+}
+
+/* 发送/停止在忙碌切换时是一对互斥按钮：key 互异强制重挂，各带一次淡入，
+   交替就不会瞬变 */
+.composer-actions > .btn {
+  animation: rise-in var(--dur-fast) var(--ease-soft);
 }
 
 .key {
@@ -1566,6 +1577,9 @@ button {
   color: var(--ink);
   max-height: 200px;
   overflow-y: auto;
+  /* 高度由 JS 每次输入后重算（auto → 实测值），过渡让增高/回落连续。
+     JS 在同一帧内先置 auto 再置终值，过渡端点取的是上一次渲染高度 → 新高度。 */
+  transition: height 180ms var(--ease-soft);
 }
 
 .composer-input::placeholder {
@@ -1620,8 +1634,12 @@ button {
   border-color: transparent;
 }
 
-/* 斜杠命令补全 */
+/* 阶段文案切换（思考→执行→输出）淡入而不是瞬变；key 跟文案走，改一个字重挂一次 */
+.run-text {
+  animation: rise-in var(--dur-fast) var(--ease-soft);
+}
 
+/* 斜杠命令补全：从输入框方向浮起弹出（transform-origin 朝下贴着输入框） */
 .slash-menu {
   max-width: 764px;
   margin: 0 auto 6px;
@@ -1632,6 +1650,8 @@ button {
   border-radius: 10px;
   box-shadow: 0 12px 28px -24px var(--shadow-menu);
   overflow: hidden;
+  animation: menu-in var(--dur-fast) var(--ease-soft);
+  transform-origin: 50% 100%;
 }
 
 .slash-item {
@@ -1728,6 +1748,18 @@ button {
   from {
     opacity: 0;
     transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 弹出菜单：贴着锚点缩放浮起，比 rise-in 多一点方向感 */
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
   }
   to {
     opacity: 1;

@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { Part, Turn } from '../lib/api'
 import { renderMarkdown } from '../lib/markdown'
 import { useI18n } from '../lib/i18nContext'
@@ -70,14 +70,26 @@ function ThinkingPart({
 }) {
   const { t } = useI18n()
   const chars = part.text.length
+  // null = 未手动干预，跟着直播状态走（直播展开、收尾自动收拢）；
+  // 一旦点过头部，以用户的选择为准，之后直播状态不再替用户翻面。
+  const [override, setOverride] = useState<boolean | null>(null)
+  const open = override ?? live
   return (
-    <details className="thinking" open={live}>
-      <summary>
-        {t('thinking.summary')}
+    <div className={`thinking${open ? ' is-open' : ''}${live ? ' is-live' : ''}`}>
+      <button
+        type="button"
+        className="thinking-head"
+        aria-expanded={open}
+        onClick={() => setOverride(!open)}
+      >
+        <span className="thinking-caret" aria-hidden />
+        <span className="thinking-label">{t('thinking.summary')}</span>
         <span className="thinking-meta">{t('thinking.chars', { n: chars })}</span>
-      </summary>
-      <div className="thinking-body">{part.text}</div>
-    </details>
+      </button>
+      <div className="thinking-fold">
+        <div className="thinking-body">{part.text}</div>
+      </div>
+    </div>
   )
 }
 
@@ -114,6 +126,12 @@ function TurnView({
   /** 断线提示上「重新连接」按钮的回调 */
   onReconnect?: () => void
 }) {
+  // 交错入场只给「挂载时就已存在」的分片（历史回填 / 切会话一次性铺开）；
+  // 流式期间新到的分片必须立即出现，不能排在它们后面。
+  // ref 必须在 role 早退分支之前声明（hooks 不得条件调用）。
+  const settled = useRef(turn.parts.length)
+  if (settled.current > turn.parts.length) settled.current = turn.parts.length
+
   if (turn.role === 'user') {
     const text = turn.parts.map((p) => ('text' in p ? p.text : '')).join('')
     return (
@@ -147,20 +165,31 @@ function TurnView({
         // 只有正文（text）把锚点打在首行；思考 / 工具 / diff / note 不设锚点，
         // 跟随逻辑会对它们贴底，让最新内容持续往下滚。
         const anchor = anchorLast && i === tail && part.kind === 'text'
-        switch (part.kind) {
-          case 'text':
-            return <Prose key={i} text={part.text} anchor={anchor} />
-          case 'thinking':
-            return <ThinkingPart key={i} part={part} live={streaming && i === tail} />
-          case 'tool':
-            return <ToolPart key={part.id || i} part={part} />
-          case 'diff':
-            return <DiffPart key={i} text={part.text} />
-          case 'note':
-            return <NotePart key={i} part={part} onReconnect={onReconnect} />
-          default:
-            return null
-        }
+        const stagger = i < settled.current ? Math.min(i, 8) * 28 : 0
+        return (
+          <div
+            key={i}
+            className="part"
+            style={stagger ? ({ animationDelay: `${stagger}ms` } as CSSProperties) : undefined}
+          >
+            {(() => {
+              switch (part.kind) {
+                case 'text':
+                  return <Prose text={part.text} anchor={anchor} />
+                case 'thinking':
+                  return <ThinkingPart part={part} live={streaming && i === tail} />
+                case 'tool':
+                  return <ToolPart part={part} />
+                case 'diff':
+                  return <DiffPart text={part.text} />
+                case 'note':
+                  return <NotePart part={part} onReconnect={onReconnect} />
+                default:
+                  return null
+              }
+            })()}
+          </div>
+        )
       })}
       {streaming && <span className="caret" aria-hidden />}
     </div>

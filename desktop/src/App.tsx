@@ -20,8 +20,6 @@ const cannotDisableThinking = (name: string) => {
   return /glm-5\.(?:[3-9]|[1-9]\d)/.test(m)
 }
 
-const EXAMPLES = ['empty.ex1', 'empty.ex2', 'empty.ex3']
-
 /** 一个会话的运行状态。前台会话同步落到 React state，后台会话只留在这里。 */
 type RunState = {
   busy: boolean
@@ -1016,7 +1014,8 @@ export default function App() {
           ws.send(JSON.stringify({ type: 'clear' }))
           writeTurns(activeSidRef.current, () => [])
           setTodos([])
-          showNotice(t('msg.cleared'))
+          // 不落「已清屏」回执：清空后屏幕回到居中空态，画面本身就是反馈；
+          // 回执会作为一条 turn 残留，把输入框钉在底部回不了中央
           break
 
         case 'new':
@@ -1177,7 +1176,7 @@ export default function App() {
         onOpen={openSession}
         onDelete={deleteSession}
       />
-      <main className="main">
+      <main className="main" data-empty={turns.length === 0}>
         <header className="topbar">
           <div className="topbar-title">
             <span className="topbar-session">{title || t('app.sessionUntitled')}</span>
@@ -1242,21 +1241,16 @@ export default function App() {
           </div>
         </header>
 
+        {/* 配重：空态撑开把「问候+输入框」顶到屏幕中央，发送后收拢让输入框落底。
+            见 styles.css 的 .lift —— flex-grow 可插值，「中央→底部」是连续过渡 */}
+        <div className="lift" aria-hidden />
+
         <div className="stream" ref={streamRef}>
-          <div className="stream-inner">
-            {turns.length === 0 ? (
-              <div className="empty">
-                <p className="empty-line">{t('empty.line')}</p>
-                <div className="empty-examples">
-                  {EXAMPLES.map((key) => (
-                    <button key={key} className="example" onClick={() => send(t(key))}>
-                      {t(key)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              turns.map((turn, i) => (
+          {/* key 跟会话走：切会话时整列重挂，历史轮次带分片交错入场（见 TurnView），
+              而不是旧内容瞬间消失换新内容 */}
+          {turns.length > 0 && (
+            <div className="stream-inner" key={sessionId}>
+              {turns.map((turn, i) => (
                 <TurnView
                   key={turn.id}
                   turn={turn}
@@ -1264,13 +1258,22 @@ export default function App() {
                   anchorLast={turn.id === lastAssistantId}
                   onReconnect={reconnect}
                 />
-              ))
-            )}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
+
+        {/* 空态问候：和输入框相邻，随配重一起居中 */}
+        {turns.length === 0 && (
+          <div className="empty">
+            <p className="empty-line">{t('empty.line')}</p>
+            <p className="empty-hint">{t('empty.hint')}</p>
+          </div>
+        )}
 
         {approvals.length > 0 && (
           <ApprovalSeal
+            key={approvals[0].id}
             request={approvals[0]}
             queued={approvals.length - 1}
             onApprove={() => respondApproval(true)}
@@ -1296,6 +1299,7 @@ export default function App() {
           onSend={send}
           onInterrupt={interrupt}
         />
+        <div className="lift" aria-hidden />
         </main>
         <Inspector summary={summary} workers={workers} />
       </div>

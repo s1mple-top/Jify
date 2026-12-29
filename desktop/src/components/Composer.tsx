@@ -22,12 +22,20 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
   const matches = useMemo(() => (dismissed ? [] : matchCommands(text)), [text, dismissed])
   const open = matches.length > 0
 
-  // 输入框随内容长高，最多 8 行（超出后内部滚动）
+  // 输入框随内容长高，最多 8 行（超出后内部滚动）。
+  // 高度过渡（styles.css）只在「增长」分支成立：固定高度下 scrollHeight 直接
+  // 就是内容高，写目标值即可从旧高度连续过渡过去。「收缩」必须先归 auto 再测
+  // ——这一步的强制回流会把过渡基线刷成内容高，随后的写入成等值替换，
+  // 过渡不可能成立，所以收缩是直落（删行/发送清空时的落位，直落不刺眼）。
   useEffect(() => {
     const el = areaRef.current
     if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+    if (el.scrollHeight > el.offsetHeight) {
+      el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+    } else {
+      el.style.height = 'auto'
+      el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+    }
   }, [text])
 
   useEffect(() => {
@@ -52,10 +60,13 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
 
   return (
     <div className="composer-wrap">
-      {/* 输出中的提示：旋转圆环 + 当前阶段，放在输入框上方，视线不离开输入区 */}
+      {/* 输出中的提示：旋转圆环 + 当前阶段，放在输入框上方，视线不离开输入区。
+          文案 key 跟内容走：阶段切换时重挂一次，配 rise-in 做交叉淡化 */}
       <div className="run-state" data-busy={running}>
         <span className="run-spinner" aria-hidden />
-        <span className="run-text">{running ? status : ''}</span>
+        <span key={running ? status : 'idle'} className="run-text">
+          {running ? status : ''}
+        </span>
       </div>
 
       {open && (
@@ -126,12 +137,18 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
         />
         <div className="composer-bar">
           <div className="composer-actions">
+            {/* key 互异：忙碌切换时按钮重挂，配 CSS 入场动画交叉淡换 */}
             {busy ? (
-              <button className="btn btn-stop" onClick={onInterrupt}>
+              <button key="stop" className="btn btn-stop" onClick={onInterrupt}>
                 {t('composer.stop')}
               </button>
             ) : (
-              <button className="btn btn-send" onClick={submit} disabled={!text.trim()}>
+              <button
+                key="send"
+                className="btn btn-send"
+                onClick={submit}
+                disabled={!text.trim()}
+              >
                 {t('composer.send')}
               </button>
             )}
