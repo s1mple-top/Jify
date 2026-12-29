@@ -43,6 +43,8 @@ type Detached = {
   model: string
   effort: string
   summary: string
+  /** 上下文用量快照（token 口径，顶栏计量条）；null = 后端未知（无窗口标注） */
+  usage: { used: number; window: number } | null
   workers: Record<string, TeamWorker>
   todos: TodoItem[]
 }
@@ -59,6 +61,8 @@ export default function App() {
   const [todos, setTodos] = useState<TodoItem[]>([])
   // 旁路摘要：后端每轮 drain 会推当前 session_summary（是否已替换进上下文都推）
   const [summary, setSummary] = useState('')
+  // 上下文用量：{used, window}，token 口径，与 CLI 状态栏同一数据源
+  const [usage, setUsage] = useState<{ used: number; window: number } | null>(null)
   // team worker 实时状态：worker_id -> info。clear 事件按 id 或整体清空。
   const [workers, setWorkers] = useState<Record<string, TeamWorker>>({})
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
@@ -488,6 +492,15 @@ export default function App() {
             if (fg()) setSummary(String(msg.content ?? ''))
             else patchDetached(connSid, { summary: String(msg.content ?? '') })
             break
+          case 'usage': {
+            // 上下文用量快照：建连推一次 + 每轮指纹变化增量推（见 gateway drain 循环）
+            const used = Number(msg.used ?? 0)
+            const window = Number(msg.window ?? 0)
+            const snap = window > 0 && used > 0 ? { used, window } : null
+            if (fg()) setUsage(snap)
+            else patchDetached(connSid, { usage: snap })
+            break
+          }
           case 'team_update': {
             const wid = msg.worker_id as string | null
             const info = msg.info as TeamWorker | null
@@ -705,6 +718,7 @@ export default function App() {
     setQuestions([])
     setBusy(false)
     setSummary('')
+    setUsage(null)
     setWorkers({})
     setPhase('idle')
     setStatus({ key: 'status.idle' })
@@ -870,6 +884,7 @@ export default function App() {
       model,
       effort,
       summary,
+      usage,
       workers,
       todos,
     })
@@ -884,7 +899,7 @@ export default function App() {
       }
     }
     bumpDetached()
-  }, [approvals, questions, title, models, model, effort, summary, workers, todos])
+  }, [approvals, questions, title, models, model, effort, summary, usage, workers, todos])
 
   /** 装载某个会话的界面：有后台条目就原样还原（含把连接提回前台），否则重新建连。 */
   const attachView = useCallback(
@@ -901,6 +916,7 @@ export default function App() {
       setApprovals([])
       setQuestions([])
       setSummary('')
+      setUsage(null)
       setWorkers({})
       setTitle('')
       setModels([])
@@ -921,6 +937,7 @@ export default function App() {
         setModel(cached.model)
         setEffort(cached.effort)
         setSummary(cached.summary)
+        setUsage(cached.usage)
         setWorkers(cached.workers)
         setTodos(cached.todos)
         setApprovals(cached.approvals)
@@ -1181,6 +1198,24 @@ export default function App() {
           <div className="topbar-title">
             <span className="topbar-session">{title || t('app.sessionUntitled')}</span>
             <span className="topbar-dot" data-busy={busy} />
+            {/* 上下文用量计量条：token 口径，≥85%（压缩阈值）转朱砂提醒。
+                精确数值放 title，悬停可查；unknown（无窗口标注）时整条隐藏 */}
+            {usage && (
+              <span
+                className={`ctx-meter${usage.used / usage.window >= 0.85 ? ' is-high' : ''}`}
+                title={`${usage.used.toLocaleString()} / ${usage.window.toLocaleString()} tok`}
+              >
+                <span className="ctx-bar" aria-hidden>
+                  <i
+                    className="ctx-fill"
+                    style={{ width: `${Math.min(100, (usage.used / usage.window) * 100)}%` }}
+                  />
+                </span>
+                <span className="ctx-pct">
+                  {Math.max(1, Math.min(100, Math.round((usage.used / usage.window) * 100)))}%
+                </span>
+              </span>
+            )}
           </div>
           <div className="topbar-right">
             <select

@@ -687,6 +687,48 @@ button {
   flex-shrink: 0;
 }
 
+/* 上下文用量计量条：细规 + 等宽数字，贴在会话名后。填充宽度与颜色都走过渡，
+   每轮更新（token 锚点 + 增量估算）时是连续生长而不是跳变。 */
+.ctx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+
+.ctx-bar {
+  width: 44px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--rule-soft);
+  overflow: hidden;
+}
+
+.ctx-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--indigo);
+  transition: width var(--dur-mid) var(--ease-soft),
+    background-color var(--dur-mid) var(--ease-soft);
+}
+
+.ctx-meter.is-high .ctx-fill {
+  background: var(--seal);
+}
+
+.ctx-pct {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-meter.is-high .ctx-pct {
+  color: var(--seal);
+}
+
 .topbar-dot[data-busy='true'] {
   background: var(--indigo);
   animation: pulse 1.4s ease-in-out infinite;

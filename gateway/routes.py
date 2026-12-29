@@ -844,6 +844,25 @@ async def websocket_endpoint(ws: WebSocket):
         "effort": agent.config.reasoning_effort_override or "",
     })
 
+    def _usage_payload() -> dict | None:
+        """上下文用量快照（token 口径，与 CLI 状态栏同一数据源）。
+
+        window<=0 说明配置里没这个模型的窗口标注，宁可不推也不给假基准。
+        """
+        try:
+            window = int(agent._active_context_window())
+            used = int(agent._context_tokens())
+        except Exception:
+            return None
+        if window <= 0 or used <= 0:
+            return None
+        return {"type": "usage", "used": used, "window": window}
+
+    # 建连先推一次当前值（含 resume 场景：锚点从持久化恢复，直接有真实量）
+    _usage_init = _usage_payload()
+    if _usage_init:
+        await ws.send_json(_usage_init)
+
     system_prompt = _build_system_prompt()
 
     # 工具 schema 不在此处定快照：MCP 工具是后台线程加载的，可能在连接建立
@@ -874,6 +893,10 @@ async def websocket_endpoint(ws: WebSocket):
         # (ContextManager 实例, (版本号, 长度))：带实例本身是为了 /clear 重建 ctx
         # 后必推一次，不靠 id() 复用与否来判定。
         last_summary_mark = None
+        # 上下文用量的推送指纹：消息条数 + usage 锚点 + 窗口。三者任一变化
+        # 才重算（发消息/工具结果追加、压缩重写、切模型缩放窗口），空转轮次
+        # 零估算成本；used 的计算沿 CLI 状态栏同一口径（锚点 + 增量估算）。
+        last_usage_mark: tuple | None = None
         # 已推给本连接的在途交互请求：id -> kind（"approval" / "question"）。
         # poll 不消费请求（同一会话的多个连接都要能看到弹窗，谁先点谁生效），
         # 靠这个集合去重；请求从 live_ids 消失后（其它连接点了 / 超时 / 被清理）
@@ -905,6 +928,20 @@ async def websocket_endpoint(ws: WebSocket):
                     "type": "summary",
                     "content": ctx.get_session_summary(),
                 })
+            # 上下文用量同步：与摘要同款「先比指纹再取值」的推送节奏。
+            # used 的计算可能要遍历锚点后的新增消息，指纹不变时零成本。
+            try:
+                _window = int(agent._active_context_window())
+                _usage_mark = (len(agent.messages),
+                               int(getattr(agent, "_usage_anchor_tokens", 0) or 0),
+                               _window)
+            except Exception:
+                _usage_mark = None
+            if _usage_mark is not None and _usage_mark != last_usage_mark:
+                last_usage_mark = _usage_mark
+                _usage = _usage_payload()
+                if _usage:
+                    await ws.send_json(_usage)
             await asyncio.sleep(0.05)
 
     drain_task = asyncio.create_task(_drain_loop())
