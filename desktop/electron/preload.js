@@ -10,4 +10,6 @@ contextBridge.exposeInMainWorld('jify', {
   // 否则暗色主题下每次启动都会先闪一下纸色，原生下拉也停在白底。
   // 主进程没注册这个通道时（如冒烟壳）静默失败，不影响渲染层换主题。
   setTheme: (theme) => ipcRenderer.invoke('jify:theme', theme).catch(() => {}),
+  // 导出对话为 Markdown：主进程弹原生保存对话框并落盘，返回路径或 null（取消）
+  saveMarkdown: (filename, content) => ipcRenderer.invoke('jify:save-markdown', filename, content),
 })

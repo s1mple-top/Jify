@@ -106,6 +106,23 @@ ipcMain.handle('jify:theme', (_event, theme) => {
   return { ok: true, theme: name }
 })
 
+// 导出对话：原生保存对话框由主进程弹（渲染层拿不到原生对话框），
+// 文件名来自渲染层按会话标题生成，按不可信输入做最小净化。
+// 返回实际保存路径；用户取消返回 null。
+ipcMain.handle('jify:save-markdown', async (_event, filename, content) => {
+  const safe = String(filename || '')
+    .replace(/[/\\:*?"<>|]/g, '')
+    .trim()
+    .slice(0, 80) || 'conversation.md'
+  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    defaultPath: safe.endsWith('.md') ? safe : `${safe}.md`,
+    filters: [{ name: 'Markdown', extensions: ['md'] }],
+  })
+  if (canceled || !filePath) return null
+  fs.writeFileSync(filePath, String(content || ''), 'utf-8')
+  return filePath
+})
+
 ipcMain.handle('jify:bootstrap', async () => {
   if (!bootstrap) {
     bootstrap = startGateway({

@@ -13,6 +13,66 @@ import QuestionCard from './components/QuestionCard'
 
 const uid = () => Math.random().toString(36).slice(2, 10)
 
+/** 围栏长度随内容自适应：正文里出现 ``` 时升级为四个反引号，避免截断围栏 */
+function fencedBlock(body: string, lang = ''): string {
+  const fence = body.includes('```') ? '````' : '```'
+  return `${fence}${lang}\n${body}\n${fence}`
+}
+
+/** 工具结果超长截断（与屏幕上的裁剪同理，导出文件不该被单个结果撑爆） */
+function clipToolResult(text: string, t: (k: string, v?: Record<string, string | number>) => string): string {
+  return text.length > 2000 ? `${text.slice(0, 2000)}\n${t('export.truncated', { n: text.length })}` : text
+}
+
+/** 把对话流组装成 Markdown，按屏幕语义结构化：用户/Jify 分节，思考收进可
+ *  折叠 details（阅读器里默认收起，与界面行为一致），工具调用带参数与结果，
+ *  diff 标 diff 语言围栏，系统回执不导出（界面反馈，非对话内容）。 */
+function buildMarkdown(
+  turns: Turn[],
+  meta: { title: string; model: string; t: (k: string, v?: Record<string, string | number>) => string },
+): string {
+  const { t } = meta
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const now = new Date()
+  const when = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`
+  const lines: string[] = [`# ${meta.title || t('app.sessionUntitled')}`, '', `> ${meta.model} · ${when}`, '']
+  for (const turn of turns) {
+    if (turn.role === 'user') {
+      const text = turn.parts.map((p) => ('text' in p ? p.text : '')).join('').trim()
+      if (!text) continue
+      lines.push(`## ${t('export.user')}`, '', text, '')
+    } else if (turn.role === 'assistant') {
+      lines.push('## Jify', '')
+      for (const part of turn.parts) {
+        if (part.kind === 'text') {
+          if (part.text.trim()) lines.push(part.text.trim(), '')
+        } else if (part.kind === 'thinking') {
+          if (part.text.trim()) {
+            lines.push(
+              `<details><summary>${t('export.thinking')} · ${t('thinking.chars', { n: part.text.length })}</summary>`,
+              '',
+              part.text.trim(),
+              '',
+              '</details>',
+              '',
+            )
+          }
+        } else if (part.kind === 'tool') {
+          const suffix = part.status === 'error' ? ` · ${t('tool.error')}` : ''
+          lines.push(`**${t('export.tool')}：\`${part.name}\`${suffix}**`, '')
+          if (part.args) lines.push(fencedBlock(part.args), '')
+          if (part.result) lines.push(fencedBlock(clipToolResult(part.result, t)), '')
+        } else if (part.kind === 'diff') {
+          if (part.text.trim()) lines.push(fencedBlock(part.text, 'diff'), '')
+        } else if (part.kind === 'note') {
+          lines.push(`> ${part.text}`, '')
+        }
+      }
+    }
+  }
+  return lines.join('\n')
+}
+
 /** 国内模型中无法关闭思考的型号：桌面端「关闭」档位不提供。
  *  GLM-5.3 起思考强制开启（实测传 disabled 仍可能输出 thinking）；其余国内厂商实测可关。 */
 const cannotDisableThinking = (name: string) => {
@@ -831,6 +891,24 @@ export default function App() {
     [writeTurns],
   )
 
+  /** 导出当前对话为 Markdown：主进程弹原生保存对话框并落盘。
+   *  取消（返回 null）保持安静——用户自己关的，不需要回执。 */
+  const exportMarkdown = useCallback(async () => {
+    const list = turnsRef.current
+    if (!list.length) return
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const now = new Date()
+    const when = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`
+    const base = (title || t('app.sessionUntitled')).replace(/[/\\:*?"<>|\n]/g, ' ').trim().slice(0, 40) || 'conversation'
+    const content = buildMarkdown(list, { title, model, t })
+    try {
+      const saved = (await window.jify?.saveMarkdown?.(`${base}-${when}.md`, content)) ?? null
+      if (saved) showNotice(t('export.done', { path: saved }))
+    } catch (err) {
+      showNotice(t('export.failed', { err: err instanceof Error ? err.message : String(err) }), true)
+    }
+  }, [model, showNotice, t, title])
+
   /** 真正发一轮提问给模型 */
   const sendToModel = useCallback(
     (content: string) => {
@@ -1246,6 +1324,11 @@ export default function App() {
             )}
           </div>
           <div className="topbar-right">
+            {turns.length > 0 && (
+              <button className="export-btn" onClick={exportMarkdown} title={t('export.name')} disabled={busy}>
+                {t('export.label')}
+              </button>
+            )}
             <select
               className="theme-select"
               value={theme}

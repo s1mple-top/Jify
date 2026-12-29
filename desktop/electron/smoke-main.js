@@ -138,7 +138,7 @@ async function main() {
       brandNote: pick('.brand-note'),
       brandNoteText: document.querySelector('.brand-note')?.textContent || '',
       sessionItem: pick('.session-title') || pick('.new-chat'),
-      stream: pick('.stream-inner'),
+      stream: pick('.stream-inner') || pick('.composer'),
       composer: pick('.composer'),
       emptyLine: pick('.empty-line'),
       sessionCount: document.querySelectorAll('.session').length,
