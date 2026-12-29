@@ -833,6 +833,52 @@ button {
   flex: 1 1 0;
 }
 
+/* 回到底部按钮：锚在对话流与后续块之间、高度 0，按钮绝对定位上浮，
+   永远贴着输入框上沿（输入框长高也不遮挡）。列宽与 stream-inner 对齐，
+   按钮落在内容列右缘。 */
+.jump-anchor {
+  position: relative;
+  height: 0;
+  max-width: 764px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.jump-btn {
+  position: absolute;
+  right: 0;
+  top: -46px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--paper-raised);
+  border: 1px solid var(--rule);
+  box-shadow: 0 8px 20px -18px var(--shadow-menu);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: rise-in var(--dur-fast) var(--ease-soft);
+  transition: border-color var(--dur-fast) var(--ease-soft),
+    box-shadow var(--dur-fast) var(--ease-soft), transform var(--dur-fast) var(--ease-soft);
+}
+
+.jump-btn:hover {
+  border-color: var(--rule-strong);
+  box-shadow: 0 10px 24px -16px var(--shadow-menu);
+}
+
+.jump-btn:active {
+  transform: translateY(1px) scale(0.96);
+}
+
+.jump-caret {
+  width: 8px;
+  height: 8px;
+  border-right: 1.5px solid var(--indigo);
+  border-bottom: 1.5px solid var(--indigo);
+  transform: translateY(-1.5px) rotate(45deg);
+}
+
 .stream-inner {
   max-width: 764px;
   margin: 0 auto;

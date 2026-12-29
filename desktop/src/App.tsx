@@ -308,6 +308,29 @@ export default function App() {
     el.scrollTop = followTarget(el)
   }, [followTarget])
 
+  // 「回到底部」按钮的显隐：未跟随（用户已上滑）且离跟随目标 80px 以上。
+  // setState 同值时 React 会跳过重渲染，滚动事件里高频调用没有成本。
+  const [showJump, setShowJump] = useState(false)
+  const syncJump = useCallback((el: HTMLDivElement) => {
+    setShowJump(followTarget(el) - el.scrollTop > 80)
+  }, [followTarget])
+
+  /** 点「回到底部」：流式中目标随时在动，平滑滚动永远追不上，直接落位并
+   *  重挂跟随（与 rAF 循环同一节奏）；空闲时内容静止，平滑滑过去，
+   *  到位那一刻 scroll 处理器的 EPS 分支会自然恢复跟随。 */
+  const jumpToBottom = useCallback(() => {
+    const el = streamRef.current
+    if (!el) return
+    if (busy) {
+      pinnedRef.current = true
+      pinToAnswerHead(el)
+      lastSetRef.current = el.scrollTop
+    } else {
+      el.scrollTo({ top: followTarget(el), behavior: 'smooth' })
+    }
+    setShowJump(false)
+  }, [busy, followTarget, pinToAnswerHead])
+
   useEffect(() => {
     const el = streamRef.current
     if (!el) return
@@ -318,15 +341,17 @@ export default function App() {
       if (Math.abs(el.scrollTop - followTarget(el)) <= FOLLOW_RESTORE_EPS) {
         pinnedRef.current = true
         lastSetRef.current = el.scrollTop
+        syncJump(el)
         return
       }
       if (Math.abs(el.scrollTop - lastSetRef.current) > 6) pinnedRef.current = false
+      syncJump(el)
     }
     el.addEventListener('scroll', onScroll, { passive: true })
     return () => {
       el.removeEventListener('scroll', onScroll)
     }
-  }, [boot, followTarget, FOLLOW_RESTORE_EPS])
+  }, [boot, followTarget, FOLLOW_RESTORE_EPS, syncJump])
 
   // 流式期间逐帧跟随：文本几十毫秒一批到达，靠 React 渲染时机去定位会漏帧，
   // 每帧同步一次位置最稳（一帧几次布局读取，可忽略）。
@@ -338,12 +363,15 @@ export default function App() {
       if (pinnedRef.current) {
         pinToAnswerHead(el)
         lastSetRef.current = el.scrollTop
+      } else {
+        // 失跟状态下内容仍在生长，目标被推远——用户没滚动也要让按钮亮出来
+        syncJump(el)
       }
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
-  }, [busy, boot, pinToAnswerHead])
+  }, [busy, boot, pinToAnswerHead, syncJump])
 
   // 非流式的内容变化（发送瞬间、审批面板收起、历史回填）也定位一次
   useLayoutEffect(() => {
@@ -1297,6 +1325,16 @@ export default function App() {
             </div>
           )}
         </div>
+
+        {/* 回到底部：失跟且离目标 80px+ 时浮在内容列右缘。审批/提问卡在场时
+            避让（位置重叠），连接态由 syncJump 维护 */}
+        {showJump && approvals.length === 0 && questions.length === 0 && (
+          <div className="jump-anchor">
+            <button className="jump-btn" onClick={jumpToBottom} title={t('jump.bottom')} aria-label={t('jump.bottom')}>
+              <span className="jump-caret" aria-hidden />
+            </button>
+          </div>
+        )}
 
         {/* 空态问候：和输入框相邻，随配重一起居中 */}
         {turns.length === 0 && (

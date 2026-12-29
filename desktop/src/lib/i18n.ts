@@ -59,6 +59,7 @@ const zh: Dict = {
 
   'empty.line': '今日好，我们要构建什么',
   'empty.hint': '本地内核已就绪，工具调用要你签字。',
+  'jump.bottom': '回到最新',
 
   'tool.running': '执行中',
   'tool.ok': '完成',
@@ -163,6 +164,7 @@ const en: Dict = {
 
   'empty.line': 'Good day — what shall we build?',
   'empty.hint': 'The local engine is ready. Tool calls wait for your sign-off.',
+  'jump.bottom': 'Back to latest',
 
   'tool.running': 'running',
   'tool.ok': 'done',
@@ -267,6 +269,7 @@ const ja: Dict = {
 
   'empty.line': 'こんにちは、今日は何を作りましょうか',
   'empty.hint': 'ローカルエンジンの準備ができました。ツール実行には承認が必要です。',
+  'jump.bottom': '最新へ移動',
 
   'tool.running': '実行中',
   'tool.ok': '完了',
@@ -371,6 +374,7 @@ const ko: Dict = {
 
   'empty.line': '안녕하세요, 오늘은 무엇을 만들까요?',
   'empty.hint': '로컬 엔진이 준비되었습니다. 도구 실행에는 승인이 필요합니다.',
+  'jump.bottom': '최신으로 이동',
 
   'tool.running': '실행 중',
   'tool.ok': '완료',
@@ -475,6 +479,7 @@ const ru: Dict = {
 
   'empty.line': 'Добрый день! Что мы будем создавать?',
   'empty.hint': 'Локальное ядро готово. Вызовы инструментов ждут вашего подтверждения.',
+  'jump.bottom': 'К последнему сообщению',
 
   'tool.running': 'выполняется',
   'tool.ok': 'готово',
