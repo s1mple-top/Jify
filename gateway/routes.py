@@ -4,9 +4,12 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shutil
 import time
 import uuid
 import threading
+from urllib.parse import unquote
 from pathlib import Path
 from typing import Optional, Dict, Any
 from dataclasses import dataclass, field
@@ -221,6 +224,50 @@ def _flush_evicted(evicted: list) -> None:
             logger.debug("evict team release failed: %s", s.session_id, exc_info=True)
 
 
+_uploads_sweep_ts = 0.0
+
+
+def _sweep_uploads(now: float) -> None:
+    """孤儿附件目录清理（内部节流：一天最多跑一次）。
+
+    孤儿 = 目录名既不是存活会话、DB 里也没有该会话。判据用「内存 + DB 双查」
+    而不是纯 mtime：可恢复的历史会话附件必须留着——resume 后 agent 仍可能
+    重读。目录内取最新 mtime（目录自身 mtime 不随子文件写入冒泡），7 天没动
+    才删，给「上传了还没发出去」的在途附件留足窗口。
+    """
+    global _uploads_sweep_ts
+    if now - _uploads_sweep_ts < 86400:
+        return
+    _uploads_sweep_ts = now
+    try:
+        if not os.path.isdir(UPLOAD_ROOT):
+            return
+        with _sessions_lock:
+            live = set(_sessions.keys())
+        try:
+            from storage.db import get_db
+            known = {str(r.get("id") or "") for r in get_db().list_sessions(limit=100000)}
+        except Exception:
+            known = set()
+        cutoff = now - 7 * 86400
+        for name in os.listdir(UPLOAD_ROOT):
+            folder = os.path.join(UPLOAD_ROOT, name)
+            if name in live or name in known:
+                continue
+            try:
+                if not os.path.isdir(folder):
+                    continue
+                mtimes = [os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder)]
+                if not mtimes or max(mtimes) >= cutoff:
+                    continue
+            except OSError:
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+            logger.debug("uploads sweep removed: %s", name)
+    except Exception:
+        logger.debug("uploads sweep failed", exc_info=True)
+
+
 def _start_sweeper() -> None:
     """启动后台回收线程（懒启动，仅 gateway 进程内会触发）。让空闲 TTL 不依赖新会话创建。"""
     global _sweeper_started
@@ -236,6 +283,7 @@ def _start_sweeper() -> None:
                 with _sessions_lock:
                     evicted = _sweep_sessions_locked()
                 _flush_evicted(evicted)
+                _sweep_uploads(time.time())
             except Exception:
                 logger.debug("session sweep failed", exc_info=True)
 
@@ -756,6 +804,52 @@ async def api_create_session(token: str = Query(...)):
     return {"id": session.session_id, "title": session.title or "新会话"}
 
 
+# 附件落盘根：~/.jify/uploads/<session_id>/（会话隔离，删会话整目录回收）。
+# 网页图、截图这类附件本地没有实际文件，到手只是内存字节——必须先落盘
+# 成文件才有路径给 agent 读；有原路径的拖拽附件直接引用原地，不走这里。
+UPLOAD_ROOT = os.path.expanduser("~/.jify/uploads")
+_UPLOAD_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _write_upload(target: str, raw: bytes) -> None:
+    with open(target, "wb") as f:
+        f.write(raw)
+
+
+@app.post("/api/upload")
+async def api_upload(request: Request, token: str = Query(...)):
+    """前端拖拽 / 粘贴 / 选择器送来的文件，存进本会话工作目录并返回绝对路径。
+
+    文件名与 session id 都来自请求头，按不可信输入处理：文件名剥掉路径成分
+    与不可打印字符再截长，session id 只允许字母数字下划线连字符（拼路径前
+    校验），不接受任何「存到指定位置」的指示——目录名永远由服务端自己拼。
+    """
+    user_id = _validate_token(token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="未授权：无效或过期的 token")
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="空文件")
+    if len(raw) > _UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过大小上限（50 MB）")
+    sid = (request.headers.get("x-session-id") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+        raise HTTPException(status_code=400, detail="无效会话 id")
+    name = os.path.basename(unquote(request.headers.get("x-filename") or "file").replace("\\", "/")).strip()
+    name = "".join(ch for ch in name if ch.isprintable() and ch not in '/\\:*?"<>|')[:80] or "file"
+    folder = os.path.join(UPLOAD_ROOT, sid)
+    os.makedirs(folder, exist_ok=True)
+    # 同名冲突递增序号，不覆盖既有文件（历史附件路径因此始终有效）
+    stem, ext = os.path.splitext(name)
+    target = os.path.join(folder, name)
+    n = 1
+    while os.path.exists(target):
+        target = os.path.join(folder, f"{stem}-{n}{ext}")
+        n += 1
+    await asyncio.to_thread(_write_upload, target, raw)
+    return {"ok": True, "path": target, "name": os.path.basename(target), "size": len(raw)}
+
+
 @app.delete("/api/sessions/{session_id}")
 async def api_delete_session(session_id: str, token: str = Query(...)):
     user_id = _validate_token(token)
@@ -799,6 +893,13 @@ async def api_delete_session(session_id: str, token: str = Query(...)):
     except Exception:
         logger.warning("delete-session db removal failed: %s", session_id, exc_info=True)
         raise HTTPException(status_code=500, detail="删除会话失败")
+    # 附件目录随会话一起删：附件的语义就是「属于这段对话」，会话删了引用即断，
+    # 留着的只是磁盘垃圾。失败不阻塞删除流程（目录可能本来就没有）
+    try:
+        shutil.rmtree(os.path.join(UPLOAD_ROOT, session_id), ignore_errors=True)
+    except Exception:
+        logger.debug("delete-session uploads cleanup failed: %s", session_id, exc_info=True)
+
     # 同步清历史流：stream 表是 append-only 的原文存档，session_search 靠它检索。
     # 不清会留下「删除后仍能搜到原文」的残留——用户点删除就是要彻底扔掉，
     # 压缩路径的「只标记不删除」语义在这里不适用。
@@ -978,12 +1079,35 @@ async def websocket_endpoint(ws: WebSocket):
                     continue
 
                 user_message = data.get("content", "").strip()
-                if not user_message:
+                raw_attachments = data.get("attachments") or []
+                if not user_message and not raw_attachments:
                     continue
 
-                # 首次消息时生成会话标题
+                # 首次消息时生成会话标题（取用户原话，不含下面拼的附件清单）
                 if not session.title:
-                    session.title = user_message[:20]
+                    session.title = (user_message or raw_attachments[0].get("name", ""))[:20]
+
+                # 附件路径两种来源：拖拽文件直接引用用户本机的原路径（与手打路径
+                # 同一能力，不做目录限制），粘贴/无路径拖拽经 /api/upload 落进会话
+                # 目录。校验统一为「必须是已存在的普通文件」——不存在的路径进
+                # 上下文只会让模型一次白跑。消息里只拼名称与路径，内容不内联：
+                # 让 agent 按需用 read_file 读，用户消息与历史保持紧凑。
+                if raw_attachments:
+                    kept = []
+                    for a in raw_attachments:
+                        try:
+                            real = os.path.realpath(str(a.get("path", "")))
+                            if not real or not os.path.isfile(real):
+                                continue
+                            kept.append((str(a.get("name") or os.path.basename(real))[:80], real,
+                                         int(a.get("size") or 0)))
+                        except Exception:
+                            continue
+                    if kept:
+                        block = "\n".join(f"- {n}（{sz:,} 字节）：{p}" for n, p, sz in kept)
+                        user_message = f"{user_message}\n\n[附件]\n{block}" if user_message else f"[附件]\n{block}"
+                if not user_message:
+                    continue
                     await ws.send_json({"type": "session_title", "session_id": session.session_id, "title": session.title})
 
                 from tools.approval import clear_break

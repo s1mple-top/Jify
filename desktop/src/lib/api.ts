@@ -52,6 +52,8 @@ export type Part =
    *  ok：成功态回执（绿色），与 error 互斥。
    *  tag：提示的分类标记。conn = 连接状态，重连成功时原地改写这一条而不是再堆一条。 */
   | { kind: 'note'; text: string; error?: boolean; action?: 'reconnect'; ok?: boolean; tag?: 'conn' }
+  /** 用户消息附带的文件（发送时上传后的回显；历史回填不会产生该分片） */
+  | { kind: 'file'; name: string; size: number; path?: string }
   | { kind: 'diff'; text: string }
   | {
       kind: 'tool'
@@ -89,6 +91,13 @@ export interface HistoryMessage {
   thinking_blocks?: { type: string; thinking?: string; signature?: string; data?: string }[]
 }
 
+/** 一个已上传到会话工作目录的附件（/api/upload 的返回形态） */
+export interface Attachment {
+  name: string
+  size: number
+  path: string
+}
+
 /** gateway 的 REST 客户端。token 由 Electron 主进程经 preload 交给渲染进程。 */
 export class Api {
   constructor(
@@ -117,6 +126,23 @@ export class Api {
 
   listSkills() {
     return this.request<{ skills: { name: string; description: string }[] }>('/api/skills')
+  }
+
+  /** 附件上传：原始字节体 + 会话 id / 文件名走请求头。返回落盘后的绝对路径。 */
+  async upload(sessionId: string, filename: string, body: ArrayBuffer): Promise<Attachment> {
+    const res = await fetch(`${this.baseUrl}/api/upload?token=${this.token}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Session-Id': sessionId,
+        // 文件名带中文/空格：头部只放 ASCII，名称做百分号编码，服务端 unquote
+        'X-Filename': encodeURIComponent(filename),
+      },
+      body,
+    })
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
+    const data = (await res.json()) as { ok: boolean; path: string; name: string; size: number }
+    return { name: data.name, size: data.size, path: data.path }
   }
 
   /** 读当前配置（含模型列表）。桌面端进入界面前先建了 WS，但 session_ready 还没回，

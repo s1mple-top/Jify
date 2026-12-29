@@ -3,6 +3,7 @@ import type { Part, Turn } from '../lib/api'
 import { renderMarkdown } from '../lib/markdown'
 import { useI18n } from '../lib/i18nContext'
 import DiffPart from './DiffPart'
+import { fmtSize } from './Composer'
 
 function copyFromButton(btn: HTMLElement, copied: string, normal: string) {
   const block = btn.closest('.code-block')
@@ -134,9 +135,23 @@ function TurnView({
 
   if (turn.role === 'user') {
     const text = turn.parts.map((p) => ('text' in p ? p.text : '')).join('')
+    const files = turn.parts.filter((p): p is Extract<Part, { kind: 'file' }> => p.kind === 'file')
     return (
       <div className="turn turn-user">
-        <div className="ask">{text}</div>
+        <div className="ask">
+          {text}
+          {files.length > 0 && (
+            <div className="ask-files">
+              {files.map((f, i) => (
+                <span key={f.path || i} className="ask-file" title={f.path}>
+                  <span className="ask-file-glyph" aria-hidden />
+                  {f.name}
+                  <span className="ask-file-size">{fmtSize(f.size)}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     )
   }

@@ -1,23 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { matchCommands, type SlashCommand } from '../lib/commands'
 import { useI18n } from '../lib/i18nContext'
+import type { Attachment } from '../lib/api'
 
 interface Props {
   busy: boolean
   /** 是否正在跑（含后端上报的压缩阶段），决定提示行显隐 */
   running: boolean
   status: string
+  /** 待发送附件（已上传落盘，路径随发送带给网关） */
+  attachments: Attachment[]
+  onAddFiles: (files: File[]) => void
+  onRemoveAttachment: (path: string) => void
   onSend: (text: string) => void
   onInterrupt: () => void
 }
 
-export default function Composer({ busy, running, status, onSend, onInterrupt }: Props) {
+/** 字节数换算：附件 chips 与用户气泡共用 */
+export function fmtSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
+export default function Composer({
+  busy,
+  running,
+  status,
+  attachments,
+  onAddFiles,
+  onRemoveAttachment,
+  onSend,
+  onInterrupt,
+}: Props) {
   const { t } = useI18n()
   const [text, setText] = useState('')
   const [active, setActive] = useState(0)
   // Esc 关掉列表后，在文本再次变化前不再弹出（否则一按 Esc 又立刻弹回来）
   const [dismissed, setDismissed] = useState(false)
   const areaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileRef = useRef<HTMLInputElement | null>(null)
 
   const matches = useMemo(() => (dismissed ? [] : matchCommands(text)), [text, dismissed])
   const open = matches.length > 0
@@ -44,7 +66,8 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
 
   const submit = () => {
     const value = text.trim()
-    if (!value || busy) return
+    // 正文与附件都为空才拦：只有附件也合法（网关允许空 content + attachments）
+    if ((!value && attachments.length === 0) || busy) return
     onSend(value)
     setText('')
     setDismissed(false)
@@ -92,6 +115,23 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
       )}
 
       <div className="composer">
+        {attachments.length > 0 && (
+          <div className="attach-row">
+            {attachments.map((f) => (
+              <span key={f.path} className="attach-chip" title={f.path}>
+                <span className="attach-name">{f.name}</span>
+                <span className="attach-size">{fmtSize(f.size)}</span>
+                <button
+                  className="attach-del"
+                  aria-label={t('attach.remove', { name: f.name })}
+                  onClick={() => onRemoveAttachment(f.path)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <textarea
           ref={areaRef}
           className="composer-input"
@@ -102,6 +142,14 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
             setText(e.target.value)
             setDismissed(false)
             setActive(0)
+          }}
+          onPaste={(e) => {
+            // 剪贴板里是文件（截图粘贴、Finder 复制）时按附件处理，不进正文
+            const files = [...e.clipboardData.files]
+            if (files.length) {
+              e.preventDefault()
+              onAddFiles(files)
+            }
           }}
           onKeyDown={(e) => {
             if (open) {
@@ -136,6 +184,28 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
           }}
         />
         <div className="composer-bar">
+          <div className="composer-side">
+            <input
+              ref={fileRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const files = [...(e.target.files ?? [])]
+                if (files.length) onAddFiles(files)
+                // 同名文件再选一次也要触发 onChange：清掉 value
+                e.target.value = ''
+              }}
+            />
+            <button
+              className="btn-attach"
+              onClick={() => fileRef.current?.click()}
+              title={t('attach.name')}
+              aria-label={t('attach.name')}
+            >
+              ＋
+            </button>
+          </div>
           <div className="composer-actions">
             {/* key 互异：忙碌切换时按钮重挂，配 CSS 入场动画交叉淡换 */}
             {busy ? (
@@ -147,7 +217,7 @@ export default function Composer({ busy, running, status, onSend, onInterrupt }:
                 key="send"
                 className="btn btn-send"
                 onClick={submit}
-                disabled={!text.trim()}
+                disabled={!text.trim() && attachments.length === 0}
               >
                 {t('composer.send')}
               </button>

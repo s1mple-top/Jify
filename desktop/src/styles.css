@@ -1704,8 +1704,152 @@ button {
   margin-top: 6px;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 10px;
+}
+
+/* 左侧附件入口：小方块 ＋ 号，与右侧发送按钮对角呼应 */
+.composer-side {
+  display: flex;
+  align-items: center;
+}
+
+.btn-attach {
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  color: var(--ink-soft);
+  font-size: 14px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color var(--dur-fast) var(--ease-soft),
+    color var(--dur-fast) var(--ease-soft), background-color var(--dur-fast) var(--ease-soft);
+}
+
+.btn-attach:hover {
+  border-color: var(--rule-strong);
+  color: var(--ink);
+  background: var(--paper-raised);
+}
+
+.btn-attach:active {
+  transform: translateY(1px) scale(0.96);
+}
+
+/* 附件 chips：输入框上方一排窄条，名称可截断、大小淡字、× 移除 */
+.attach-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 6px 3px 9px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--paper-sunk);
+  animation: rise-in var(--dur-fast) var(--ease-soft);
+}
+
+.attach-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.attach-size {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-faint);
+  flex-shrink: 0;
+}
+
+.attach-del {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  border-radius: 4px;
+  color: var(--ink-faint);
+  font-size: 13px;
+  text-align: center;
+  transition: background var(--dur-fast) var(--ease-soft), color var(--dur-fast) var(--ease-soft);
+}
+
+.attach-del:hover {
+  background: var(--seal-wash);
+  color: var(--seal);
+}
+
+/* 拖拽悬停：输入卡亮靛蓝描边，指出落点 */
+.main.is-drag .composer {
+  border-color: var(--indigo-focus);
+  box-shadow: 0 0 0 3px var(--indigo-wash);
+}
+
+/* 用户气泡里的附件回显：窄条 + 折角小标 */
+.ask-files {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ask-file {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  background: var(--paper-raised);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ask-file-glyph {
+  flex-shrink: 0;
+  width: 7px;
+  height: 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 1px;
+  position: relative;
+  align-self: center;
+}
+
+/* 折角：右上角一个小三角，示意「文件」 */
+.ask-file-glyph::after {
+  content: '';
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 4px;
+  height: 4px;
+  background: var(--paper-raised);
+  border-left: 1px solid var(--rule-strong);
+  border-bottom: 1px solid var(--rule-strong);
+}
+
+.ask-file-size {
+  color: var(--ink-faint);
+  flex-shrink: 0;
 }
 
 /* 输出中的提示行：固定高度，避免出现/消失时输入框上下跳 */

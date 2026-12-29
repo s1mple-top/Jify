@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
-import { Api, type ApprovalRequest, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn, type UserQuestion } from './lib/api'
+import { Api, type ApprovalRequest, type Attachment, type Part, type SessionMeta, type TeamWorker, type TodoItem, type Turn, type UserQuestion } from './lib/api'
 import { PROMPT_COMMANDS, SLASH_COMMANDS } from './lib/commands'
 import { detectLang, saveLang, translate, LANGS, type Lang } from './lib/i18n'
 import { detectTheme, saveTheme, THEMES, type Theme } from './lib/theme'
@@ -123,6 +123,12 @@ export default function App() {
   const [summary, setSummary] = useState('')
   // 上下文用量：{used, window}，token 口径，与 CLI 状态栏同一数据源
   const [usage, setUsage] = useState<{ used: number; window: number } | null>(null)
+
+  // 待发送附件：添加时立即上传到会话工作目录（chips 上挂的是已落盘的路径），
+  // 发送后清空；切会话/断开时也清（路径属于原会话目录，跨会话发送会被
+  // 网关的目录校验丢弃，留着只会让用户以为还能用）
+  const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [dragOver, setDragOver] = useState(false)
   // team worker 实时状态：worker_id -> info。clear 事件按 id 或整体清空。
   const [workers, setWorkers] = useState<Record<string, TeamWorker>>({})
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
@@ -160,8 +166,9 @@ export default function App() {
   // 后者不能再让用户点一次，直接给重启兜底提示
   const retryingRef = useRef(false)
   // 无会话（或连接未就绪）时用户发出的第一条消息：等连接建立后补投，
-  // 否则这条输入只能丢掉，用户会以为发送失败了
-  const pendingChatRef = useRef<string | null>(null)
+  // 否则这条输入只能丢掉，用户会以为发送失败了。存完整载荷（含附件清单），
+  // 断线排队的那条不能把附件悄悄丢掉
+  const pendingChatRef = useRef<{ content: string; attachments?: { name: string; path: string; size: number }[] } | null>(null)
   const streamRef = useRef<HTMLDivElement | null>(null)
   // 是否由程序接管滚动：用户一动就置 false，下次发送重新接管
   const pinnedRef = useRef(true)
@@ -694,7 +701,7 @@ export default function App() {
         const queued = pendingChatRef.current
         if (queued !== null) {
           pendingChatRef.current = null
-          ws.send(JSON.stringify({ type: 'chat', content: queued }))
+          ws.send(JSON.stringify({ type: 'chat', content: queued.content, attachments: queued.attachments }))
         }
         if (!sid) return
         // 切回历史会话：把已落库的对话铺回屏幕
@@ -807,6 +814,7 @@ export default function App() {
     setBusy(false)
     setSummary('')
     setUsage(null)
+    setAttachments([])
     setWorkers({})
     setPhase('idle')
     setStatus({ key: 'status.idle' })
@@ -909,6 +917,51 @@ export default function App() {
     }
   }, [model, showNotice, t, title])
 
+  /** 附件入口两条路：拿得到原路径（拖拽）直接引用零拷贝；拿不到的
+   *  （粘贴的网页图/截图，本地没有实际文件）落盘成文件才有路径可读。 */
+  const addFiles = useCallback(
+    async (files: File[]) => {
+      const sid = activeSidRef.current
+      const api = apiRef.current
+      const pathOf = (file: File) => {
+        try {
+          return window.jify?.getPathForFile?.(file) || ''
+        } catch {
+          return ''
+        }
+      }
+      for (const file of files) {
+        const origin = pathOf(file)
+        if (origin) {
+          setAttachments((prev) => [...prev, { name: file.name, size: file.size, path: origin }])
+          continue
+        }
+        if (!sid || !api) {
+          showNotice(t('attach.noSession'), true)
+          return
+        }
+        if (file.size > 50 * 1024 * 1024) {
+          showNotice(t('attach.tooLarge', { name: file.name }), true)
+          continue
+        }
+        try {
+          const saved = await api.upload(sid, file.name, await file.arrayBuffer())
+          setAttachments((prev) => [...prev, saved])
+        } catch (err) {
+          showNotice(
+            t('attach.failed', { name: file.name, err: err instanceof Error ? err.message : String(err) }),
+            true,
+          )
+        }
+      }
+    },
+    [showNotice, t],
+  )
+
+  const removeAttachment = useCallback((path: string) => {
+    setAttachments((prev) => prev.filter((f) => f.path !== path))
+  }, [])
+
   /** 真正发一轮提问给模型 */
   const sendToModel = useCallback(
     (content: string) => {
@@ -917,22 +970,41 @@ export default function App() {
       pinnedRef.current = true
       const sid = activeSidRef.current
       const ws = wsRef.current
+      const files = attachments
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'chat', content }))
+        ws.send(
+          JSON.stringify({
+            type: 'chat',
+            content,
+            attachments: files.length ? files.map((f) => ({ name: f.name, path: f.path, size: f.size })) : undefined,
+          }),
+        )
       } else {
         // 无会话（刚删/刚新建）或连接未就绪：先排队，连接一建立就投递。
         // 带 sid 是断线恢复，空则让后端新建会话。
-        pendingChatRef.current = content
+        pendingChatRef.current = {
+          content,
+          attachments: files.length ? files.map((f) => ({ name: f.name, path: f.path, size: f.size })) : undefined,
+        }
         connect(sid || undefined)
       }
       writeTurns(sid, (prev) => [
         ...prev,
-        { id: uid(), role: 'user', parts: [{ kind: 'text', text: content }] },
+        {
+          id: uid(),
+          role: 'user',
+          parts: [
+            { kind: 'text', text: content },
+            // 附件在气泡里以 chips 回显，不把路径灌进正文
+            ...files.map((f) => ({ kind: 'file' as const, name: f.name, size: f.size, path: f.path })),
+          ],
+        },
         { id: uid(), role: 'assistant', parts: [] },
       ])
       setRun(sid, { busy: true, status: { key: 'status.thinking' } })
+      if (files.length) setAttachments([])
     },
-    [busy, connect, setRun, writeTurns],
+    [attachments, busy, connect, setRun, writeTurns],
   )
 
   const respondApproval = (approved: boolean, breakLoop = false, allowAll = false) => {
@@ -1023,6 +1095,7 @@ export default function App() {
       setQuestions([])
       setSummary('')
       setUsage(null)
+      setAttachments([])
       setWorkers({})
       setTitle('')
       setModels([])
@@ -1299,7 +1372,27 @@ export default function App() {
         onOpen={openSession}
         onDelete={deleteSession}
       />
-      <main className="main" data-empty={turns.length === 0}>
+      <main
+        className={`main${dragOver ? ' is-drag' : ''}`}
+        data-empty={turns.length === 0}
+        onDragOver={(e) => {
+          // 只对文件拖拽亮高亮：拖选文本等其它类型不接管
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault()
+            setDragOver(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          // 子元素间移动会反复触发 dragleave，只有真正离开主栏才收高亮
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false)
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragOver(false)
+          const files = [...e.dataTransfer.files]
+          if (files.length) addFiles(files)
+        }}
+      >
         <header className="topbar">
           <div className="topbar-title">
             <span className="topbar-session">{title || t('app.sessionUntitled')}</span>
@@ -1452,6 +1545,9 @@ export default function App() {
           busy={busy}
           running={running}
           status={runLabel}
+          attachments={attachments}
+          onAddFiles={addFiles}
+          onRemoveAttachment={removeAttachment}
           onSend={send}
           onInterrupt={interrupt}
         />
