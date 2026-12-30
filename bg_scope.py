@@ -35,6 +35,20 @@ def bg_owner() -> str:
 
 
 @contextlib.contextmanager
+def owner_scope(owner: str):
+    """只标记归属者，不置 in_bg 作用域。
+
+    与前台的归属区分走同一条通道（exec 的完成事件按 owner 回注），
+    需要「多个前台会话各自收自己的事件」时用它，比如 gateway 按会话隔离。
+    """
+    t_owner = _owner.set(owner)
+    try:
+        yield
+    finally:
+        _owner.reset(t_owner)
+
+
+@contextlib.contextmanager
 def bg_scope(owner: str = ""):
     """进入后台对话作用域（随线程/上下文传播）。"""
     t_bg = _bg.set(True)

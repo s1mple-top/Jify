@@ -1641,9 +1641,13 @@ class AgentLoop:
         # copy_context 继承这个值（见 _dispatch_with_config）。
         from team import set_team_key, reset_team_key
         tkey = set_team_key(self.team_key) if self.team_key else None
+        # 本轮发起的所有 exec 归到本会话名下：转后台的完成事件按 owner 回注，
+        # 多会话并发时不会串台。工具线程由 copy_context 继承这个值。
+        from bg_scope import owner_scope
         try:
-            return self._run_impl(message_id, user_message, system_prompt,
-                                  console, tool_schemas, initial_messages)
+            with owner_scope(self._bg_owner):
+                return self._run_impl(message_id, user_message, system_prompt,
+                                      console, tool_schemas, initial_messages)
         finally:
             if tkey is not None:
                 reset_team_key(tkey)

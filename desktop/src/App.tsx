@@ -504,6 +504,12 @@ export default function App() {
             setTitle(msg.title)
             refreshSessions()
             break
+          case 'bg_wake':
+            // 服务端空闲唤醒（后台命令完成后自动起轮）：开一个新气泡，否则流式
+            // 内容会并进上一条回答里。本条只建空壳，正文随流式事件到达。
+            writeTurns(connSid, (prev) => [...prev, { id: uid(), role: 'assistant', parts: [] }])
+            setRun(connSid, { busy: true, status: { key: 'status.thinking' } })
+            break
           case 'text_chunk':
             // 提示行反映真实阶段：开始吐字即算输出中，不再一直显示思考中
             setRun(connSid, { busy: true, status: { key: 'status.outputting' } })

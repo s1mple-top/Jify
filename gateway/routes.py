@@ -143,6 +143,10 @@ class GatewaySession:
 
 _sessions: Dict[str, GatewaySession] = {}
 _sessions_lock = threading.Lock()
+# 正在由空闲唤醒起轮的会话：同一会话可能同时连着多个连接（多标签页），
+# 事件是进程内共享的，不设闸会让多个连续接到同一批事件、并发起两轮。
+_waking: set = set()
+_waking_lock = threading.Lock()
 
 # 内存会话回收参数（环境变量可覆盖，便于部署时按机器内存调整）
 # 单个会话常驻的资源不是上下文大小（实测 5 个会话 RSS 增量 < 1MB），而是
@@ -309,6 +313,8 @@ def _create_session(user_id: str, session_id: Optional[str] = None) -> GatewaySe
     if not session_id:
         # 新建会话：统一使用 DB 8-hex 会话 id（_ensure_session 幂等，失败降级 uuid）
         session_id = agent._ensure_session() or uuid.uuid4().hex[:8]
+    # 后台 exec 完成事件的归属：按会话 id 收口，多会话并发时完成后只唤醒发起者
+    agent._bg_owner = session_id
     # team 必须等会话 id 定下来再初始化：它就是隔离 worker 池的 key
     _ensure_team_initialized(agent, config, session_id)
     session = GatewaySession(
@@ -804,6 +810,14 @@ async def api_create_session(token: str = Query(...)):
     return {"id": session.session_id, "title": session.title or "新会话"}
 
 
+# 空闲唤醒轮的驱动输入：真实的事件内容由 agent 的注入点在迭代开头以
+# system-reminder 补上，这条只是让 run() 正常起轮的占位说明（不进用户气泡）。
+_BG_WAKE_PROMPT = (
+    "<system-reminder>后台任务完成事件已到达，事件详情见后续注入的通知。"
+    "请查看完成结果并继续推进此前转入后台的任务；若无后续工作，简要汇报结果即可。"
+    "这不是用户的新指令。</system-reminder>"
+)
+
 # 附件落盘根：~/.jify/uploads/<session_id>/（会话隔离，删会话整目录回收）。
 # 网页图、截图这类附件本地没有实际文件，到手只是内存字节——必须先落盘
 # 成文件才有路径给 agent 读；有原路径的拖拽附件直接引用原地，不走这里。
@@ -1065,6 +1079,85 @@ async def websocket_endpoint(ws: WebSocket):
         except Exception:
             pass  # 任务自身异常与本次操作无关，下面按 run_task 状态判断
 
+    async def _start_round(user_message: str) -> None:
+        """起一轮模型执行（用户消息与空闲唤醒共用同一个入口）。
+
+        调用方负责前置校验（忙闲、附件拼装）；这里只做与「这一轮」绑定的
+        公共动作：清中断标记、取工具集、建任务。
+        """
+        nonlocal run_task
+        from tools.approval import clear_break
+        # 显式传会话 id：此处 WS 处理端还没设置审批归属 contextvar，
+        # 不带参数会清掉「无归属」桶，本会话残留的中断标记反而留下。
+        clear_break(session.session_id)
+
+        # 每条 chat 消息实时取一次工具集：MCP 工具若在连接建立后才加载
+        # 完成，本轮即可用上，无需用户重连。单轮内 agent.run 用同一份
+        # 传入的列表，工具不会中途变化。
+        tool_schemas = build_tool_schemas()
+
+        async def _run(_msg=user_message, _schemas=tool_schemas):
+            nonlocal run_task
+            # 标注审批归属：asyncio.to_thread 会传播 contextvars，
+            # 工具线程里发起的审批因此带上本会话 id，只推给本连接
+            from tools.approval import set_approval_owner, reset_approval_owner
+            owner_token = set_approval_owner(session.session_id)
+            try:
+                result = await asyncio.to_thread(
+                    agent.run,
+                    message_id=str(uuid.uuid4()),
+                    user_message=_msg,
+                    system_prompt=system_prompt,
+                    console=console,
+                    tool_schemas=_schemas,
+                )
+                await console.drain_outgoing()
+                await ws.send_json({
+                    "type": "done",
+                    "content": result.get("final_response", "") if result else "",
+                })
+            except Exception as e:
+                await ws.send_json({"type": "error", "content": str(e)})
+            finally:
+                reset_approval_owner(owner_token)
+                with _waking_lock:
+                    _waking.discard(session.session_id)
+                await ws.send_json({"type": "status", "phase": "idle", "text": "就绪"})
+                run_task = None
+
+        run_task = asyncio.create_task(_run())
+
+    async def _bg_wake_loop() -> None:
+        """空闲唤醒：本会话的后台 exec 命令完成后自动起一轮续做。
+
+        没有它的话，完成事件只在下一轮 run() 迭代开头被注入（用户得再
+        发一条消息才看得到「后台已执行完毕」），与 CLI 的空闲唤醒不对称。
+        只在完全空闲（无在途轮次）时起轮，避免打断进行中的对话。
+        """
+        from tools.builtin.exec_tool import has_background_events
+        while not _drain_stop.is_set():
+            await asyncio.sleep(0.5)
+            try:
+                if run_task is not None and not run_task.done():
+                    continue
+                if not has_background_events(session.session_id):
+                    continue
+                # 同一会话多连接共用一批事件：抢占式认领，避免并发起两轮
+                with _waking_lock:
+                    if session.session_id in _waking:
+                        continue
+                    _waking.add(session.session_id)
+                # 先告诉前端「这一轮不是用户发的」：前端要开一个新气泡，
+                # 否则流式内容会并进上一条回答里
+                await ws.send_json({"type": "bg_wake"})
+                await _start_round(_BG_WAKE_PROMPT)
+            except Exception:
+                logger.debug("bg wake loop failed: %s", session.session_id, exc_info=True)
+                with _waking_lock:
+                    _waking.discard(session.session_id)
+
+    bg_wake_task = asyncio.create_task(_bg_wake_loop())
+
     try:
         while True:
             data = await ws.receive_json()
@@ -1119,44 +1212,7 @@ async def websocket_endpoint(ws: WebSocket):
                     continue
                     await ws.send_json({"type": "session_title", "session_id": session.session_id, "title": session.title})
 
-                from tools.approval import clear_break
-                # 显式传会话 id：此处 WS 处理端还没设置审批归属 contextvar，
-                # 不带参数会清掉「无归属」桶，本会话残留的中断标记反而留下。
-                clear_break(session.session_id)
-
-                # 每条 chat 消息实时取一次工具集：MCP 工具若在连接建立后才加载
-                # 完成，本轮即可用上，无需用户重连。单轮内 agent.run 用同一份
-                # 传入的列表，工具不会中途变化。
-                tool_schemas = build_tool_schemas()
-
-                async def _run(_msg=user_message, _schemas=tool_schemas):
-                    nonlocal run_task
-                    # 标注审批归属：asyncio.to_thread 会传播 contextvars，
-                    # 工具线程里发起的审批因此带上本会话 id，只推给本连接
-                    from tools.approval import set_approval_owner, reset_approval_owner
-                    owner_token = set_approval_owner(session.session_id)
-                    try:
-                        result = await asyncio.to_thread(
-                            agent.run,
-                            message_id=str(uuid.uuid4()),
-                            user_message=_msg,
-                            system_prompt=system_prompt,
-                            console=console,
-                            tool_schemas=_schemas,
-                        )
-                        await console.drain_outgoing()
-                        await ws.send_json({
-                            "type": "done",
-                            "content": result.get("final_response", "") if result else "",
-                        })
-                    except Exception as e:
-                        await ws.send_json({"type": "error", "content": str(e)})
-                    finally:
-                        reset_approval_owner(owner_token)
-                        await ws.send_json({"type": "status", "phase": "idle", "text": "就绪"})
-                        run_task = None
-
-                run_task = asyncio.create_task(_run())
+                await _start_round(user_message)
 
             elif msg_type == "approval_response":
                 aid = data.get("id", "")
@@ -1237,6 +1293,8 @@ async def websocket_endpoint(ws: WebSocket):
         _drain_stop.set()
         if drain_task and not drain_task.done():
             drain_task.cancel()
+        if bg_wake_task and not bg_wake_task.done():
+            bg_wake_task.cancel()
         if run_task and not run_task.done():
             run_task.cancel()
         # 解除活跃标记：active 为 True 的会话不参与回收，不清就会永远驻留内存。

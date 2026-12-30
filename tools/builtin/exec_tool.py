@@ -165,6 +165,18 @@ def drain_background_events(owner: Optional[str] = None) -> list:
         return mine
 
 
+def has_background_events(owner: Optional[str] = None) -> bool:
+    """是否还有待消费的后台完成事件（只查询，不取走）。
+
+    供空闲唤醒判断用：drain / consume 会取走事件，而唤醒判断需要
+    可反复调用的窥视，取走留给注入点。owner 给定只查该归属者。
+    """
+    with _live_lock:
+        if owner is None:
+            return bool(_bg_events)
+        return any(e.get("owner", "") == owner for e in _bg_events)
+
+
 def background_snapshot() -> list:
     """当前在跑的后台任务快照（不消费），供 CLI 输入态 toolbar 渲染。
 
