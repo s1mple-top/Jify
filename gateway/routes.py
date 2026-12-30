@@ -1089,22 +1089,31 @@ async def websocket_endpoint(ws: WebSocket):
 
                 # 附件路径两种来源：拖拽文件直接引用用户本机的原路径（与手打路径
                 # 同一能力，不做目录限制），粘贴/无路径拖拽经 /api/upload 落进会话
-                # 目录。校验统一为「必须是已存在的普通文件」——不存在的路径进
-                # 上下文只会让模型一次白跑。消息里只拼名称与路径，内容不内联：
-                # 让 agent 按需用 read_file 读，用户消息与历史保持紧凑。
+                # 目录。校验统一为「必须已存在」——不存在的路径进上下文只会让
+                # 模型一次白跑。文件夹（拖拽整个目录）同样放行并标注「目录」，
+                # agent 拿到路径后用 exec 自行列内容。消息里只拼名称与路径，
+                # 内容不内联：让 agent 按需用 read_file 读，用户消息与历史保持紧凑。
                 if raw_attachments:
                     kept = []
                     for a in raw_attachments:
                         try:
-                            real = os.path.realpath(str(a.get("path", "")))
-                            if not real or not os.path.isfile(real):
+                            # 先判原始串再 realpath：realpath("") 会解析成当前
+                            # 工作目录，不拦会把空路径附件错当成一个目录
+                            raw_path = str(a.get("path") or "").strip()
+                            if not raw_path:
+                                continue
+                            real = os.path.realpath(raw_path)
+                            if not os.path.exists(real):
                                 continue
                             kept.append((str(a.get("name") or os.path.basename(real))[:80], real,
-                                         int(a.get("size") or 0)))
+                                         int(a.get("size") or 0), os.path.isdir(real)))
                         except Exception:
                             continue
                     if kept:
-                        block = "\n".join(f"- {n}（{sz:,} 字节）：{p}" for n, p, sz in kept)
+                        block = "\n".join(
+                            f"- {n}（目录）：{p}" if is_dir else f"- {n}（{sz:,} 字节）：{p}"
+                            for n, p, sz, is_dir in kept
+                        )
                         user_message = f"{user_message}\n\n[附件]\n{block}" if user_message else f"[附件]\n{block}"
                 if not user_message:
                     continue
