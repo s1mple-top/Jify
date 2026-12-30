@@ -62,6 +62,8 @@ class ReplUI:
 
     # 选择器按键提示（无标题时显示在底部提示行，有标题时并入标题行）
     _PICK_KEY_HINT = "↑/↓ 选择 · Enter 确认 · Esc 取消"
+    # 斜杠命令补全的按键提示
+    _SLASH_KEY_HINT = "↑/↓ 选择 · Tab 补全 · Esc 关闭"
     # 唤醒检查节拍（秒）
     _WAKE_INTERVAL = 0.2
     # 首帧保护 / 打字宽限期
@@ -81,6 +83,8 @@ class ReplUI:
         self._on_interrupt = on_interrupt
         # 可执行斜杠命令名（不含前导 /），用于判断何时显示回车按钮
         self._command_names = set(command_names or ())
+        # 命令名 → 说明，用于输入 "/" 时的补全列表
+        self._command_desc: dict = dict(command_names or {}) if hasattr(command_names, "items") else {}
         # 运行中（无等待者）也能立即执行的命令：不进暂存区排队，直接起线程跑
         self._inline_command_fn = inline_command_fn
         self._inline_command_names = set(inline_command_names or ())
@@ -104,6 +108,9 @@ class ReplUI:
         # 选择器同一时刻只服务一个调用方：后到的 pick 等前一个收尾再接管
         self._pick_gate = threading.Lock()
 
+        self._cmd_index = 0
+        self._cmd_dismissed = False
+
         # 底部输入框
         self._prompt_text = "> "
         self._paste_buffers: list = []  # 大段粘贴遮蔽：(占位符, 原文)
@@ -114,6 +121,8 @@ class ReplUI:
             multiline=False,
             read_only=Condition(lambda: self._picker_active),
         )
+        # 文本一变就重排斜杠补全：选中项回到第一条、Esc 关闭的态解除
+        self._buffer.on_text_changed += self._on_buffer_text_changed
 
         # 状态行（由 OutputEngine 动画线程推入，None = 不占行）
         self._status_lock = threading.Lock()
@@ -243,6 +252,14 @@ class ReplUI:
         hint_window = Window(
             FormattedTextControl(self._render_hint), height=1, dont_extend_height=True,
         )
+        # 斜杠命令补全：输入框下方列出候选（命令名 + 说明），高度随候选数变化
+        slash_window = ConditionalContainer(
+            content=Window(
+                FormattedTextControl(self._render_slash_menu),
+                dont_extend_height=True,
+            ),
+            filter=Condition(self._slash_menu_open),
+        )
 
         root = FloatContainer(
             content=HSplit([
@@ -253,6 +270,7 @@ class ReplUI:
                 top_rule,
                 input_row,
                 bottom_rule,
+                slash_window,
                 picker_window,
                 hint_window,
             ]),
@@ -296,7 +314,19 @@ class ReplUI:
         # 带标题的选择器（审批）把按键提示写在标题行里，底部恢复常规提示
         if self._picker_active and not self._picker_label:
             return FormattedText([("class:hint", "  " + self._PICK_KEY_HINT)])
+        if self._slash_menu_open():
+            return FormattedText([("class:hint", "  " + self._SLASH_KEY_HINT)])
         return FormattedText([("class:hint", "  " + self._hint_text())])
+
+    def _matches_exact_command(self, text: str) -> bool:
+        """输入是否已精确对到一条命令名（可带参数）。"""
+        text = text.strip()
+        if not text.startswith("/"):
+            return False
+        rest = text[1:]
+        if not rest:
+            return False
+        return rest.split(None, 1)[0] in self._command_names
 
     def _shows_submit_button(self) -> bool:
         """输入已精确匹配到一条可执行斜杠命令（可带参数）时才显示回车按钮。
@@ -305,14 +335,7 @@ class ReplUI:
         """
         if not self._command_names:
             return False
-        text = self._buffer.text.strip()
-        if not text.startswith("/"):
-            return False
-        rest = text[1:]
-        if not rest:
-            return False
-        name = rest.split(None, 1)[0]
-        return name in self._command_names
+        return self._matches_exact_command(self._buffer.text)
 
     def _render_submit_button(self):
         return FormattedText([("class:submit-button", " ↵ Enter ")])
@@ -330,6 +353,87 @@ class ReplUI:
         start = index - avail // 2
         start = max(0, min(start, total - avail))
         return start, start + avail
+
+    # 斜杠命令补全（输入 "/" 时列在输入框下方）
+
+    def _slash_matches(self) -> List[str]:
+        """当前输入为斜杠命令名（未带参数）时命中的命令名，按字典序。"""
+        if not self._command_names or self._cmd_dismissed:
+            return []
+        text = self._buffer.text
+        if not text.startswith("/") or " " in text:
+            return []
+        prefix = text[1:]
+        return sorted(n for n in self._command_names if n.startswith(prefix))
+
+    def _slash_menu_open(self) -> bool:
+        return not self._picker_active and bool(self._slash_matches())
+
+    def _on_buffer_text_changed(self, _buf) -> None:
+        """文本一变：选中项回到第一条，Esc 关闭的状态一并解除。"""
+        self._cmd_index = 0
+        self._cmd_dismissed = False
+
+    def _move_slash(self, delta: int) -> None:
+        matches = self._slash_matches()
+        if not matches:
+            return
+        self._cmd_index = (self._cmd_index + delta) % len(matches)
+        self._invalidate()
+
+    def _accept_slash(self) -> None:
+        """把当前选中的候选写进输入框（补全，不提交）。"""
+        matches = self._slash_matches()
+        if not matches:
+            return
+        index = min(self._cmd_index, len(matches) - 1)
+        self._buffer.text = f"/{matches[index]} "
+        # 文本 setter 会把光标归零，补到末尾才能接着输参数
+        self._buffer.cursor_position = len(self._buffer.text)
+
+    @staticmethod
+    def _clip_width(text: str, width: int) -> str:
+        """按显示宽度截断（中文占 2 列），超出时尾部补省略号。"""
+        from rich.cells import cell_len
+        if width <= 1 or cell_len(text) <= width:
+            return text
+        out: List[str] = []
+        used = 0
+        for ch in text:
+            w = cell_len(ch)
+            if used + w > width - 1:
+                break
+            out.append(ch)
+            used += w
+        return "".join(out) + "…"
+
+    def _render_slash_menu(self):
+        matches = self._slash_matches()
+        if not matches:
+            return FormattedText([])
+        from rich.cells import cell_len
+        try:
+            cols = get_app().output.get_size().columns
+        except Exception:
+            cols = 80
+        index = min(self._cmd_index, len(matches) - 1)
+        start, end = self._picker_window(len(matches), index, False)
+        name_w = max(cell_len(n) for n in matches)
+        # 说明列可用宽度：扣掉缩进 + 选中标记 + "/name" + 列间距
+        desc_w = cols - (7 + name_w)
+        frags = []
+        for i in range(start, end):
+            if i > start:
+                frags.append(("", "\n"))
+            name = matches[i]
+            desc = str(self._command_desc.get(name, "")).partition("—")[0].strip()
+            if desc_w > 4:
+                desc = self._clip_width(desc, desc_w)
+            selected = i == index
+            line = f"  {'❯' if selected else ' '} /{name}"
+            line += " " * (name_w - cell_len(name) + 2) + desc
+            frags.append(("class:picker.sel" if selected else "class:picker", line))
+        return FormattedText(frags)
 
     def _render_picker(self):
         with self._pick_cond:
@@ -884,6 +988,25 @@ class ReplUI:
         def _detail_back(event) -> None:
             self.close_worker_detail()
 
+        slash_open = Condition(self._slash_menu_open)
+
+        @kb.add(Keys.Down, filter=slash_open)
+        def _slash_down(event) -> None:
+            self._move_slash(1)
+
+        @kb.add(Keys.Up, filter=slash_open)
+        def _slash_up(event) -> None:
+            self._move_slash(-1)
+
+        @kb.add(Keys.Tab, filter=slash_open)
+        def _slash_complete(event) -> None:
+            self._accept_slash()
+
+        @kb.add(Keys.Escape, filter=slash_open)
+        def _slash_dismiss(event) -> None:
+            self._cmd_dismissed = True
+            self._invalidate()
+
         @kb.add(Keys.Enter)
         def _submit(event) -> None:
             if self._picker_active:
@@ -891,6 +1014,10 @@ class ReplUI:
                 return
             buf = event.app.current_buffer
             text = buf.text
+            # 补全列表展开时，Enter 先把选中的命令补进输入框（除非已敲全一个命令名）
+            if self._slash_menu_open() and not self._matches_exact_command(text):
+                self._accept_slash()
+                return
             if self._detail_worker is not None:
                 # 提交新输入即离开展示视图，回到主视图
                 self._detail_worker = None
