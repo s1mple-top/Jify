@@ -78,6 +78,14 @@ DEFAULT_MCP_SERVERS_JSON = """\
       "url": "http://localhost:8080/sse",
       "timeout": 60,
       "enabled": false
+    },
+    {
+      "name": "example-http-server",
+      "transport": "http",
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer xxx"},
+      "timeout": 60,
+      "enabled": false
     }
   ]
 }

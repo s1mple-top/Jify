@@ -135,9 +135,25 @@ class _McpConnection:
                 from mcp.client.sse import sse_client
                 async with sse_client(
                     self.cfg.url,
+                    headers=self.cfg.headers,
                     timeout=self.cfg.connect_timeout,
                     sse_read_timeout=self.cfg.exec_timeout,
                 ) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        self._session = session
+                        self._connected = True
+                        self._init_done.set()
+                        await self._shutdown.wait()
+
+            elif self.cfg.transport == "http":
+                from mcp.client.streamable_http import streamablehttp_client
+                async with streamablehttp_client(
+                    self.cfg.url,
+                    headers=self.cfg.headers,
+                    timeout=self.cfg.connect_timeout,
+                    sse_read_timeout=self.cfg.exec_timeout,
+                ) as (read, write, _get_session_id):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         self._session = session
@@ -256,7 +272,7 @@ class MCPManager:
                 if cfg.name in self._servers:
                     continue
 
-                if cfg.transport not in ("stdio", "sse"):
+                if cfg.transport not in ("stdio", "sse", "http"):
                     msg = (
                         f"unsupported transport '{cfg.transport}' "
                         f"for server '{cfg.name}' — skipped"
