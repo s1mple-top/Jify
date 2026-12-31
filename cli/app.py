@@ -824,18 +824,14 @@ def _remove_skill(target_name: str) -> List[str]:
 
     在所有 skill 根目录中查找同名（目录名或规范名）skill：
     命中 0 个 -> 提示未找到；命中多个 -> 拒绝并要求手动处理，避免误删；
-    命中 1 个 -> 校验其直接位于已知根目录后 rmtree，并清理 usage.json。
+    命中 1 个 -> 校验其位于已知根目录之下后 rmtree，并清理 usage.json。
     """
-    from tools.skill_paths import canonical_skill_name, skill_roots
+    from tools.skill_paths import canonical_skill_name, iter_skill_dirs, skill_roots
 
     roots = skill_roots()
     matches: List[Path] = []
     for root in roots:
-        if not root.is_dir():
-            continue
-        for d in root.iterdir():
-            if not d.is_dir() or not (d / "SKILL.md").is_file():
-                continue
+        for d in iter_skill_dirs(root):
             if d.name == target_name or canonical_skill_name(d) == target_name:
                 matches.append(d)
 
@@ -848,8 +844,8 @@ def _remove_skill(target_name: str) -> List[str]:
         return lines
 
     skill_dir = matches[0]
-    # rmtree 前确认目标直接位于已知 skill 根目录下
-    if skill_dir.parent not in roots:
+    # rmtree 前确认目标位于已知 skill 根目录之下（允许分类子目录里的 skill）
+    if not any(skill_dir.resolve().is_relative_to(root.resolve()) for root in roots):
         return [f"  ✗ 拒绝删除 skill 根目录之外的路径: {skill_dir}"]
 
     try:

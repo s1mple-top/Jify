@@ -4,7 +4,8 @@
 此前 system_prompt._discover_skills 与 load_skill 各自硬编码目录列表，
 导致「提示里列出但加载不到」。所有 skill 目录/名称解析统一走这里。
 
-优先级：项目 skills > ~/.jify/skills > ~/.claude/skills > ~/.openclaw/workspace/skills > ~/.openclaw/skills
+优先级：项目 skills > ~/.jify/skills > ~/.claude/skills > ~/.hermes/skills
+> ~/.openclaw/workspace/skills > ~/.openclaw/skills
 """
 
 import json
@@ -34,6 +35,7 @@ def skill_roots() -> List[Path]:
         project_dir / "skills",
         Path.home() / ".jify" / "skills",
         Path.home() / ".claude" / "skills",
+        Path.home() / ".hermes" / "skills",
         Path.home() / ".openclaw" / "workspace" / "skills",
         Path.home() / ".openclaw" / "skills",
     ]
@@ -84,6 +86,31 @@ def _entry_description(skill_dir: Path, frontmatter: dict) -> str:
     return ""
 
 
+def iter_skill_dirs(root: Path) -> List[Path]:
+    """递归列出 root 下所有含 SKILL.md 的 skill 目录。
+
+    既支持根目录下直接放 skill，也支持按分类子目录分层（如
+    <root>/<category>/<skill>/SKILL.md）。目录里有 SKILL.md 就视作一个
+    skill，不再往里走（避开 references/scripts 等支撑目录）；隐藏目录跳过。
+    """
+    result: List[Path] = []
+    if not root.is_dir():
+        return result
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            children = [c for c in current.iterdir() if c.is_dir() and not c.name.startswith(".")]
+        except OSError:
+            continue
+        for child in sorted(children, reverse=True):
+            if (child / SKILL_MD).is_file():
+                result.append(child)
+            else:
+                stack.append(child)
+    return result
+
+
 def discover_skills() -> List[SkillEntry]:
     """遍历所有根目录，返回可加载（SKILL.md 存在）的 skill 列表。
 
@@ -92,15 +119,8 @@ def discover_skills() -> List[SkillEntry]:
     seen = set()
     result: List[SkillEntry] = []
     for root in skill_roots():
-        if not root.is_dir():
-            continue
-        for skill_dir in sorted(root.iterdir()):
-            if not skill_dir.is_dir():
-                continue
+        for skill_dir in iter_skill_dirs(root):
             skill_md = skill_dir / SKILL_MD
-            if not skill_md.is_file():
-                # 无 SKILL.md 的目录无法加载，不对外暴露
-                continue
             frontmatter = _frontmatter(skill_md)
             name = _entry_name(skill_dir, frontmatter)
             if name in seen:
@@ -125,11 +145,9 @@ def resolve_skill(skill_name: str) -> Optional[Path]:
         return None
 
     for root in skill_roots():
-        if not root.is_dir():
-            continue
-        for skill_dir in root.iterdir():
+        for skill_dir in iter_skill_dirs(root):
             # 逐一比较目录名而非直接拼接：避免大小写不敏感文件系统返回不存在的路径
-            if skill_dir.name == skill_name and (skill_dir / SKILL_MD).is_file():
+            if skill_dir.name == skill_name:
                 return skill_dir
 
     for entry in discover_skills():
