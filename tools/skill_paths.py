@@ -5,7 +5,7 @@
 导致「提示里列出但加载不到」。所有 skill 目录/名称解析统一走这里。
 
 优先级：项目 skills > ~/.jify/skills > ~/.claude/skills > ~/.hermes/skills
-> ~/.openclaw/workspace/skills > ~/.openclaw/skills
+> ~/.codex/skills > ~/.openclaw/workspace/skills > ~/.openclaw/skills
 """
 
 import json
@@ -36,6 +36,7 @@ def skill_roots() -> List[Path]:
         Path.home() / ".jify" / "skills",
         Path.home() / ".claude" / "skills",
         Path.home() / ".hermes" / "skills",
+        Path.home() / ".codex" / "skills",
         Path.home() / ".openclaw" / "workspace" / "skills",
         Path.home() / ".openclaw" / "skills",
     ]

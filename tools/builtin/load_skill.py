@@ -62,7 +62,7 @@ def load_skill(skill_name: str) -> str:
 
     根据 skill_name 读取对应 skill 目录下的 SKILL.md 文件，
     首先在本地 skills 目录查找，如果找不到则在 ~/.jify/skills、~/.claude/skills、
-    ~/.hermes/skills，最后在 OpenClaw 的 skill 目录查找。
+    ~/.hermes/skills、~/.codex/skills，最后在 OpenClaw 的 skill 目录查找。
 
     Args:
         skill_name: skill 的名称
@@ -78,7 +78,7 @@ def load_skill(skill_name: str) -> str:
     if skill_dir is None:
         # JSON 对象而非纯文本：dispatch 透传对象，error 落在顶层，模型能识别失败
         return json.dumps({
-            "error": f"Skill '{skill_name}' not found. Available skills are in the local skills directory, ~/.jify/skills, ~/.claude/skills, ~/.hermes/skills, or OpenClaw skills directory."
+            "error": f"Skill '{skill_name}' not found. Available skills are in the local skills directory, ~/.jify/skills, ~/.claude/skills, ~/.hermes/skills, ~/.codex/skills, or OpenClaw skills directory."
         }, ensure_ascii=False)
     skill_md_path = skill_dir / SKILL_MD
     # 统计与经验库统一使用规范名，避免 Weather / weather 被记成两条
