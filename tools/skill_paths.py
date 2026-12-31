@@ -4,7 +4,7 @@
 此前 system_prompt._discover_skills 与 load_skill 各自硬编码目录列表，
 导致「提示里列出但加载不到」。所有 skill 目录/名称解析统一走这里。
 
-优先级：项目 skills > ~/.jify/skills > ~/.openclaw/workspace/skills > ~/.openclaw/skills
+优先级：项目 skills > ~/.jify/skills > ~/.claude/skills > ~/.openclaw/workspace/skills > ~/.openclaw/skills
 """
 
 import json
@@ -33,6 +33,7 @@ def skill_roots() -> List[Path]:
     return [
         project_dir / "skills",
         Path.home() / ".jify" / "skills",
+        Path.home() / ".claude" / "skills",
         Path.home() / ".openclaw" / "workspace" / "skills",
         Path.home() / ".openclaw" / "skills",
     ]
